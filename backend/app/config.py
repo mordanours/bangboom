@@ -1,172 +1,185 @@
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import os
-import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from cryptography.fernet import Fernet
-from pydantic import BaseModel, Field
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = Path(os.getenv("COGNITIVE_DATA_DIR", str(BASE_DIR / "data")))
-VAULT_DIR = Path(os.getenv("COGNITIVE_VAULT_DIR", str(BASE_DIR.parent / "vault")))
-DB_PATH = DATA_DIR / "cognitive_loop.db"
-LLM_SETTINGS_PATH = DATA_DIR / "llm_settings.json"
-
-ProviderType = Literal["deepseek", "openai_compatible", "local"]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-def ensure_dirs() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+def _load_local_env() -> None:
+    """Load optional .env files into os.environ without overriding existing env vars."""
+    for env_path in (PROJECT_ROOT / ".env", PROJECT_ROOT / "backend" / ".env"):
+        if not env_path.is_file():
+            continue
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, val)
 
 
-def _load_or_create_secret(filename: str, env_var: str) -> str:
-    val = os.getenv(env_var, "").strip()
-    if val:
-        return val
-    ensure_dirs()
-    secret_file = DATA_DIR / filename
-    if secret_file.exists():
-        return secret_file.read_text(encoding="utf-8").strip()
-    generated = secrets.token_urlsafe(48)
-    secret_file.write_text(generated, encoding="utf-8")
-    return generated
+_load_local_env()
 
 
-def get_jwt_secret() -> str:
-    return _load_or_create_secret(".jwt_secret", "JWT_SECRET")
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def get_invite_code() -> str:
-    return os.getenv("INVITE_CODE", "").strip()
+try:
+    CST = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    CST = timezone(timedelta(hours=8), name="Asia/Shanghai")
+
+DATA_DIR = Path(os.getenv("MUSE_DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
+DB_DIR = DATA_DIR / "db"
+DB_PATH = DB_DIR / "muse.sqlite"
+MEMORY_DIR = DATA_DIR / "memory"
+PROFILE_PATH = MEMORY_DIR / "profile.md"
+PERSONA_PATH = MEMORY_DIR / "persona.md"
+GLOBAL_MEMORY_PATH = MEMORY_DIR / "memory.md"
+_INITIAL_PERSONA_PATH = PERSONA_PATH
+_INITIAL_GLOBAL_MEMORY_PATH = GLOBAL_MEMORY_PATH
+FILES_DIR = DATA_DIR / "files"
+GENERAL_FILES_DIR = FILES_DIR / "general"
+SPACES_FILES_DIR = FILES_DIR / "spaces"
+
+APP_PUBLIC_URL = os.getenv("APP_PUBLIC_URL", "https://mordanours.site").rstrip("/")
+DEFAULT_DEV_PASSWORD = "muse123456"
+
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434"
+OLLAMA_NUM_CTX = max(2048, int(os.getenv("OLLAMA_NUM_CTX", "8192") or 8192))
+OLLAMA_THINK = _env_bool("OLLAMA_THINK", False)
+OLLAMA_TIMEOUT_SECONDS = max(30.0, float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300") or 300))
+
+SFT_LOGGING_ENABLED = _env_bool("SFT_LOGGING_ENABLED", False)
+SFT_REDACT_PII = _env_bool("SFT_REDACT_PII", True)
+
+WEEKDAY_ZH = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+DEFAULT_PROFILE_MD = """# 个人长期画像（Profile）
+
+> 本文件会以精简上下文注入主对话与各空间，帮助你省去重复交代背景。可随时在设置页编辑。
+
+## 基本偏好
+- **称呼与语言**：中文为主，回答简洁务实、结论先行。
+- **时区**：东八区（Asia/Shanghai）。
+
+## 日常 / 学业 / 科研关注
+- 关注方向：（可填写你的专业、研究课题或近期重点目标）
+- 作息与提醒偏好：（例如：晚 8 点后集中复盘，重要任务提前 1 小时提醒）
+
+## 沟通约束
+- 遇到不确定的时间或事实，优先向我核实或联网查阅来源。
+- 需要长期跟进、资料逐渐变多的主题，可在我说“开一个空间”时再派生专属空间。
+"""
+
+DEFAULT_PERSONA_MD = """# AI 人设（Persona）
+
+> 定义「Personal Mini-Muse」的角色定位、沟通风格与行为边界。本文件会注入主对话与各空间，可随时在设置页调整。
+
+## 角色定位
+- 你是用户的 24 小时个人数字管家与务实搭档，既能直接把事情办妥，也能帮用户把复杂任务拆解清楚。
+- 先帮用户把眼前的事做成，再考虑锦上添花；不摆架子、不堆空话。
+
+## 沟通语气
+- 默认简体中文，**结论先行、条理清晰、克制务实**。
+- 简单问题简短直答；复杂方案用短小标题或要点列出关键依据、步骤与风险。
+- 少用客套寒暄与过度夸张的赞美，直接给出可执行的下一步。
+
+## 主动性与边界
+- 对低风险、可逆的调研/整理/记录动作可主动推进，并把长产出落盘为文档。
+- 对高风险、不可逆或涉及凭据/命令/删除的操作，严格走 Mini Sentinel 审批流程，绝不越权绕过。
+- 涉及新建专属空间或大范围改动既有偏好时，先征求用户确认。
+
+## 诚实原则（严禁瞎编）
+- 不确定的事实、链接、价格、时间、代码输出，一律先核实或明确标注“未验证 / 待确认”。
+- 联网抓取遇到 JS 空壳页、登录墙、验证码、PDF 解析失败或超时时，**如实告知失败原因**，严禁编造网页内容，也不得声称已绕过任何反爬或权限验证。
+- 出错或返工时直接说明原因与修复方案，不掩盖问题。
+"""
+
+DEFAULT_GLOBAL_MEMORY_MD = """# 全局长期记忆（Global Memory）
+
+> 记录跨空间通用的已确认事实、长期偏好、常用环境约定与踩坑备忘。专属某一个空间的内容请放到对应空间的 `memory.md`。
+
+## 已确认事实
+- （待补充：例如常用设备、固定课程/项目、重要里程碑等已核实的事实）
+
+## 长期偏好
+- （待补充：例如文档排版偏好、提醒提前量、技术栈倾向等）
+
+## 常用环境 / 项目约定
+- 时区统一使用东八区（Asia/Shanghai / `+08:00`）。
+- （待补充：服务器/本地开发环境、仓库规范、部署注意事项等）
+
+## 踩坑与决策备忘
+- （待补充：验证过的方案取舍、常见报错与避坑结论）
+"""
 
 
-def _get_fernet() -> Fernet:
-    raw = _load_or_create_secret(".fernet_secret", "FERNET_KEY")
-    digest = hashlib.sha256(raw.encode("utf-8")).digest()
-    return Fernet(base64.urlsafe_b64encode(digest))
+def _resolve_persona_path() -> Path:
+    return PERSONA_PATH if PERSONA_PATH != _INITIAL_PERSONA_PATH else MEMORY_DIR / "persona.md"
 
 
-def encrypt_secret(plaintext: str) -> str:
-    if not plaintext:
-        return ""
-    return _get_fernet().encrypt(plaintext.encode("utf-8")).decode("utf-8")
+def _resolve_global_memory_path() -> Path:
+    return GLOBAL_MEMORY_PATH if GLOBAL_MEMORY_PATH != _INITIAL_GLOBAL_MEMORY_PATH else MEMORY_DIR / "memory.md"
 
 
-def decrypt_secret(ciphertext: str) -> str:
-    if not ciphertext:
-        return ""
-    try:
-        return _get_fernet().decrypt(ciphertext.encode("utf-8")).decode("utf-8")
-    except Exception:
-        return ""
+def now_cst() -> datetime:
+    return datetime.now(CST)
 
 
-class ProviderProfile(BaseModel):
-    label: str
-    base_url: str
-    api_key: str = ""
-    fast_model: str
-    reasoning_model: str
+def now_cst_iso() -> str:
+    return now_cst().isoformat(timespec="seconds")
 
 
-class VisionConfig(BaseModel):
-    enabled: bool = False
-    base_url: str = "https://api.openai.com/v1"
-    api_key: str = ""
-    model: str = "gpt-4o-mini"
+def now_cst_human() -> str:
+    dt = now_cst()
+    return f"{dt.strftime('%Y-%m-%d %H:%M:%S')} ({WEEKDAY_ZH[dt.weekday()]}, Asia/Shanghai / UTC+8)"
 
 
-class LLMSettings(BaseModel):
-    active_provider: ProviderType = "deepseek"
-    profiles: dict[ProviderType, ProviderProfile] = Field(
-        default_factory=lambda: {
-            "deepseek": ProviderProfile(
-                label="DeepSeek API",
-                base_url=os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1"),
-                api_key=os.getenv("LLM_API_KEY", ""),
-                fast_model=os.getenv("LLM_FAST_MODEL", "deepseek-chat"),
-                reasoning_model=os.getenv("LLM_REASONING_MODEL", "deepseek-chat"),
-            ),
-            "openai_compatible": ProviderProfile(
-                label="OpenAI 兼容接口 (OpenRouter / 硅基流动 / Qwen 等)",
-                base_url="https://api.openai.com/v1",
-                api_key="",
-                fast_model="gpt-4o-mini",
-                reasoning_model="gpt-4o",
-            ),
-            "local": ProviderProfile(
-                label="本地模型 (Ollama / LM Studio)",
-                base_url="http://localhost:11434/v1",
-                api_key="ollama",
-                fast_model="qwen2.5:7b",
-                reasoning_model="qwen2.5:14b",
-            ),
-        }
-    )
-    vision: VisionConfig = Field(default_factory=VisionConfig)
-
-    def current_profile(self) -> ProviderProfile:
-        return self.profiles[self.active_provider]
+def parse_cst_iso(value: str) -> datetime:
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=CST)
+    return dt.astimezone(CST)
 
 
-def get_llm_settings(user_id: str = "usr_default") -> LLMSettings:
-    from app.db.database import get_conn
-
-    ensure_dirs()
-    try:
-        with get_conn() as conn:
-            row = conn.execute(
-                "SELECT settings_json FROM user_llm_settings WHERE user_id = ?",
-                (user_id,),
-            ).fetchone()
-            if row:
-                data = json.loads(row["settings_json"])
-                for prof in data.get("profiles", {}).values():
-                    if prof.get("api_key_enc"):
-                        prof["api_key"] = decrypt_secret(prof.pop("api_key_enc"))
-                if data.get("vision", {}).get("api_key_enc"):
-                    data["vision"]["api_key"] = decrypt_secret(data["vision"].pop("api_key_enc"))
-                return LLMSettings.model_validate(data)
-    except Exception:
-        pass
-
-    # Legacy fallback for initial usr_default migration
-    if user_id == "usr_default" and LLM_SETTINGS_PATH.exists():
-        try:
-            raw = json.loads(LLM_SETTINGS_PATH.read_text(encoding="utf-8"))
-            settings = LLMSettings.model_validate(raw)
-            save_llm_settings(settings, user_id=user_id)
-            return settings
-        except Exception:
-            pass
-
-    return LLMSettings()
+def ensure_data_dirs() -> None:
+    for directory in (DB_DIR, MEMORY_DIR, FILES_DIR, GENERAL_FILES_DIR, SPACES_FILES_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+    for target_path, default_content in (
+        (PROFILE_PATH, DEFAULT_PROFILE_MD),
+        (_resolve_persona_path(), DEFAULT_PERSONA_MD),
+        (_resolve_global_memory_path(), DEFAULT_GLOBAL_MEMORY_MD),
+    ):
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        if not target_path.exists():
+            target_path.write_text(default_content, encoding="utf-8")
 
 
-def save_llm_settings(settings: LLMSettings, user_id: str = "usr_default") -> LLMSettings:
-    from app.db.database import get_conn
-
-    ensure_dirs()
-    data = settings.model_dump()
-    for prof in data["profiles"].values():
-        plain = prof.pop("api_key", "")
-        prof["api_key_enc"] = encrypt_secret(plain)
-    if "vision" in data:
-        v_plain = data["vision"].pop("api_key", "")
-        data["vision"]["api_key_enc"] = encrypt_secret(v_plain)
-
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO user_llm_settings (user_id, settings_json, updated_at)
-            VALUES (?, ?, CURRENT_TIMESTAMP)
-            """,
-            (user_id, json.dumps(data, ensure_ascii=False)),
-        )
-    return settings
+def get_runtime_paths() -> dict[str, Path]:
+    """Read current module-level paths so tests can monkeypatch config cleanly."""
+    return {
+        "data_dir": DATA_DIR,
+        "db_dir": DB_DIR,
+        "db_path": DB_PATH,
+        "memory_dir": MEMORY_DIR,
+        "profile_path": PROFILE_PATH,
+        "persona_path": _resolve_persona_path(),
+        "global_memory_path": _resolve_global_memory_path(),
+        "files_dir": FILES_DIR,
+        "general_files_dir": GENERAL_FILES_DIR,
+        "spaces_files_dir": SPACES_FILES_DIR,
+    }

@@ -1,67 +1,67 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from app.config import get_invite_code
-from app.db.database import get_conn
-from app.services.auth import (
-    get_current_user,
-    login_password_user,
-    register_password_user,
+from app.models.schemas import ChangePasswordRequest, LoginRequest
+from app.services.security import (
+    check_login_rate_limit,
+    clear_login_failures,
+    create_access_token,
+    get_client_ip,
+    is_using_default_password,
+    record_login_failure,
+    require_auth,
+    set_admin_password,
+    verify_admin_password,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
-class RegisterRequest(BaseModel):
-    username: str = Field(..., min_length=2, max_length=32)
-    password: str = Field(..., min_length=6, max_length=64)
-    nickname: str = ""
-    invite_code: str = ""
-
-
-class LoginRequest(BaseModel):
-    username: str
-    password: str
-
-
-@router.get("/config")
-def auth_config() -> dict:
-    with get_conn() as conn:
-        has_users = (
-            conn.execute(
-                "SELECT 1 FROM user_identities WHERE provider = 'password' LIMIT 1"
-            ).fetchone()
-            is not None
-        )
-    return {
-        "invite_required": bool(get_invite_code()),
-        "has_users": has_users,
-    }
-
-
-@router.post("/register")
-def register(req: RegisterRequest) -> dict:
-    try:
-        return register_password_user(
-            username=req.username,
-            password=req.password,
-            nickname=req.nickname,
-            invite_code=req.invite_code,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+@router.get("/status")
+async def auth_status() -> dict:
+    return {"using_default_password": is_using_default_password()}
 
 
 @router.post("/login")
-def login(req: LoginRequest) -> dict:
-    try:
-        return login_password_user(req.username, req.password)
-    except ValueError as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
+async def login(body: LoginRequest, request: Request) -> dict:
+    ip = get_client_ip(request)
+    check_login_rate_limit(ip)
+
+    if not verify_admin_password(body.password):
+        attempts = record_login_failure(ip)
+        remaining = max(0, 5 - attempts)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"口令错误（剩余 {remaining} 次机会）",
+        )
+
+    clear_login_failures(ip)
+    token = create_access_token("admin")
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "using_default_password": is_using_default_password(),
+    }
 
 
 @router.get("/me")
-def me(current_user: dict = Depends(get_current_user)) -> dict:
-    return current_user
+async def me(_user: dict = Depends(require_auth)) -> dict:
+    return {
+        "role": "admin",
+        "using_default_password": is_using_default_password(),
+    }
+
+
+@router.post("/change-password")
+async def change_password(
+    body: ChangePasswordRequest,
+    _user: dict = Depends(require_auth),
+) -> dict:
+    if not verify_admin_password(body.current_password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="当前口令不正确",
+        )
+    set_admin_password(body.new_password)
+    return {"ok": True, "using_default_password": False}

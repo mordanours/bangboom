@@ -1,0 +1,843 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator
+
+import httpx
+
+from app import config
+from app.db.database import get_conn, get_setting, new_id
+from app.services.context_builder import build_agent_messages, maybe_compress_history
+from app.services.llm_router import load_provider, stream_turn
+from app.services.progress_store import build_snapshot as build_progress_snapshot
+from app.services.sft_logger import record_sft_trajectory
+from app.services.space_app_store import get_space_app, save_space_app
+from app.services.tools import TOOL_SPECS, ToolExecContext, execute_tool, scrub_sensitive_data
+from app.services.web_research import web_fetch
+
+logger = logging.getLogger("mini-muse.agent")
+
+_HTML_FENCE_RE = re.compile(r"```(?:html|htm)\s*\n([\s\S]*?)```", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)）}，。；：、]+", re.IGNORECASE)
+_OPEN_THINK = "<think>"
+_CLOSE_THINK = "</think>"
+
+_APP_STRONG_KEYWORDS = (
+    "save_space_app",
+    "app.html",
+    "微应用",
+    "交互式页面",
+    "交互空间",
+    "单文件html",
+    "单文件 html",
+    "专属页面",
+)
+_APP_ACTION_KEYWORDS = ("生成", "设计", "制作", "创建", "改版", "重写", "构建", "开发", "修改", "优化", "升级")
+_APP_TARGET_KEYWORDS = ("html", "网页", "页面", "前端", "追踪器", "仪表盘", "小工具")
+_APP_EDIT_KEYWORDS = ("修改", "改版", "升级", "修复", "优化", "调整", "新增", "添加", "增加")
+
+
+def _is_space_app_generation_request(user_text: str) -> bool:
+    t = (user_text or "").strip().lower()
+    if not t:
+        return False
+    if any(k in t for k in _APP_STRONG_KEYWORDS):
+        return True
+    if any(a in t for a in _APP_ACTION_KEYWORDS) and any(g in t for g in _APP_TARGET_KEYWORDS):
+        return True
+    return False
+
+
+def _load_user_message_text(user_msg_id: str) -> str:
+    with get_conn() as conn:
+        row = conn.execute("SELECT content FROM messages WHERE id = ?", (user_msg_id,)).fetchone()
+    return str(row["content"] or "") if row else ""
+
+
+def _extract_urls_from_text(text: str, limit: int = 2) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for match in _URL_RE.finditer(text or ""):
+        cleaned = match.group(0).rstrip(".,;:!?`'\"")
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        urls.append(cleaned)
+        if len(urls) >= limit:
+            break
+    return urls
+
+
+async def _prefetch_urls_for_lean_mode(
+    user_text: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    urls = _extract_urls_from_text(user_text, limit=2)
+    if not urls:
+        return []
+    results: list[dict[str, Any]] = []
+    for url in urls:
+        try:
+            res = await web_fetch(url=url, max_chars=2500, transport=transport)
+            if isinstance(res, dict) and res.get("ok"):
+                results.append(
+                    {
+                        "url": str(res.get("url") or url),
+                        "ok": True,
+                        "title": str(res.get("title") or "").strip(),
+                        "page_kind": str(res.get("page_kind") or "").strip(),
+                        "hint": str(res.get("hint") or "").strip(),
+                        "content": str(res.get("content") or "")[:2500],
+                    }
+                )
+            else:
+                err_msg = ""
+                hint_msg = ""
+                if isinstance(res, dict):
+                    err_msg = str(res.get("error") or res.get("hint") or "抓取未成功").strip()
+                    hint_msg = str(res.get("hint") or "").strip()
+                results.append(
+                    {
+                        "url": url,
+                        "ok": False,
+                        "error": err_msg[:200] or "抓取未成功",
+                        "hint": hint_msg[:200],
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Lean-mode URL pre-fetch skipped for %s: %s", url, exc)
+            results.append({"url": url, "ok": False, "error": str(exc)[:200], "hint": ""})
+    return results
+
+
+def _build_lean_ollama_app_messages(
+    space_id: str,
+    user_text: str,
+    prefetched_pages: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build a compact prompt without 20+ tool schemas so small local models get ~5K extra context."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT name, description, board_json FROM spaces WHERE id = ?", (space_id,)
+        ).fetchone()
+    if not row:
+        return [{"role": "user", "content": user_text}]
+
+    space_name = str(row["name"] or "专属空间")
+    space_desc = str(row["description"] or "").strip()
+    try:
+        board = json.loads(row["board_json"] or "{}")
+    except json.JSONDecodeError:
+        board = {}
+    key_facts = [str(x)[:80] for x in (board.get("key_facts") or [])[:6] if str(x).strip()]
+    checklist = [
+        f"- [{'x' if c.get('done') else ' '}] {str(c.get('text') or '')[:60]}"
+        for c in (board.get("checklist") or [])[:6]
+        if isinstance(c, dict) and str(c.get("text") or "").strip()
+    ]
+
+    meta_lines = [f"空间名：{space_name}"]
+    if space_desc:
+        meta_lines.append(f"简介：{space_desc[:120]}")
+    if key_facts:
+        meta_lines.append("核心约束：" + "；".join(key_facts))
+    if checklist:
+        meta_lines.append("当前待办：\n" + "\n".join(checklist))
+
+    existing_section = ""
+    if any(k in user_text for k in _APP_EDIT_KEYWORDS):
+        try:
+            cur_app = get_space_app(space_id)
+            cur_html = str(cur_app.get("html") or "").strip()
+            if cur_html and len(cur_html) <= 10_000:
+                existing_section = f"\n\n## 当前已有 app.html（在此基础上按需修改）\n```html\n{cur_html}\n```"
+        except Exception:
+            pass
+
+    prefetch_section = ""
+    if prefetched_pages:
+        blocks: list[str] = []
+        for idx, page in enumerate(prefetched_pages, start=1):
+            p_url = str(page.get("url") or "")
+            if page.get("ok"):
+                title = str(page.get("title") or "无标题")
+                kind = str(page.get("page_kind") or "")
+                hint = str(page.get("hint") or "")
+                excerpt = str(page.get("content") or "")[:2500]
+                header = f"### 参考网页 {idx}：{title}\nURL：{p_url}"
+                if kind:
+                    header += f"（类型：{kind}）"
+                if hint:
+                    header += f"\n提示：{hint}"
+                blocks.append(f"{header}\n内容摘录：\n{excerpt or '（正文为空）'}")
+            else:
+                err = str(page.get("error") or "抓取失败")
+                hint = str(page.get("hint") or "")
+                line = f"### 参考网页 {idx}（抓取失败）\nURL：{p_url}\n原因：{err}"
+                if hint and hint != err:
+                    line += f"\n提示：{hint}"
+                blocks.append(line)
+        prefetch_section = (
+            "\n\n## 参考网页摘录（服务端已预抓取；抓取失败或受限页面请如实说明，严禁编造）\n"
+            + "\n\n".join(blocks)
+        )
+
+    system_prompt = (
+        "你是单文件前端微应用开发助手。请直接生成一个完整、简洁、立即可用的单文件 HTML，"
+        "放入唯一一个 ```html ... ``` 代码块中（必须从 `<!DOCTYPE html>` 写到 `</html>`，"
+        "不要省略代码，不要输出 `<|im_start|>` 等控制符）。\n\n"
+        "## 视觉与工程规范\n"
+        "- 极简暖纸风：底色 `#faf9f5`、卡片 `#f5f4ed`、主文字 `#141413`、次要 `#5e5d59`、细线 `#dedcd1`，无大阴影，适配手机与桌面，简体中文。\n"
+        "- 代码务必精炼干净，避免冗长重复注释，确保完整闭合 `</html>`。\n"
+        "- 禁用 `alert()` / `confirm()` / `prompt()`（用页内提示或二次点击确认）。\n"
+        "- 持久化兼容：`const SDATA = window.__MUSE_SPACE_DATA__ || {};` 优先读取非空 `SDATA.app_state` 否则回退 `try{localStorage}catch(e){}`；"
+        "保存时同时 `try{localStorage.setItem(KEY, JSON.stringify(state))}catch(e){}` 与 "
+        "`if (window.MuseSpace && window.MuseSpace.saveAppState) window.MuseSpace.saveAppState(state);`。\n\n"
+        "## 当前空间信息\n" + "\n".join(meta_lines) + existing_section + prefetch_section
+    )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_text},
+    ]
+
+
+class ThinkTagSplitter:
+    """Incrementally split inline <think>...</think> blocks from streaming text."""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        self._buf += chunk
+        out: list[tuple[str, str]] = []
+        while self._buf:
+            tag = _CLOSE_THINK if self._in_think else _OPEN_THINK
+            idx = self._buf.lower().find(tag)
+            if idx >= 0:
+                if idx > 0:
+                    out.append(("reasoning" if self._in_think else "text", self._buf[:idx]))
+                self._buf = self._buf[idx + len(tag) :]
+                self._in_think = not self._in_think
+                continue
+
+            # Hold back any suffix that might be the start of <think> or </think>.
+            keep = 0
+            lower_buf = self._buf.lower()
+            max_check = min(len(lower_buf), len(tag) - 1)
+            for k in range(max_check, 0, -1):
+                if tag.startswith(lower_buf[-k:]):
+                    keep = k
+                    break
+            emit_len = len(self._buf) - keep
+            if emit_len > 0:
+                out.append(("reasoning" if self._in_think else "text", self._buf[:emit_len]))
+                self._buf = self._buf[emit_len:]
+            break
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self._buf:
+            return []
+        rem = self._buf
+        self._buf = ""
+        return [("reasoning" if self._in_think else "text", rem)]
+
+
+def _extract_standalone_html_block(text: str) -> str | None:
+    """Extract the largest complete HTML document from fenced ```html blocks."""
+    best = ""
+    for match in _HTML_FENCE_RE.finditer(text or ""):
+        body = match.group(1).strip()
+        lower = body.lower()
+        if ("<!doctype" in lower or "<html" in lower) and "</html>" in lower and len(body) >= 120:
+            if len(body) > len(best):
+                best = body
+    return best or None
+
+
+@dataclass
+class TaskStreamBus:
+    history: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    subscribers: list[asyncio.Queue] = field(default_factory=list)
+    finished: bool = False
+
+    def publish(self, event: str, data: dict[str, Any]) -> None:
+        self.history.append((event, data))
+        if event in {"done", "error"}:
+            self.finished = True
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait((event, data))
+            except asyncio.QueueFull:
+                pass
+
+
+_BUSES: dict[str, TaskStreamBus] = {}
+_BG_TASKS: set[asyncio.Task] = set()
+
+
+def get_or_create_bus(task_id: str) -> TaskStreamBus:
+    bus = _BUSES.get(task_id)
+    if bus is None:
+        bus = TaskStreamBus()
+        _BUSES[task_id] = bus
+    return bus
+
+
+def format_sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+async def subscribe_task_sse(task_id: str) -> AsyncIterator[str]:
+    bus = _BUSES.get(task_id)
+    if bus is None:
+        # Fallback to DB state if server restarted or task finished earlier.
+        with get_conn() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not row:
+            yield format_sse("error", {"message": "任务不存在"})
+            return
+        task = dict(row)
+        steps = json.loads(task.get("steps_json") or "[]")
+        for s in steps:
+            yield format_sse("tool_end", s)
+        if task["status"] in {"succeeded", "waiting_approval"}:
+            yield format_sse("done", {"task_id": task_id, "status": task["status"]})
+        else:
+            yield format_sse("error", {"task_id": task_id, "message": task.get("error_text") or task["status"]})
+        return
+
+    q: asyncio.Queue = asyncio.Queue(maxsize=500)
+    for ev, payload in list(bus.history):
+        yield format_sse(ev, payload)
+    if bus.finished:
+        return
+
+    bus.subscribers.append(q)
+    try:
+        while True:
+            try:
+                ev, payload = await asyncio.wait_for(q.get(), timeout=20.0)
+                yield format_sse(ev, payload)
+                if ev in {"done", "error"}:
+                    break
+            except asyncio.TimeoutError:
+                yield ": heartbeat\n\n"
+    finally:
+        if q in bus.subscribers:
+            bus.subscribers.remove(q)
+
+
+def _update_task_steps(task_id: str, steps: list[dict[str, Any]], token_total: int, status: str | None = None) -> None:
+    with get_conn() as conn:
+        if status:
+            conn.execute(
+                "UPDATE tasks SET steps_json = ?, token_total = ?, status = ? WHERE id = ?",
+                (json.dumps(steps, ensure_ascii=False), token_total, status, task_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE tasks SET steps_json = ?, token_total = ? WHERE id = ?",
+                (json.dumps(steps, ensure_ascii=False), token_total, task_id),
+            )
+
+
+async def run_agent_task(
+    *,
+    task_id: str,
+    space_id: str | None,
+    user_msg_id: str,
+    attachment_ids: list[str] | None = None,
+    provider_id: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    bus = get_or_create_bus(task_id)
+    max_steps = max(1, min(int(get_setting("max_tool_steps", "8") or 8), 20))
+    ctx = ToolExecContext(
+        task_id=task_id,
+        current_space_id=space_id,
+        source_msg_id=user_msg_id,
+        provider_id=provider_id,
+        transport=transport,
+    )
+
+    steps_log: list[dict[str, Any]] = []
+    total_input_tokens = 0
+    total_output_tokens = 0
+    final_text_parts: list[str] = []
+    last_model = ""
+    last_provider_id = provider_id or ""
+    waiting_approval = False
+    messages: list[dict[str, Any]] = []
+    final_turn_reasoning = ""
+    saved_space_app_via_tool = False
+    is_ollama_space = False
+    lean_ollama_app_mode = False
+
+    try:
+        try:
+            active_prov = load_provider(provider_id)
+            is_ollama_space = bool(space_id) and active_prov.get("protocol") == "ollama"
+        except Exception:
+            is_ollama_space = False
+
+        user_prompt_text = _load_user_message_text(user_msg_id) if is_ollama_space else ""
+        if is_ollama_space and space_id and _is_space_app_generation_request(user_prompt_text):
+            lean_ollama_app_mode = True
+            prefetched_pages = await _prefetch_urls_for_lean_mode(user_prompt_text, transport=transport)
+            messages = _build_lean_ollama_app_messages(
+                space_id,
+                user_prompt_text,
+                prefetched_pages=prefetched_pages,
+            )
+        else:
+            messages = build_agent_messages(space_id)
+            if attachment_ids:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": "用户在本条消息中附带了云盘文档 ID：" + ", ".join(attachment_ids) + "（如需查看请调用 read_artifact）。",
+                    }
+                )
+            if is_ollama_space:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "## 本地 Ollama 实时流式微应用模式\n"
+                            "当用户要求创建、改版或更新当前空间的交互式微应用 HTML 页面时，请**不要**把整份 HTML 放进 "
+                            "`save_space_app` 工具参数里（Ollama 会缓冲整段工具参数，导致界面长时间空白）。"
+                            "请直接在回复正文中使用一个完整的 ```html ... ``` 代码块输出单文件 HTML"
+                            "（包含 `<!DOCTYPE html>` 到 `</html>`，且避免省略代码），系统会实时展示生成进度并在输出结束后自动保存到当前空间微应用。"
+                        ),
+                    }
+                )
+
+        turn_tools = None if lean_ollama_app_mode else TOOL_SPECS
+        turn_max_steps = 1 if lean_ollama_app_mode else max_steps
+
+        bus.publish("start", {"task_id": task_id, "space_id": space_id})
+        bus.publish("progress_updated", build_progress_snapshot())
+
+        for step_idx in range(1, turn_max_steps + 1):
+            turn_deltas: list[str] = []
+            inline_reasoning_parts: list[str] = []
+            splitter = ThinkTagSplitter()
+            stream_html_state = {"started": False, "start_idx": -1, "last_bytes": -1}
+
+            async def _emit_split_items(items: list[tuple[str, str]]) -> None:
+                for kind, text_piece in items:
+                    if not text_piece:
+                        continue
+                    if kind == "reasoning":
+                        inline_reasoning_parts.append(text_piece)
+                        bus.publish("reasoning", {"text": text_piece})
+                    else:
+                        turn_deltas.append(text_piece)
+                        bus.publish("delta", {"text": text_piece})
+                        if is_ollama_space:
+                            joined = "".join(turn_deltas)
+                            if not stream_html_state["started"]:
+                                m_open = re.search(r"```(?:html|htm)\s*\n", joined, re.IGNORECASE)
+                                if m_open:
+                                    stream_html_state["started"] = True
+                                    stream_html_state["start_idx"] = m_open.end()
+                                    stream_html_state["last_bytes"] = 0
+                                    bus.publish(
+                                        "tool_progress",
+                                        {"step": step_idx, "tool": "save_space_app", "bytes": 0},
+                                    )
+                            if stream_html_state["started"]:
+                                body_so_far = joined[stream_html_state["start_idx"] :]
+                                b_len = len(body_so_far.encode("utf-8"))
+                                if b_len - stream_html_state["last_bytes"] >= 512:
+                                    stream_html_state["last_bytes"] = b_len
+                                    bus.publish(
+                                        "tool_progress",
+                                        {"step": step_idx, "tool": "save_space_app", "bytes": b_len},
+                                    )
+
+            async def _on_delta(chunk: str) -> None:
+                await _emit_split_items(splitter.feed(chunk))
+
+            async def _on_reasoning(chunk: str) -> None:
+                bus.publish("reasoning", {"text": chunk})
+
+            async def _on_tool_progress(tool_name: str, byte_count: int) -> None:
+                bus.publish(
+                    "tool_progress",
+                    {"step": step_idx, "tool": tool_name, "bytes": byte_count},
+                )
+
+            resp = await stream_turn(
+                messages=messages,
+                tools=turn_tools,
+                tier="strong",
+                provider_id=provider_id,
+                on_delta=_on_delta,
+                on_reasoning=_on_reasoning,
+                on_tool_progress=_on_tool_progress,
+                tool_steps_delta=1 if step_idx > 1 else 0,
+                transport=transport,
+            )
+            await _emit_split_items(splitter.flush())
+
+            last_model = resp.model
+            last_provider_id = resp.provider_id or last_provider_id
+            total_input_tokens += resp.input_tokens
+            total_output_tokens += resp.output_tokens
+
+            clean_content = "".join(turn_deltas)
+            merged_reasoning = (resp.reasoning or "") + "".join(inline_reasoning_parts)
+
+            if clean_content:
+                final_text_parts.append(clean_content)
+
+            if not resp.tool_calls:
+                final_turn_reasoning = merged_reasoning
+                break
+
+            assistant_turn: dict[str, Any] = {
+                "role": "assistant",
+                "content": clean_content,
+                "tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in resp.tool_calls
+                ],
+            }
+            if merged_reasoning:
+                assistant_turn["reasoning_content"] = merged_reasoning
+            messages.append(assistant_turn)
+
+            for tc in resp.tool_calls:
+                safe_args = scrub_sensitive_data(
+                    tc.arguments,
+                    mask_keys={"value"} if tc.name == "pc_browser_act" else None,
+                )
+                step_entry = {
+                    "step": len(steps_log) + 1,
+                    "tool": tc.name,
+                    "args": safe_args,
+                    "status": "running",
+                    "ts": config.now_cst_iso(),
+                }
+                steps_log.append(step_entry)
+                bus.publish("tool_start", step_entry)
+                _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens)
+                bus.publish("progress_updated", build_progress_snapshot())
+
+                try:
+                    result = await execute_tool(tc.name, tc.arguments, ctx)
+                    step_entry["status"] = "waiting_approval" if result.get("intercepted_by_sentinel") else ("done" if result.get("ok", True) else "error")
+                    step_entry["summary"] = str(result.get("message") or result.get("title") or result.get("error") or "完成")[:140]
+                    if tc.name in {"save_space_app", "patch_space_app"} and result.get("ok", True):
+                        saved_space_app_via_tool = True
+                    if result.get("intercepted_by_sentinel"):
+                        waiting_approval = True
+                except Exception as exc:
+                    result = {"ok": False, "error": str(exc)}
+                    step_entry["status"] = "error"
+                    step_entry["summary"] = str(exc)[:140]
+
+                bus.publish("tool_end", step_entry)
+                while ctx.events:
+                    ev_name, ev_payload = ctx.events.pop(0)
+                    bus.publish(ev_name, ev_payload)
+
+                _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens)
+                bus.publish("progress_updated", build_progress_snapshot())
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(result, ensure_ascii=False),
+                    }
+                )
+
+            # Separate assistant commentary across multi-tool turns cleanly.
+            if step_idx < max_steps and turn_deltas:
+                bus.publish("delta", {"text": "\n\n"})
+
+        final_content = "\n\n".join(p.strip() for p in final_text_parts if p.strip()).strip()
+        if is_ollama_space and not saved_space_app_via_tool and space_id and final_content:
+            extracted_html = _extract_standalone_html_block(final_content)
+            if extracted_html:
+                try:
+                    save_res = save_space_app(space_id, extracted_html, verify=True)
+                    if not save_res.get("ok"):
+                        first_errs = list(save_res.get("errors") or [])
+                        err_text_block = "\n".join(f"- {e}" for e in first_errs)
+                        verify_fail_step = {
+                            "step": len(steps_log) + 1,
+                            "tool": "verify_space_app",
+                            "args": {"space_id": space_id, "errors": first_errs},
+                            "status": "error",
+                            "ts": config.now_cst_iso(),
+                            "summary": f"沙箱试运行未通过（{len(first_errs)} 项），已触发自动修复重试",
+                        }
+                        steps_log.append(verify_fail_step)
+                        bus.publish("tool_end", verify_fail_step)
+                        _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens)
+                        bus.publish("progress_updated", build_progress_snapshot())
+
+                        # One bounded automatic self-repair turn feeding exact verifier errors back.
+                        repair_note = (
+                            f"\n\n> ⚠️ 首次沙箱试运行未通过，正在将报错回传给模型自动修复（共 {len(first_errs)} 项）...\n\n"
+                        )
+                        bus.publish("delta", {"text": repair_note})
+                        repair_messages = [
+                            *messages,
+                            {"role": "assistant", "content": final_content},
+                            {
+                                "role": "user",
+                                "content": (
+                                    "落盘前沙箱试运行检测到以下错误，原文件未保存：\n"
+                                    f"{err_text_block}\n\n"
+                                    "请逐条修复上述全部错误，重新输出唯一一个完整可运行的 ```html ... ``` 代码块"
+                                    "（所有 localStorage 访问必须包裹 try/catch，禁止 alert/confirm/prompt，动态元素用事件委托或在 render() 后绑定，完整闭合 </html>）。"
+                                ),
+                            },
+                        ]
+                        repair_parts: list[str] = []
+                        repair_splitter = ThinkTagSplitter()
+
+                        async def _emit_repair(items: list[tuple[str, str]]) -> None:
+                            for kind, piece in items:
+                                if not piece:
+                                    continue
+                                if kind == "reasoning":
+                                    bus.publish("reasoning", {"text": piece})
+                                else:
+                                    repair_parts.append(piece)
+                                    bus.publish("delta", {"text": piece})
+
+                        async def _on_repair_delta(chunk: str) -> None:
+                            await _emit_repair(repair_splitter.feed(chunk))
+
+                        async def _on_repair_reasoning(chunk: str) -> None:
+                            bus.publish("reasoning", {"text": chunk})
+
+                        repair_resp = await stream_turn(
+                            messages=repair_messages,
+                            tools=None,
+                            tier="strong",
+                            provider_id=provider_id,
+                            on_delta=_on_repair_delta,
+                            on_reasoning=_on_repair_reasoning,
+                            tool_steps_delta=1,
+                            transport=transport,
+                        )
+                        await _emit_repair(repair_splitter.flush())
+                        total_input_tokens += repair_resp.input_tokens
+                        total_output_tokens += repair_resp.output_tokens
+                        repaired_text = "".join(repair_parts).strip()
+                        repaired_html = _extract_standalone_html_block(repaired_text) if repaired_text else None
+                        if repaired_html:
+                            save_res = save_space_app(space_id, repaired_html, verify=True)
+                            extracted_html = repaired_html
+                            final_content = f"{final_content}{repair_note}{repaired_text}"
+                        else:
+                            save_res = {
+                                "ok": False,
+                                "errors": first_errs + ["自动修复轮次未能输出完整闭合的 </html> 代码块"],
+                            }
+
+                    if save_res.get("ok"):
+                        size_kb = len(extracted_html.encode("utf-8")) / 1024
+                        engine = (save_res.get("verification") or {}).get("engine", "unknown")
+                        auto_step = {
+                            "step": len(steps_log) + 1,
+                            "tool": "save_space_app",
+                            "args": {"space_id": space_id, "source": "ollama_stream_fence", "verifier": engine},
+                            "status": "done",
+                            "ts": config.now_cst_iso(),
+                            "summary": f"沙箱试运行通过并自动保存 app.html（{size_kb:.1f} KB）",
+                        }
+                        steps_log.append(auto_step)
+                        bus.publish("tool_end", auto_step)
+                        bus.publish("space_app_updated", {"space_id": space_id, "has_app": True})
+                        final_content = (
+                            f"{final_content}\n\n"
+                            f"> ✅ 已通过沙箱试运行校验（`{engine}`）并自动保存至当前空间微应用 `app.html`（{size_kb:.1f} KB），左侧预览已刷新。"
+                        )
+                    else:
+                        rem_errs = list(save_res.get("errors") or [])
+                        fail_step = {
+                            "step": len(steps_log) + 1,
+                            "tool": "save_space_app",
+                            "args": {"space_id": space_id, "source": "ollama_stream_fence", "errors": rem_errs},
+                            "status": "error",
+                            "ts": config.now_cst_iso(),
+                            "summary": f"自动修复后仍未通过沙箱校验（{len(rem_errs)} 项），已阻止落盘",
+                        }
+                        steps_log.append(fail_step)
+                        bus.publish("tool_end", fail_step)
+                        err_md = "\n".join(f"- {e}" for e in rem_errs)
+                        final_content = (
+                            f"{final_content}\n\n"
+                            f"> ⚠️ 落盘前沙箱试运行未通过（自动修复 1 次后仍存在错误，未覆盖原有 `app.html`）：\n{err_md}"
+                        )
+                except Exception as save_exc:
+                    logger.warning("Auto-save streamed HTML failed for space %s: %s", space_id, save_exc)
+            elif (
+                re.search(r"```(?:html|htm)\b", final_content, re.IGNORECASE)
+                or "<!doctype html" in final_content.lower()
+                or "<html" in final_content.lower()
+            ):
+                trunc_step = {
+                    "step": len(steps_log) + 1,
+                    "tool": "save_space_app",
+                    "args": {"space_id": space_id, "source": "ollama_stream_fence"},
+                    "status": "error",
+                    "ts": config.now_cst_iso(),
+                    "summary": "HTML 输出未闭合（缺少 </html>），已跳过保存",
+                }
+                steps_log.append(trunc_step)
+                bus.publish("tool_end", trunc_step)
+                final_content = (
+                    f"{final_content}\n\n"
+                    "> ⚠️ 检测到 HTML 输出未完整闭合（缺少 `</html>`），可能是模型触及了上下文上限或提前停止。"
+                    "已跳过覆盖原文件；可确认 `.env` 中 `OLLAMA_NUM_CTX=16384`、开启 `OLLAMA_KV_CACHE_TYPE=q8_0`，"
+                    "或改用 `qwen3.5:4b` / `qwen2.5-coder:7b` 重试。"
+                )
+
+        if not final_content:
+            final_content = "已处理完成，请查看相关卡片或活动中心。"
+
+        now = config.now_cst_iso()
+        assistant_msg_id = new_id("msg")
+        final_status = "waiting_approval" if waiting_approval else "succeeded"
+
+        with get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO messages
+                (id, space_id, task_id, role, content, attachments_json, model_used, input_tokens, output_tokens, created_at)
+                VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    assistant_msg_id,
+                    space_id,
+                    task_id,
+                    final_content,
+                    json.dumps(ctx.attachments, ensure_ascii=False),
+                    last_model,
+                    total_input_tokens,
+                    total_output_tokens,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, steps_json = ?, token_total = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (
+                    final_status,
+                    json.dumps(steps_log, ensure_ascii=False),
+                    total_input_tokens + total_output_tokens,
+                    now if final_status == "succeeded" else None,
+                    task_id,
+                ),
+            )
+            if space_id:
+                conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
+
+        done_payload = {
+            "task_id": task_id,
+            "status": final_status,
+            "message": {
+                "id": assistant_msg_id,
+                "space_id": space_id,
+                "task_id": task_id,
+                "role": "assistant",
+                "content": final_content,
+                "attachments": ctx.attachments,
+                "model_used": last_model,
+                "input_tokens": total_input_tokens,
+                "output_tokens": total_output_tokens,
+                "created_at": now,
+            },
+            "steps": steps_log,
+        }
+        bus.publish("done", done_payload)
+        bus.publish("progress_updated", build_progress_snapshot())
+
+        # Best-effort SFT trajectory logging (no-op unless sft_logging_enabled is on).
+        trajectory_messages = list(messages)
+        if not trajectory_messages or trajectory_messages[-1].get("role") != "assistant":
+            final_assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": final_content,
+            }
+            if final_turn_reasoning:
+                final_assistant_msg["reasoning_content"] = final_turn_reasoning
+            trajectory_messages.append(final_assistant_msg)
+        record_sft_trajectory(
+            task_id=task_id,
+            space_id=space_id,
+            provider_id=last_provider_id,
+            model=last_model,
+            status=final_status,
+            messages=trajectory_messages,
+            tools=TOOL_SPECS,
+            input_tokens=total_input_tokens,
+            output_tokens=total_output_tokens,
+        )
+
+        # Best-effort rolling history compression in background.
+        if transport is None:
+            asyncio.create_task(maybe_compress_history(space_id))
+
+        return done_payload
+
+    except Exception as exc:
+        logger.exception("Agent task %s failed: %s", task_id, exc)
+        now = config.now_cst_iso()
+        err_text = str(exc)[:600]
+        if messages:
+            record_sft_trajectory(
+                task_id=task_id,
+                space_id=space_id,
+                provider_id=last_provider_id,
+                model=last_model,
+                status="failed",
+                messages=messages,
+                tools=TOOL_SPECS,
+                input_tokens=total_input_tokens,
+                output_tokens=total_output_tokens,
+                error_text=err_text,
+            )
+        with get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'failed', steps_json = ?, error_text = ?, token_total = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(steps_log, ensure_ascii=False),
+                    err_text,
+                    total_input_tokens + total_output_tokens,
+                    now,
+                    task_id,
+                ),
+            )
+        bus.publish("error", {"task_id": task_id, "message": err_text})
+        bus.publish("progress_updated", build_progress_snapshot())
+        return {"task_id": task_id, "status": "failed", "error": err_text}
+
+
+def spawn_agent_task(**kwargs) -> asyncio.Task:
+    task = asyncio.create_task(run_agent_task(**kwargs))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+    return task

@@ -1,93 +1,115 @@
-# Dynamic Cognitive Loop (动态认知闭环系统)
+# Personal Mini-Muse（个人版 24h 云端数字管家）
 
-> **Agentic PKM（智能体驱动的动态知识与行动系统）** — 打通「AI 对话输出 → 个人认知内化 → 现实决策与行动优化」的最后一公里。
+> **Phase 1 MVP 已落地** — 基于 `e:\NotebookMyBuild` 升级构建，适配国内网络环境与 `4 vCPU / 3.6 GiB RAM / 40 GB SSD` 云服务器（`https://mordanours.site`）。
 
-传统的双链笔记（如 Obsidian）本质上是静态存储库，容易导致数字囤积。本系统旨在解决**“AI 信息生成带宽无限”**与**“人类认知消化带宽有限”**之间的错配问题。
-
-- **北极星指标**：不是“存储了多少字”，而是 **决策转化率（Decision Conversion Rate, DCR）**——有多少条 AI 带来的新认知，真正转化为用户的具体行动或认知校准。
+以**主对话（Primary Thread）为日常唯一入口**，随时查资料、落盘文档、定东八区定时提醒；当某件事值得长期跟进时，按需**一键派生专属「空间（Space）」并自动同步主对话上下文**。后台 24h 常驻运行在你的云服务器上，手机锁屏断网也不中断任务执行。
 
 ---
 
-## 核心特性
+## 核心特性（Phase 1）
 
-### 1. 三层动态数据流 (3-Layer Dynamic Data Flow)
-* **交互流层 (Stream Layer)**：
-  * 右下角**悬浮球捕获**，不占用主工作区视野。
-  * **7 天 TTL 自动衰减**：通过 `APScheduler` 后台定时扫描，未提炼的过期原始对话自动降权归档，避免污染核心上下文。
-* **结晶层 (Crystallized Layer)**：
-  * **功能性区分**：自动区分 **知识类 (`knowledge`，名词短语)** 与 **决策类 (`decision`，动词短语)**。
-  * **自定义目录 + 固定一级子目录**：支持自由新建/重命名目录并一键移动卡片，同时固定保留 `核心认知` 一级子目录。
-  * **动态 Schema 演进**：支持 `v1 → v2 → v3 → ...` 无限演进，升级前由用户**自定义目标字段**，并自动融合历史苏格拉底陪练回答与现实审计反馈。
-  * **Markdown 影子镜像**：SQLite 作为单一事实来源（SSOT），同时实时导出带 YAML Frontmatter 的 `.md` 文件至本地 `vault/` 目录。
-* **行动与反馈层 (Action & Feedback Layer)**：
-  * 将抽象认知转化为带理论依据的 **`If-Then` 微行动**。
-  * 提交真实执行结果与复盘后，通过确定性校准公式实时更新结晶节点的**效用权重 (`conversion_weight`)** 与**可信度 (`confidence`)**。
-
-### 2. 四大协同 Agent 体系
-1. **认知降维器 (`Distiller`)**：对抗上下文膨胀，每次强制提炼 1~3 条高密度原子认知，显式记录丢弃的噪声并计算压缩比，同时自动查重。
-2. **知行审计员 (`Execution Auditor`)**：结合用户当前精力带宽（`Low` 模式极度降维）与历史审计记忆，生成有理论支撑的简洁微实验，并在执行后完成权重校准。
-3. **苏格拉底式陪练 (`Socratic Coach`)**：支持自定义选卡与 **Easy / Medium / Hard** 三档难度；构造现实两难场景题（禁止概念默写），持久化保存历史问答与建议，对比历史回答动态精简（`condense`）或补充（`enrich`）卡片密集度，并按 FSRS 间隔调度复习。
-4. **数据结构架构师 (`Schema Architect`)**：扫描领域内重复/低效卡片，支持**核实原卡片内容**与**用户提建议重新合成**，人机审批后无损合并归档；同时支持自定义字段的 Schema 演进 Diff 预览与迁移。
-
-### 3. 3D 球形知识树 & 精力带宽切换
-* **3D 球形知识树**：基于原生 Canvas 3D 透视引擎，按 `认知中枢 → 领域 → 目录路径 → 原子认知关键词` 三层同心球壳布局（青色=知识类名词，翠绿=决策类动词，球体大小代表效用权重），支持 360° 拖拽旋转、滚轮缩放与点击节点直接发起陪练/行动。
-* **精力带宽切换 (`Low` / `Med` / `High`)**：`Low` 模式下自动屏蔽冗余面板与陪练打扰，仅保留今日唯一待执行微行动。
+- **主对话优先 + 按需派生空间（Context Promotion）**：日常聊天、调研、提醒无需强绑空间；提出「给这件事开个空间」或点「派生空间」，自动筛选主对话要点、文档与提醒并无损迁移（物理文件只存一份）。
+- **跨端响应式 PWA（iOS 手机竖屏 + 华为平板横屏三栏）**：支持 `100dvh` 安全区适配、系统键盘语音听写 + Web Speech API 辅助；前端采用纯静态 SPA（`Vite + React 19 + Tailwind CSS v4`）+ `Bearer JWT`，后期可零重写引入 Capacitor 打包原生 App。
+- **BYOK 三大通用模型协议网关**：内置 **OpenAI 兼容**（DeepSeek / 通义 / 豆包 / 智谱 / Kimi / 中转站）、**Anthropic Claude**、**Ollama（云端可达隧道地址）** 三种流式协议与 Tool Calling 适配器，配每日 Token 防烧钱上限与单轮工具步数上限。
+- **国内直连联网检索 + 防 SSRF 抓取**：内置 **博查（Bocha）/ Tavily / 自建 SearXNG** 搜索适配器 + 轻量网页正文提纯（拦截内网、回环与云元数据 IP）。
+- **持久化定时提醒与飞书/Bark 推送**：全栈锁定 `Asia/Shanghai` 东八区，SQLite 15 秒轮询触发，支持 5 位 Cron、停机 12 小时内自动补发；支持 **飞书群机器人签名卡片** 与 **iOS Bark** 推送。
+- **单人安全鉴权与 Mini Sentinel 门禁**：全量保护 `/api/*`（管理员口令 + 30 天 JWT + IP 登录防爆破限流），密钥经 `Fernet` 加密落库且接口一律脱敏；模型发起的 `delete_artifact`（L2）强制挂起审批，手机确认后才真正删除。
 
 ---
 
-## 技术栈
+## 本地快速启动（Windows）
 
-* **前端**：Vite + React 19 + TypeScript + Tailwind CSS v4 + Lucide Icons
-* **后端**：Python 3.11+ / FastAPI / Uvicorn / APScheduler / Pydantic v2 / `jsonschema`
-* **存储**：SQLite 3 (WAL) + 本地 Markdown 影子镜像 (`vault/`)
-* **模型接入**：统一 **OpenAI 兼容协议**，开箱支持 **DeepSeek API**、任意 OpenAI 兼容接口（OpenRouter / 硅基流动等）以及 **本地模型（Ollama / LM Studio）**，可在 Web 界面右上角「模型设置」中可视化配置与测试连接。
-
----
-
-## 快速开始
-
-### 环境要求
-* Python 3.11+（推荐使用 [`uv`](https://github.com/astral-sh/uv)）
-* Node.js 20+ 与 `pnpm`
-
-### 1. 安装依赖
-
-**后端：**
 ```powershell
-cd backend
-uv sync
-```
-
-**前端：**
-```powershell
-cd frontend
-pnpm install
-```
-
-### 2. 启动服务
-
-你可以直接运行根目录的一键启动脚本（Windows PowerShell）：
-```powershell
+# 一键同时拉起后端 (http://127.0.0.1:8000) 与前端 (http://localhost:5173)
 .\start_dev.ps1
 ```
 
-或分别启动前后端：
-```powershell
-# 终端 1：启动后端 (http://localhost:8000)
-cd backend
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-
-# 终端 2：启动前端 (http://localhost:5173)
-cd frontend
-pnpm dev
-```
-
-### 3. 配置模型并开始使用
-1. 浏览器打开 `http://localhost:5173/`。
-2. 点击右上角 **「模型设置」**，选择 **DeepSeek API**（或本地 Ollama），填入 API Key 后点击 **「保存并测试连接」**。
-3. 点击右下角 **悬浮球 (`+`)** 粘贴一段 AI 对话，点击 **「一键降维提炼」**，即可开启完整的认知闭环！
+本地默认开发口令：`muse123456`（登录后可在「系统设置」中修改；生产环境必须通过 `.env.production` 设置强口令 `ADMIN_PASSWORD`）。
 
 ---
 
-## 隐私与数据所有权
-* 所有个人数据（SQLite 数据库 `backend/data/cognitive_loop.db`、模型密钥 `backend/data/llm_settings.json`、Markdown 镜像 `vault/`）均**100% 存储在本地**，并已通过 `.gitignore` 严格排除，不会上传至任何远程代码仓库。
+## 外部配置指南（登录后在「系统设置」完成）
+
+1. **BYOK 模型服务商**：填入 DeepSeek / OpenAI 兼容 / Claude / 可达 Ollama 的 Base URL、模型名与 API Key，点击 **「测试连接」** 查看真实延迟与回复。
+   - *说明*：后端部署在公网云服务器时，Phase 1 的 Ollama 地址需为云服务器网络可达地址（如 Tailscale/FRP/带鉴权反代）；免组网直连个人电脑 Ollama 将在 Phase 2 **PC Companion** 联动桥开放。
+2. **联网搜索**：选择 **博查 Bocha（国内直连推荐）** 或 Tavily / 自建 SearXNG 并填入密钥。
+3. **推送通道**：
+   - **飞书群机器人**：新建内部群 → 添加「自定义机器人」→ 复制 Webhook URL（如开启「签名校验」一并填入密钥）。
+   - **iOS Bark**：安装 Bark App，复制形如 `https://api.day.app/<你的Key>` 的推送地址填入即可收到锁屏弹窗。
+   - 完成后点击 **「测试推送」** 立即验证。
+
+---
+
+## 自动化测试
+
+```powershell
+# 后端单元测试 + E2E（隔离临时数据目录，不污染本地 data/）
+cd backend
+.\.venv\Scripts\python.exe -m pytest -v
+
+# 前端类型检查与生产构建
+cd frontend
+pnpm build
+```
+
+---
+
+## 4C / 3.6GiB 国内服务器（`mordanours.site`）切换上线清场清单
+
+> **重要**：切换前请保留宿主机上的 `/etc/letsencrypt` 与 `/var/www/certbot` 目录，切勿删除 SSL 证书！
+
+### 1. 停掉并清理旧站 `cognitive-loop` 容器与镜像（释放内存和磁盘）
+
+```bash
+cd /path/to/NotebookMyBuild   # 进入服务器上的项目目录
+
+# 停止并移除旧容器（不删 SSL 证书目录）
+docker compose -f docker-compose.prod.yml down --remove-orphans
+docker rm -f cognitive-loop-api cognitive-loop-web 2>/dev/null || true
+
+# 清理不再使用的旧镜像与构建缓存（释放数 GB 空间）
+docker image prune -af
+docker builder prune -f
+df -h / && free -h
+```
+
+### 2. 拉取最新代码并生成 `.env.production`
+
+```bash
+git pull origin main
+
+cp .env.production.example .env.production
+# 生成强随机密钥（填入 .env.production 并修改 ADMIN_PASSWORD）
+python3 -c 'import secrets; print("JWT_SECRET=" + secrets.token_hex(32))'
+python3 -c 'import base64,os; print("FERNET_KEY=" + base64.urlsafe_b64encode(os.urandom(32)).decode())'
+nano .env.production
+chmod 600 .env.production
+```
+
+### 3. 构建并启动 Mini-Muse（已限制内存上限与日志轮转）
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build
+
+# 查看容器状态与内存占用
+docker compose -f docker-compose.prod.yml ps
+docker stats --no-stream
+```
+
+### 4. 上线自检
+
+```bash
+curl -sS https://mordanours.site/api/health
+```
+
+返回 `{"ok":true,"service":"mini-muse-api","timezone":"Asia/Shanghai",...}` 即部署成功。  
+用 iPhone Safari / 华为平板浏览器打开 `https://mordanours.site` → 登录后点击「添加到主屏幕」，即可作为全屏 PWA 使用。
+
+---
+
+## 目录与文档索引
+
+- 完整工程详设（v3）：[docs/mini-muse/architecture.md](./docs/mini-muse/architecture.md)
+- 上下文与服务器规格备忘：[docs/mini-muse/workflow-sync.md](./docs/mini-muse/workflow-sync.md)
+- 生产 Nginx（含 SSE 零缓冲 + WebSocket Upgrade 预留）：[infra/nginx.conf](./infra/nginx.conf)
+- 生产编排（含内存限制与日志轮转）：[docker-compose.prod.yml](./docker-compose.prod.yml)

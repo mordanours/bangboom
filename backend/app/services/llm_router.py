@@ -1,0 +1,976 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
+
+import httpx
+
+from app import config
+from app.db.database import get_conn, get_setting
+from app.services import pc_bridge
+from app.services.security import decrypt_secret
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when daily token consumption hits configured cap."""
+
+
+class ProviderNotConfiguredError(RuntimeError):
+    """Raised when no usable LLM provider/API key is configured."""
+
+
+@dataclass
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+@dataclass
+class ToolCallItem:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class LLMResponse:
+    content: str = ""
+    reasoning: str = ""
+    tool_calls: list[ToolCallItem] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    model: str = ""
+    provider_id: str = ""
+
+
+DeltaCallback = Callable[[str], Awaitable[None]]
+ReasoningCallback = Callable[[str], Awaitable[None]]
+ToolProgressCallback = Callable[[str, int], Awaitable[None]]
+
+
+def _streaming_timeout() -> httpx.Timeout:
+    """Disable read timeout so large file/micro-app streams run until completion."""
+    return httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, int(len(text) / 1.6))
+
+
+def _safe_parse_json(raw: str | dict[str, Any] | None) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                return parsed if isinstance(parsed, dict) else {"value": parsed}
+            except json.JSONDecodeError:
+                pass
+        return {}
+
+
+def normalize_openai_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    if re.search(r"/(v\d+|openai)$", base):
+        return f"{base}/chat/completions"
+    return f"{base}/v1/chat/completions"
+
+
+def normalize_anthropic_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/messages"):
+        return base
+    if base.endswith("/v1"):
+        return f"{base}/messages"
+    return f"{base}/v1/messages"
+
+
+def normalize_ollama_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/api/chat"):
+        return base
+    if base.endswith("/v1"):
+        base = base[:-3].rstrip("/")
+    return f"{base}/api/chat"
+
+
+def is_local_or_lan_host(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+        return True
+    if host.startswith(("192.168.", "10.")):
+        return True
+    if re.match(r"^172\.(1[6-9]|2\d|3[0-1])\.", host):
+        return True
+    return False
+
+
+def running_in_docker() -> bool:
+    return Path("/.dockerenv").exists()
+
+
+def is_bridge_ollama_url(base_url: str) -> bool:
+    lower = (base_url or "").strip().lower()
+    return lower.startswith(("bridge://", "pc-companion://"))
+
+
+def ollama_reachability_hint(base_url: str) -> str | None:
+    if is_bridge_ollama_url(base_url):
+        status = pc_bridge.get_bridge_status()
+        if status.get("connected"):
+            device = status.get("device_name") or "PC Companion"
+            return f"已通过 PC 联动桥连接个人电脑「{device}」的本地 Ollama。"
+        return (
+            "当前配置为 PC 联动桥隧道模式，但个人电脑（PC Companion）当前离线。"
+            "请在电脑端启动 companion.py 建立连接后再使用。"
+        )
+    if is_local_or_lan_host(base_url) and running_in_docker():
+        return (
+            "检测到当前后端运行在云服务器 Docker 容器内，无法直接访问本机/局域网地址。"
+            "Phase 1 请填写云服务器可达的 Tailscale/FRP/公网鉴权反代地址；"
+            "若要免组网穿透本地电脑 Ollama，请将地址设为 bridge://ollama 并在电脑端运行 PC Companion。"
+        )
+    return None
+
+
+def get_today_cst() -> str:
+    return config.now_cst().strftime("%Y-%m-%d")
+
+
+def get_today_usage_summary() -> dict[str, int]:
+    today = get_today_cst()
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(tool_steps), 0) AS tool_steps
+            FROM token_usage_daily
+            WHERE date_cst = ?
+            """,
+            (today,),
+        ).fetchone()
+    inp = int(row["input_tokens"]) if row else 0
+    out = int(row["output_tokens"]) if row else 0
+    steps = int(row["tool_steps"]) if row else 0
+    cap = int(get_setting("daily_token_cap", "500000") or 500000)
+    return {
+        "date_cst": today,
+        "input_tokens": inp,
+        "output_tokens": out,
+        "total_tokens": inp + out,
+        "tool_steps": steps,
+        "daily_token_cap": cap,
+    }
+
+
+def check_daily_budget() -> None:
+    usage = get_today_usage_summary()
+    if usage["total_tokens"] >= usage["daily_token_cap"]:
+        raise BudgetExceededError(
+            f"已触及今日 Token 防烧钱上限（{usage['total_tokens']} / {usage['daily_token_cap']}）。"
+            "请在「系统设置」中调高每日上限，或等待明日 00:00（东八区）自动重置。"
+        )
+
+
+def record_token_usage(
+    provider_id: str,
+    input_tokens: int,
+    output_tokens: int,
+    tool_steps: int = 0,
+) -> None:
+    today = get_today_cst()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO token_usage_daily (date_cst, provider_id, input_tokens, output_tokens, tool_steps)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(date_cst, provider_id) DO UPDATE SET
+                input_tokens = input_tokens + excluded.input_tokens,
+                output_tokens = output_tokens + excluded.output_tokens,
+                tool_steps = tool_steps + excluded.tool_steps
+            """,
+            (today, provider_id, max(0, input_tokens), max(0, output_tokens), max(0, tool_steps)),
+        )
+
+
+def load_provider(provider_id: str | None = None) -> dict[str, Any]:
+    with get_conn() as conn:
+        if provider_id:
+            row = conn.execute(
+                "SELECT * FROM llm_providers WHERE id = ?",
+                (provider_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM llm_providers WHERE enabled = 1 ORDER BY is_default DESC, created_at ASC LIMIT 1"
+            ).fetchone()
+    if not row:
+        raise ProviderNotConfiguredError("未找到可用的模型服务商配置，请先在「系统设置」中添加。")
+    data = dict(row)
+    data["api_key"] = decrypt_secret(data.get("api_key_enc", ""))
+    return data
+
+
+def _messages_to_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "tool":
+            converted.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": msg.get("tool_call_id", "call_0"),
+                    "content": str(msg.get("content", "")),
+                }
+            )
+        elif role == "assistant" and msg.get("tool_calls"):
+            converted.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": [
+                        {
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tc["name"],
+                                "arguments": json.dumps(tc.get("arguments", {}), ensure_ascii=False),
+                            },
+                        }
+                        for tc in msg["tool_calls"]
+                    ],
+                }
+            )
+        else:
+            converted.append({"role": role, "content": str(msg.get("content", ""))})
+    return converted
+
+
+def _tools_to_openai(tools: list[ToolSpec] | None) -> list[dict[str, Any]]:
+    if not tools:
+        return []
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            },
+        }
+        for t in tools
+    ]
+
+
+def _messages_to_anthropic(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    system_parts: list[str] = []
+    converted: list[dict[str, Any]] = []
+
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "system":
+            if msg.get("content"):
+                system_parts.append(str(msg["content"]))
+            continue
+
+        if role == "assistant" and msg.get("tool_calls"):
+            blocks: list[dict[str, Any]] = []
+            if msg.get("content"):
+                blocks.append({"type": "text", "text": str(msg["content"])})
+            for tc in msg["tool_calls"]:
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": tc["id"],
+                        "name": tc["name"],
+                        "input": tc.get("arguments", {}),
+                    }
+                )
+            converted.append({"role": "assistant", "content": blocks})
+            continue
+
+        if role == "tool":
+            tool_result_block = {
+                "type": "tool_result",
+                "tool_use_id": msg.get("tool_call_id", "call_0"),
+                "content": str(msg.get("content", "")),
+            }
+            if converted and converted[-1]["role"] == "user" and isinstance(converted[-1]["content"], list):
+                converted[-1]["content"].append(tool_result_block)
+            else:
+                converted.append({"role": "user", "content": [tool_result_block]})
+            continue
+
+        text = str(msg.get("content", ""))
+        if converted and converted[-1]["role"] == role and isinstance(converted[-1]["content"], str):
+            converted[-1]["content"] += "\n\n" + text
+        else:
+            converted.append({"role": role, "content": text})
+
+    return "\n\n".join(system_parts), converted
+
+
+def _tools_to_anthropic(tools: list[ToolSpec] | None) -> list[dict[str, Any]]:
+    if not tools:
+        return []
+    return [
+        {
+            "name": t.name,
+            "description": t.description,
+            "input_schema": t.parameters,
+        }
+        for t in tools
+    ]
+
+
+class OpenAICompatibleAdapter:
+    async def stream_turn(
+        self,
+        *,
+        provider: dict[str, Any],
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        on_delta: DeltaCallback | None = None,
+        on_reasoning: ReasoningCallback | None = None,
+        on_tool_progress: ToolProgressCallback | None = None,
+        temperature: float = 0.4,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> LLMResponse:
+        url = normalize_openai_url(provider["base_url"])
+        headers = {"Content-Type": "application/json"}
+        if provider.get("api_key"):
+            headers["Authorization"] = f"Bearer {provider['api_key']}"
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": _messages_to_openai(messages),
+            "stream": True,
+            "temperature": temperature,
+        }
+        if tools:
+            payload["tools"] = _tools_to_openai(tools)
+            payload["tool_choice"] = "auto"
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_buffers: dict[int, dict[str, str]] = {}
+        tool_bytes: dict[int, int] = {}
+        tool_last_reported: dict[int, int] = {}
+        input_tokens = 0
+        output_tokens = 0
+
+        async with httpx.AsyncClient(timeout=_streaming_timeout(), transport=transport) as client:
+            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
+                    raise RuntimeError(f"OpenAI 兼容接口返回 HTTP {resp.status_code}: {err_body}")
+
+                async for line in resp.aiter_lines():
+                    raw = line.strip()
+                    if not raw or raw.startswith(":"):
+                        continue
+                    if not raw.startswith("data:"):
+                        continue
+                    data_str = raw[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        input_tokens = max(input_tokens, int(usage.get("prompt_tokens") or 0))
+                        output_tokens = max(output_tokens, int(usage.get("completion_tokens") or 0))
+
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+
+                    reasoning_delta = delta.get("reasoning_content")
+                    if reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
+                        if on_reasoning:
+                            await on_reasoning(reasoning_delta)
+
+                    text_delta = delta.get("content")
+                    if text_delta:
+                        content_parts.append(text_delta)
+                        if on_delta:
+                            await on_delta(text_delta)
+
+                    for tc in delta.get("tool_calls") or []:
+                        idx = int(tc.get("index", 0))
+                        buf = tool_buffers.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if tc.get("id"):
+                            buf["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            buf["name"] += fn["name"]
+                            if on_tool_progress and buf["name"] and tool_last_reported.get(idx, -1) < 0:
+                                tool_last_reported[idx] = 0
+                                await on_tool_progress(buf["name"], tool_bytes.get(idx, 0))
+                        if fn.get("arguments"):
+                            arg_chunk = str(fn["arguments"])
+                            buf["arguments"] += arg_chunk
+                            new_total = tool_bytes.get(idx, 0) + len(arg_chunk.encode("utf-8"))
+                            tool_bytes[idx] = new_total
+                            if on_tool_progress and buf["name"] and (new_total - tool_last_reported.get(idx, 0) >= 512):
+                                tool_last_reported[idx] = new_total
+                                await on_tool_progress(buf["name"], new_total)
+
+        final_content = "".join(content_parts)
+        final_reasoning = "".join(reasoning_parts)
+        tool_calls = [
+            ToolCallItem(
+                id=buf["id"] or f"call_{idx}",
+                name=buf["name"],
+                arguments=_safe_parse_json(buf["arguments"]),
+            )
+            for idx, buf in sorted(tool_buffers.items())
+            if buf["name"]
+        ]
+        if input_tokens == 0:
+            input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        if output_tokens == 0:
+            output_tokens = estimate_tokens(final_content + final_reasoning + json.dumps([t.arguments for t in tool_calls], ensure_ascii=False))
+
+        return LLMResponse(
+            content=final_content,
+            reasoning=final_reasoning,
+            tool_calls=tool_calls,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            model=model,
+            provider_id=provider["id"],
+        )
+
+
+class AnthropicAdapter:
+    async def stream_turn(
+        self,
+        *,
+        provider: dict[str, Any],
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        on_delta: DeltaCallback | None = None,
+        on_reasoning: ReasoningCallback | None = None,
+        on_tool_progress: ToolProgressCallback | None = None,
+        temperature: float = 0.4,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> LLMResponse:
+        url = normalize_anthropic_url(provider["base_url"])
+        headers = {
+            "Content-Type": "application/json",
+            "anthropic-version": "2023-06-01",
+            "x-api-key": provider.get("api_key", ""),
+        }
+        system_prompt, anthropic_msgs = _messages_to_anthropic(messages)
+        payload: dict[str, Any] = {
+            "model": model,
+            "max_tokens": 4096,
+            "messages": anthropic_msgs,
+            "stream": True,
+            "temperature": temperature,
+        }
+        if system_prompt:
+            payload["system"] = system_prompt
+        if tools:
+            payload["tools"] = _tools_to_anthropic(tools)
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_blocks: dict[int, dict[str, str]] = {}
+        tool_bytes: dict[int, int] = {}
+        tool_last_reported: dict[int, int] = {}
+        input_tokens = 0
+        output_tokens = 0
+
+        async with httpx.AsyncClient(timeout=_streaming_timeout(), transport=transport) as client:
+            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
+                    raise RuntimeError(f"Anthropic 接口返回 HTTP {resp.status_code}: {err_body}")
+
+                async for line in resp.aiter_lines():
+                    raw = line.strip()
+                    if not raw or not raw.startswith("data:"):
+                        continue
+                    data_str = raw[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    etype = evt.get("type")
+                    if etype == "message_start":
+                        usage = (evt.get("message") or {}).get("usage") or {}
+                        input_tokens = max(input_tokens, int(usage.get("input_tokens") or 0))
+                    elif etype == "message_delta":
+                        usage = evt.get("usage") or {}
+                        output_tokens = max(output_tokens, int(usage.get("output_tokens") or 0))
+                    elif etype == "content_block_start":
+                        idx = int(evt.get("index", 0))
+                        block = evt.get("content_block") or {}
+                        if block.get("type") == "tool_use":
+                            initial_input = block.get("input")
+                            arg_seed = (
+                                json.dumps(initial_input, ensure_ascii=False)
+                                if isinstance(initial_input, dict) and initial_input
+                                else ""
+                            )
+                            tool_blocks[idx] = {
+                                "id": block.get("id") or f"toolu_{idx}",
+                                "name": block.get("name") or "",
+                                "arguments": arg_seed,
+                            }
+                            tool_bytes[idx] = len(arg_seed.encode("utf-8"))
+                            if on_tool_progress and tool_blocks[idx]["name"]:
+                                tool_last_reported[idx] = tool_bytes[idx]
+                                await on_tool_progress(tool_blocks[idx]["name"], tool_bytes[idx])
+                    elif etype == "content_block_delta":
+                        idx = int(evt.get("index", 0))
+                        delta = evt.get("delta") or {}
+                        dtype = delta.get("type")
+                        if dtype == "text_delta" and delta.get("text"):
+                            content_parts.append(delta["text"])
+                            if on_delta:
+                                await on_delta(delta["text"])
+                        elif dtype == "thinking_delta" and delta.get("thinking"):
+                            reasoning_parts.append(delta["thinking"])
+                            if on_reasoning:
+                                await on_reasoning(delta["thinking"])
+                        elif dtype == "input_json_delta" and delta.get("partial_json"):
+                            buf = tool_blocks.setdefault(idx, {"id": f"toolu_{idx}", "name": "", "arguments": ""})
+                            p_json = str(delta["partial_json"])
+                            buf["arguments"] += p_json
+                            new_total = tool_bytes.get(idx, 0) + len(p_json.encode("utf-8"))
+                            tool_bytes[idx] = new_total
+                            if on_tool_progress and buf["name"] and (new_total - tool_last_reported.get(idx, 0) >= 512):
+                                tool_last_reported[idx] = new_total
+                                await on_tool_progress(buf["name"], new_total)
+
+        final_content = "".join(content_parts)
+        final_reasoning = "".join(reasoning_parts)
+        tool_calls = [
+            ToolCallItem(
+                id=buf["id"],
+                name=buf["name"],
+                arguments=_safe_parse_json(buf["arguments"]),
+            )
+            for _idx, buf in sorted(tool_blocks.items())
+            if buf["name"]
+        ]
+        if input_tokens == 0:
+            input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        if output_tokens == 0:
+            output_tokens = estimate_tokens(final_content + final_reasoning)
+
+        return LLMResponse(
+            content=final_content,
+            reasoning=final_reasoning,
+            tool_calls=tool_calls,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            model=model,
+            provider_id=provider["id"],
+        )
+
+
+def _build_ollama_chat_payload(
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[ToolSpec] | None,
+    temperature: float,
+    *,
+    num_ctx: int | None = None,
+    think: bool | None = None,
+) -> dict[str, Any]:
+    ollama_msgs: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "tool":
+            ollama_msgs.append({"role": "tool", "content": str(msg.get("content", ""))})
+        elif role == "assistant" and msg.get("tool_calls"):
+            ollama_msgs.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": [
+                        {"function": {"name": tc["name"], "arguments": tc.get("arguments", {})}}
+                        for tc in msg["tool_calls"]
+                    ],
+                }
+            )
+        else:
+            ollama_msgs.append({"role": role, "content": str(msg.get("content", ""))})
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": ollama_msgs,
+        "stream": True,
+        "think": config.OLLAMA_THINK if think is None else think,
+        "options": {
+            "temperature": temperature,
+            "num_ctx": num_ctx or config.OLLAMA_NUM_CTX,
+        },
+    }
+    if tools:
+        payload["tools"] = _tools_to_openai(tools)
+    return payload
+
+
+def _parse_ollama_tool_calls(
+    raw_tool_calls: list[dict[str, Any]] | None,
+    offset: int = 0,
+) -> list[ToolCallItem]:
+    parsed: list[ToolCallItem] = []
+    for idx, tc in enumerate(raw_tool_calls or []):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        parsed.append(
+            ToolCallItem(
+                id=str(tc.get("id") or f"ollama_call_{offset + idx}"),
+                name=name,
+                arguments=_safe_parse_json(fn.get("arguments")),
+            )
+        )
+    return parsed
+
+
+class OllamaAdapter:
+    async def _stream_via_bridge(
+        self,
+        *,
+        provider: dict[str, Any],
+        model: str,
+        messages: list[dict[str, Any]],
+        payload: dict[str, Any],
+        on_delta: DeltaCallback | None,
+        on_reasoning: ReasoningCallback | None,
+    ) -> LLMResponse:
+        streamed_parts: list[str] = []
+        reasoning_parts: list[str] = []
+
+        async def _on_stream(chunk: dict[str, Any]) -> None:
+            msg_chunk = chunk.get("message") if isinstance(chunk.get("message"), dict) else {}
+            r_delta = chunk.get("thinking")
+            if r_delta is None:
+                r_delta = msg_chunk.get("thinking")
+            if r_delta:
+                r_text = str(r_delta)
+                reasoning_parts.append(r_text)
+                if on_reasoning:
+                    await on_reasoning(r_text)
+
+            delta = chunk.get("delta")
+            if delta is None:
+                delta = msg_chunk.get("content")
+            if delta:
+                text = str(delta)
+                streamed_parts.append(text)
+                if on_delta:
+                    await on_delta(text)
+
+        rpc_params: dict[str, Any] = {
+            "model": model,
+            "messages": payload["messages"],
+            "options": payload.get("options") or {},
+            "stream": True,
+        }
+        if "think" in payload:
+            rpc_params["think"] = payload["think"]
+        if "tools" in payload:
+            rpc_params["tools"] = payload["tools"]
+
+        parsed_url = urlparse(provider["base_url"].strip())
+        netloc = (parsed_url.netloc or "").strip()
+        if netloc and (":" in netloc or "." in netloc):
+            rpc_params["ollama_url"] = f"http://{netloc}"
+
+        try:
+            result = await pc_bridge.call_pc_rpc(
+                "ollama_chat",
+                rpc_params,
+                timeout=config.OLLAMA_TIMEOUT_SECONDS,
+                on_stream=_on_stream,
+            )
+        except pc_bridge.BridgeOfflineError as exc:
+            raise RuntimeError(
+                "PC Companion 当前离线，无法穿透调用个人电脑本地 Ollama。"
+                "请先在电脑端启动 companion.py 守护进程后再试。"
+            ) from exc
+        except pc_bridge.BridgeRPCError as exc:
+            raise RuntimeError(f"PC Companion 调用本地 Ollama 失败: {exc}") from exc
+
+        res_dict = result if isinstance(result, dict) else {"content": str(result or "")}
+        msg_obj = res_dict.get("message") if isinstance(res_dict.get("message"), dict) else {}
+        final_content = str(
+            res_dict.get("content")
+            if res_dict.get("content") is not None
+            else (msg_obj.get("content") or "".join(streamed_parts))
+        )
+        final_reasoning = str(
+            res_dict.get("thinking")
+            if res_dict.get("thinking") is not None
+            else (msg_obj.get("thinking") or "".join(reasoning_parts))
+        )
+
+        if not streamed_parts and final_content and on_delta:
+            chunk_size = 24
+            for i in range(0, len(final_content), chunk_size):
+                await on_delta(final_content[i : i + chunk_size])
+
+        raw_tcs = res_dict.get("tool_calls")
+        if raw_tcs is None:
+            raw_tcs = msg_obj.get("tool_calls")
+        tool_calls = _parse_ollama_tool_calls(raw_tcs)
+
+        input_tokens = int(res_dict.get("input_tokens") or res_dict.get("prompt_eval_count") or 0)
+        output_tokens = int(res_dict.get("output_tokens") or res_dict.get("eval_count") or 0)
+        if input_tokens == 0:
+            input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        if output_tokens == 0:
+            output_tokens = estimate_tokens(final_content or final_reasoning)
+
+        return LLMResponse(
+            content=final_content,
+            reasoning=final_reasoning,
+            tool_calls=tool_calls,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            model=str(res_dict.get("model") or model),
+            provider_id=provider["id"],
+        )
+
+    async def stream_turn(
+        self,
+        *,
+        provider: dict[str, Any],
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec] | None = None,
+        on_delta: DeltaCallback | None = None,
+        on_reasoning: ReasoningCallback | None = None,
+        on_tool_progress: ToolProgressCallback | None = None,
+        temperature: float = 0.4,
+        transport: httpx.AsyncBaseTransport | None = None,
+        think: bool | None = None,
+    ) -> LLMResponse:
+        payload = _build_ollama_chat_payload(
+            model, messages, tools, temperature, think=think
+        )
+        if is_bridge_ollama_url(provider["base_url"]):
+            return await self._stream_via_bridge(
+                provider=provider,
+                model=model,
+                messages=messages,
+                payload=payload,
+                on_delta=on_delta,
+                on_reasoning=on_reasoning,
+            )
+
+        url = normalize_ollama_url(provider["base_url"])
+        headers = {"Content-Type": "application/json"}
+        if provider.get("api_key"):
+            headers["Authorization"] = f"Bearer {provider['api_key']}"
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls: list[ToolCallItem] = []
+        input_tokens = 0
+        output_tokens = 0
+
+        async with httpx.AsyncClient(timeout=_streaming_timeout(), transport=transport) as client:
+            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
+                    hint = ollama_reachability_hint(provider["base_url"])
+                    detail = f"Ollama 接口返回 HTTP {resp.status_code}: {err_body}"
+                    raise RuntimeError(f"{detail} | {hint}" if hint else detail)
+
+                async for line in resp.aiter_lines():
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        chunk = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+
+                    message = chunk.get("message") or {}
+                    thinking_delta = message.get("thinking")
+                    if thinking_delta:
+                        reasoning_parts.append(thinking_delta)
+                        if on_reasoning:
+                            await on_reasoning(thinking_delta)
+
+                    text_delta = message.get("content")
+                    if text_delta:
+                        content_parts.append(text_delta)
+                        if on_delta:
+                            await on_delta(text_delta)
+
+                    parsed_tcs = _parse_ollama_tool_calls(message.get("tool_calls"), offset=len(tool_calls))
+                    if parsed_tcs:
+                        tool_calls.extend(parsed_tcs)
+                        if on_tool_progress:
+                            for tc in parsed_tcs:
+                                b_len = len(json.dumps(tc.arguments, ensure_ascii=False).encode("utf-8"))
+                                await on_tool_progress(tc.name, b_len)
+
+                    if chunk.get("prompt_eval_count"):
+                        input_tokens = max(input_tokens, int(chunk["prompt_eval_count"]))
+                    if chunk.get("eval_count"):
+                        output_tokens = max(output_tokens, int(chunk["eval_count"]))
+
+        final_content = "".join(content_parts)
+        final_reasoning = "".join(reasoning_parts)
+        if input_tokens == 0:
+            input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        if output_tokens == 0:
+            output_tokens = estimate_tokens(final_content or final_reasoning)
+
+        return LLMResponse(
+            content=final_content,
+            reasoning=final_reasoning,
+            tool_calls=tool_calls,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            model=model,
+            provider_id=provider["id"],
+        )
+
+
+ADAPTERS = {
+    "openai": OpenAICompatibleAdapter(),
+    "anthropic": AnthropicAdapter(),
+    "ollama": OllamaAdapter(),
+}
+
+
+async def stream_turn(
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[ToolSpec] | None = None,
+    tier: str = "strong",
+    provider_id: str | None = None,
+    provider_override: dict[str, Any] | None = None,
+    on_delta: DeltaCallback | None = None,
+    on_reasoning: ReasoningCallback | None = None,
+    on_tool_progress: ToolProgressCallback | None = None,
+    temperature: float = 0.4,
+    tool_steps_delta: int = 0,
+    transport: httpx.AsyncBaseTransport | None = None,
+    skip_budget_check: bool = False,
+) -> LLMResponse:
+    if not skip_budget_check:
+        check_daily_budget()
+
+    provider = provider_override if provider_override is not None else load_provider(provider_id)
+    protocol = provider["protocol"]
+    if protocol not in ADAPTERS:
+        raise RuntimeError(f"不支持的模型协议: {protocol}")
+    if protocol in {"openai", "anthropic"} and not provider.get("api_key"):
+        raise ProviderNotConfiguredError(
+            f"模型服务商「{provider['name']}」尚未填写 API Key，请前往「系统设置」配置。"
+        )
+    if provider.get("api_key"):
+        try:
+            provider["api_key"].encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ProviderNotConfiguredError(
+                f"模型服务商「{provider['name']}」的 API Key 包含中文或非 ASCII 字符，请清空输入框后重新粘贴纯英文/数字密钥。"
+            ) from exc
+
+    model = provider["fast_model"] if tier == "fast" else provider["strong_model"]
+    adapter = ADAPTERS[protocol]
+    adapter_kwargs: dict[str, Any] = {
+        "provider": provider,
+        "model": model,
+        "messages": messages,
+        "tools": tools,
+        "on_delta": on_delta,
+        "on_reasoning": on_reasoning,
+        "on_tool_progress": on_tool_progress,
+        "temperature": temperature,
+        "transport": transport,
+    }
+    if protocol == "ollama" and tier == "fast":
+        adapter_kwargs["think"] = False
+    response = await adapter.stream_turn(**adapter_kwargs)
+    record_token_usage(
+        provider["id"],
+        response.input_tokens,
+        response.output_tokens,
+        tool_steps=tool_steps_delta,
+    )
+    return response
+
+
+async def test_provider_connection(
+    provider: dict[str, Any],
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    hint = ollama_reachability_hint(provider["base_url"]) if provider["protocol"] == "ollama" else None
+    t0 = time.perf_counter()
+    try:
+        resp = await stream_turn(
+            messages=[{"role": "user", "content": "请仅回复 OK"}],
+            tier="fast",
+            provider_override=provider,
+            temperature=0.0,
+            transport=transport,
+            skip_budget_check=True,
+        )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": True,
+            "latency_ms": latency_ms,
+            "model": resp.model,
+            "reply_preview": (resp.content or "").strip()[:80],
+            "hint": hint,
+            "error_detail": None,
+        }
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": False,
+            "latency_ms": latency_ms,
+            "model": provider.get("fast_model", ""),
+            "reply_preview": "",
+            "hint": hint,
+            "error_detail": str(exc),
+        }

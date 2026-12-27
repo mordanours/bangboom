@@ -1,0 +1,1279 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from croniter import croniter
+
+from app import config
+from app.db.database import get_conn, new_id
+from app.services import pc_bridge, progress_store, sandbox_runner, space_app_store, vault
+from app.services.artifacts_store import (
+    create_markdown_artifact,
+    get_artifact_record,
+    read_artifact_text,
+)
+from app.services.context_builder import get_space_memory_path
+from app.services.llm_router import ToolSpec
+from app.services.notifier import dispatch_notification
+from app.services.promoter import promote_from_main_thread
+from app.services.security import encrypt_secret
+from app.services.web_research import SSRFBlockedError, web_fetch, web_search
+
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?:^|_)(?:token|access_token|refresh_token|client_secret|secret|password|passwd|pwd|api_key|apikey|authorization|cookie|cookies|code_verifier|private_key)(?:$|_)",
+    re.IGNORECASE,
+)
+_SAFE_KEY_SUFFIXES = ("_masked", "_id", "_expires_at", "_type", "_url", "_count")
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/=]{8,}", re.IGNORECASE),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"\b(?:ntn|secret)_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bmuse_pc_[A-Za-z0-9_\-]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(
+        r"((?:access_token|refresh_token|client_secret|api_key|password|token)['\"]?\s*[:=]\s*['\"]?)([^\s'\"&,;}{]+)",
+        re.IGNORECASE,
+    ),
+)
+_BROWSER_SENSITIVE_TERMS = (
+    "password",
+    "passwd",
+    "pwd",
+    "otp",
+    "验证码",
+    "支付",
+    "付款",
+    "结算",
+    "下单",
+    "提交订单",
+    "删除",
+    "checkout",
+    "pay",
+    "buy now",
+    "delete",
+    "transfer",
+    "confirm",
+)
+_BROWSER_ALLOWED_ACTIONS = {"click", "fill", "select", "scroll", "back", "navigate"}
+
+
+def scrub_sensitive_text(text: str) -> str:
+    """Redact common bearer tokens, PATs, and secret key=value pairs from text."""
+    out = str(text or "")
+    out = _SECRET_VALUE_PATTERNS[0].sub(r"\1***", out)
+    for pat in _SECRET_VALUE_PATTERNS[1:-1]:
+        out = pat.sub("***", out)
+    out = _SECRET_VALUE_PATTERNS[-1].sub(r"\1***", out)
+    return out
+
+
+def scrub_sensitive_data(obj: Any, *, mask_keys: set[str] | None = None, depth: int = 0) -> Any:
+    """Recursively mask secret-like keys and token strings without altering boolean flags."""
+    if depth > 8:
+        return "[truncated]"
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_s = str(k)
+            lower_k = key_s.lower()
+            is_flag = (
+                lower_k.startswith(("has_", "is_"))
+                or lower_k.endswith(_SAFE_KEY_SUFFIXES)
+                or isinstance(v, bool)
+            )
+            if (mask_keys and lower_k in mask_keys) or (not is_flag and _SENSITIVE_KEY_RE.search(key_s)):
+                cleaned[key_s] = "***" if v not in (None, "") else v
+            else:
+                cleaned[key_s] = scrub_sensitive_data(v, mask_keys=mask_keys, depth=depth + 1)
+        return cleaned
+    if isinstance(obj, list):
+        return [scrub_sensitive_data(item, mask_keys=mask_keys, depth=depth + 1) for item in obj]
+    if isinstance(obj, str):
+        return scrub_sensitive_text(obj)
+    return obj
+
+
+def _strip_secret_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Drop accidental token/secret keys from user/model-supplied connector params."""
+    out: dict[str, Any] = {}
+    for k, v in params.items():
+        key_s = str(k)
+        lower_k = key_s.lower()
+        is_safe = lower_k.startswith(("has_", "is_")) or lower_k.endswith(_SAFE_KEY_SUFFIXES) or isinstance(v, bool)
+        if not is_safe and _SENSITIVE_KEY_RE.search(key_s):
+            continue
+        out[key_s] = v
+    return out
+
+
+def _validate_http_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
+def _match_sensitive_browser_target(*, action: str, ref: str, value: str, target_label: str) -> str | None:
+    haystack = " ".join(part for part in (target_label, ref, action, value) if part).lower()
+    if not haystack:
+        return None
+    for term in _BROWSER_SENSITIVE_TERMS:
+        if term in haystack:
+            return term
+    return None
+
+
+def _takeover_guidance(reason: str = "") -> str:
+    prefix = f"检测到人工接管节点（{reason}）。" if reason else "当前页面需要人工接管或处于接管暂停状态。"
+    return (
+        f"{prefix}请在本地电脑打开的隔离 Chrome 窗口中手动完成登录/扫码/验证码/二次验证或支付操作，"
+        "完成后调用 `pc_browser_takeover(mode=\"resume\")` 恢复自动操作（系统绝不会尝试绕过验证码或登录墙）。"
+    )
+
+
+@dataclass
+class ToolExecContext:
+    task_id: str
+    current_space_id: str | None = None
+    source_msg_id: str | None = None
+    provider_id: str | None = None
+    transport: httpx.AsyncBaseTransport | None = None
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+
+TOOL_SPECS: list[ToolSpec] = [
+    ToolSpec(
+        name="web_search",
+        description="【L0】联网检索公开资料（国内直连 Bocha / Tavily / SearXNG）。用于查最新文献、资讯、技术资料。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索关键词"},
+                "max_results": {"type": "integer", "description": "返回条数（1-10）", "default": 5},
+            },
+            "required": ["query"],
+        },
+    ),
+    ToolSpec(
+        name="web_fetch",
+        description="【L0 永久免费免Key】抓取并提取指定公开网页的正文文本（已内置防 SSRF 安全拦截）。当用户粘贴链接、发现来源链接，或 web_search 未配置/失败时优先调用；支持 max_chars / offset 分段续读与链接提取。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "要读取的 http/https 网址"},
+                "max_chars": {"type": "integer", "description": "最大返回字符数（500-20000，默认 8000）", "default": 8000},
+                "offset": {"type": "integer", "description": "分页起始字符偏移量（默认 0）", "default": 0},
+                "include_links": {"type": "boolean", "description": "是否提取页面中的公开 http/https 链接（默认 true）", "default": True},
+            },
+            "required": ["url"],
+        },
+    ),
+    ToolSpec(
+        name="read_artifact",
+        description="【L0】读取云盘中已有文档（artifact_id）的内容，用于基于既有资料继续分析。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "artifact_id": {"type": "string", "description": "文档 ID，如 art_xxx"},
+            },
+            "required": ["artifact_id"],
+        },
+    ),
+    ToolSpec(
+        name="save_artifact",
+        description="【L1】将调研汇总、方案草稿或笔记保存为 Markdown 文档落盘到云盘，并在对话中展示文档预览卡。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "文档标题"},
+                "content_md": {"type": "string", "description": "完整 Markdown 正文"},
+                "summary": {"type": "string", "description": "100 字以内摘要"},
+                "space_id": {"type": "string", "description": "可选：归属空间 ID；主对话可留空"},
+            },
+            "required": ["title", "content_md"],
+        },
+    ),
+    ToolSpec(
+        name="create_reminder",
+        description="【L1】创建东八区定时提醒（支持单次或 5 位 cron 周期提醒），到点推送到飞书/Bark 与前端。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "提醒标题"},
+                "trigger_at_cst": {"type": "string", "description": "ISO 8601 东八区触发时间，例如 2026-12-27T20:00:00+08:00"},
+                "detail": {"type": "string", "description": "提醒备注或执行建议"},
+                "cron_expr": {"type": "string", "description": "可选：标准 5 位 cron 表达式（如 0 9 * * *）"},
+                "artifact_id": {"type": "string", "description": "可选：关联文档 ID"},
+                "space_id": {"type": "string", "description": "可选：关联空间 ID"},
+            },
+            "required": ["title", "trigger_at_cst"],
+        },
+    ),
+    ToolSpec(
+        name="update_profile_or_memory",
+        description="【L1】向用户个人长期画像 profile.md、AI 人设 persona.md、全局长期记忆 memory.md 或当前空间专属 memory.md 追加一条重要偏好/结论。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "enum": ["profile", "persona", "global_memory", "space_memory"]},
+                "new_bullet": {"type": "string", "description": "要追加的一条简洁要点"},
+            },
+            "required": ["target", "new_bullet"],
+        },
+    ),
+    ToolSpec(
+        name="route_to_space",
+        description="【L1】从主对话向已有的某个空间投递一条笔记或待办清单项，无需切换页面。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "space_id": {"type": "string", "description": "目标空间 ID"},
+                "note": {"type": "string", "description": "可选：追加到该空间 memory.md 的内容"},
+                "checklist_item": {"type": "string", "description": "可选：新增到该空间微看板清单的待办"},
+            },
+            "required": ["space_id"],
+        },
+    ),
+    ToolSpec(
+        name="promote_to_space",
+        description="【L1】仅在用户明确要求围绕某个主题开一个新空间时调用：自动筛选主对话相关记录、文档与提醒并同步进新空间。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "suggested_name": {"type": "string", "description": "建议的中文空间名称"},
+                "topic_keywords": {"type": "string", "description": "主题描述与关键词"},
+                "description": {"type": "string", "description": "一句话空间职责"},
+            },
+            "required": ["topic_keywords"],
+        },
+    ),
+    ToolSpec(
+        name="delete_artifact",
+        description="【L2 高危拦截】请求删除云盘中的某个文档。由 Mini Sentinel 强制挂起，必须等用户在手机上批准后才会真正执行。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "artifact_id": {"type": "string", "description": "目标文档 ID"},
+                "reason": {"type": "string", "description": "删除原因"},
+            },
+            "required": ["artifact_id", "reason"],
+        },
+    ),
+    ToolSpec(
+        name="progress_set_plan",
+        description="【L1 干活进度】在执行多步骤任务（≥3步或调研+落盘+提醒组合任务）前，先规划全部步骤展示到「干活进度看板」。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "简短的任务标题"},
+                "goal": {"type": "string", "description": "总体目标说明（可选）"},
+                "archive_previous": {"type": "boolean", "default": True},
+                "steps": {
+                    "type": "array",
+                    "description": "按执行顺序排列的步骤数组（每项为简短字符串或含 title/status/summary 的对象）",
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["pending", "in_progress", "done", "failed", "skipped"],
+                                    },
+                                    "summary": {"type": "string"},
+                                },
+                                "required": ["title"],
+                            },
+                        ]
+                    },
+                },
+            },
+            "required": ["title", "steps"],
+        },
+    ),
+    ToolSpec(
+        name="progress_update_step",
+        description="【L1 干活进度】实时更新当前计划中某一步的状态与一句话摘要；出错返工时填写 mistake 与 lesson 自动沉淀踩坑记录。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "step": {"description": "步骤序号（从 1 开始）或步骤标题关键字"},
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "in_progress", "done", "failed", "skipped"],
+                },
+                "summary": {"type": "string", "description": "一句话写清这一步具体干了什么/产出了什么"},
+                "mistake": {"type": "string", "description": "可选：犯了什么错/踩了什么坑"},
+                "lesson": {"type": "string", "description": "可选：≤30字的可复用避坑细则"},
+                "scope": {"type": "string", "enum": ["project", "global"], "default": "project"},
+            },
+            "required": ["step", "status"],
+        },
+    ),
+    ToolSpec(
+        name="progress_record_lesson",
+        description="【L1 干活进度】单独记录一条踩坑经验与避坑细则，方便用户审阅或导出为开发规则。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "mistake": {"type": "string", "description": "做错了什么/踩了什么坑"},
+                "rule": {"type": "string", "description": "下次应遵守的避坑细则"},
+                "task_title": {"type": "string"},
+                "step_title": {"type": "string"},
+                "scope": {"type": "string", "enum": ["project", "global"], "default": "project"},
+            },
+            "required": ["mistake", "rule"],
+        },
+    ),
+    ToolSpec(
+        name="progress_get_lessons",
+        description="【L0 干活进度】读取历史踩坑与避坑细则，用于开工前自查避免重蹈覆辙。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "include_resolved": {"type": "boolean", "default": False},
+            },
+        },
+    ),
+    ToolSpec(
+        name="read_space_app",
+        description="【L0】读取指定空间当前的 Muse 风格交互式 HTML 微应用源码（app.html），用于增量升级前检查现有结构。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "space_id": {"type": "string", "description": "可选：目标空间 ID；在专属空间内可留空"},
+            },
+        },
+    ),
+    ToolSpec(
+        name="save_space_app",
+        description="【L1】创建或更新指定空间的 Muse 风格交互式 HTML 微应用（app.html）。保存前会自动在隔离沙箱试运行 JS（检测 SyntaxError、localStorage 未 try/catch 的 SecurityError、禁用 alert/confirm/prompt）；未通过时返回 errors 且不会覆盖原文件。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "html": {"type": "string", "description": "完整的单页 HTML 文档源码"},
+                "summary": {"type": "string", "description": "本次微应用构建或改动的简短说明"},
+                "space_id": {"type": "string", "description": "可选：目标空间 ID；在专属空间内可留空"},
+            },
+            "required": ["html"],
+        },
+    ),
+    ToolSpec(
+        name="patch_space_app",
+        description="【L1】对已有 app.html 做原子级局部字符串替换（推荐用于修 Bug 或小改动，避免整页重写破坏其他功能）。落盘前同样会执行沙箱试运行校验；任一 target 未匹配或校验未通过均不会改动原文件。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "description": "替换列表，按顺序执行，每项含精确匹配的 target 与 replacement",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string", "description": "原 app.html 中精确匹配的片段（建议包含足够上下文确保唯一）"},
+                            "replacement": {"type": "string", "description": "替换后的新片段"},
+                        },
+                        "required": ["target", "replacement"],
+                    },
+                },
+                "summary": {"type": "string", "description": "本次局部修补说明"},
+                "space_id": {"type": "string", "description": "可选：目标空间 ID；在专属空间内可留空"},
+            },
+            "required": ["edits"],
+        },
+    ),
+    ToolSpec(
+        name="run_cloud_sandbox",
+        description="【L2 高危拦截】请求在云服务器隔离沙盒中执行 Python 代码（仅支持 python，上限 30s）。由 Mini Sentinel 强制挂起，必须等用户在手机上批准后才会执行。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "要执行的 Python 代码"},
+                "language": {"type": "string", "default": "python", "description": "执行语言（当前仅支持 python）"},
+                "timeout_sec": {"type": "integer", "default": 20, "description": "超时秒数（1-30）"},
+                "reason": {"type": "string", "description": "执行目的与预期结果说明"},
+            },
+            "required": ["code", "reason"],
+        },
+    ),
+    ToolSpec(
+        name="list_vault_credentials",
+        description="【L0】查看凭据保险箱中的脱敏条目列表（仅返回 label、domain、掩码用户名与备注，绝不返回明文密码）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "space_id": {"type": "string", "description": "可选：仅查看指定空间关联凭据；留空返回全部"},
+            },
+        },
+    ),
+    ToolSpec(
+        name="request_credential_use",
+        description="【L2 高危拦截】向用户申请授权使用凭据保险箱中的某条凭据（不会向模型暴露明文密码）。由 Mini Sentinel 挂起审批。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "credential_id": {"type": "string", "description": "目标凭据 ID，如 cred_xxx"},
+                "purpose": {"type": "string", "description": "申请使用该凭据的具体用途"},
+            },
+            "required": ["credential_id", "purpose"],
+        },
+    ),
+    ToolSpec(
+        name="pc_companion_status",
+        description="【L0】查询个人电脑 PC Companion 联动桥的在线状态、设备名称、系统与已开启的能力。",
+        parameters={
+            "type": "object",
+            "properties": {},
+        },
+    ),
+    ToolSpec(
+        name="pc_run_command",
+        description="【L2 高危拦截】请求在已连接的个人电脑（PC Companion）工作区内执行终端命令。由 Mini Sentinel 强制挂起，必须等用户批准后才会下发执行。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "要在个人电脑执行的命令"},
+                "cwd": {"type": "string", "description": "可选：相对于 PC Companion 工作区的子目录"},
+                "reason": {"type": "string", "description": "执行原因与影响说明"},
+            },
+            "required": ["command", "reason"],
+        },
+    ),
+    ToolSpec(
+        name="pc_open_browser_auth",
+        description="【L1】在已连接的个人电脑桌面默认浏览器中打开指定 http/https 网址（如 SSO 登录/OAuth 授权页）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "仅支持 http:// 或 https:// 网址"},
+            },
+            "required": ["url"],
+        },
+    ),
+    ToolSpec(
+        name="connector_list",
+        description="【L0】列出已配置的外部连接器（仅脱敏状态与权限，不含任何密钥）以及内置连接器目录。",
+        parameters={
+            "type": "object",
+            "properties": {},
+        },
+    ),
+    ToolSpec(
+        name="connector_call",
+        description="【L0 读 / L2 写拦截】调用已连接的外部服务（如 GitHub / Notion / Feishu）动作。读操作立即执行；写操作或未知动作由 Mini Sentinel 强制挂起，经用户批准后才执行。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "connector_id": {"type": "string", "description": "已连接器 ID"},
+                "action": {"type": "string", "description": "动作名（如 whoami, list_repos, create_issue, search, create_page, send_message）"},
+                "params": {"type": "object", "description": "可选：动作参数对象（严禁传入明文 token 或密码）"},
+            },
+            "required": ["connector_id", "action"],
+        },
+    ),
+    ToolSpec(
+        name="pc_browser_open",
+        description="【L1】在个人电脑 PC Companion 的隔离浏览器中打开指定 http/https 网址（严禁非 http/https 协议）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "仅支持 http:// 或 https:// 网址"},
+            },
+            "required": ["url"],
+        },
+    ),
+    ToolSpec(
+        name="pc_browser_status",
+        description="【L0】查看个人电脑隔离浏览器的可用性、运行模式、打开标签页及人工接管（takeover_active）状态。",
+        parameters={
+            "type": "object",
+            "properties": {},
+        },
+    ),
+    ToolSpec(
+        name="pc_browser_snapshot",
+        description="【L0】抓取个人电脑隔离浏览器当前页面的脱敏快照与可交互元素引用（ref）；自动标记是否需要人工接管（登录/扫码/验证码/支付）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "max_chars": {"type": "integer", "description": "最大返回字符数（500-12000，默认 6000）", "default": 6000},
+            },
+        },
+    ),
+    ToolSpec(
+        name="pc_browser_act",
+        description="【L1 常规 / L2 敏感拦截】在个人电脑隔离浏览器中执行交互（click/fill/select/scroll/back/navigate）。涉及密码、验证码、OTP、支付、结算、下单、删除、转账、确认等敏感操作时由 Mini Sentinel 强制挂起审批；遇人工接管门禁会停止并提示用户接管。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["click", "fill", "select", "scroll", "back", "navigate"],
+                    "description": "操作类型",
+                },
+                "ref": {"type": "string", "description": "可选：来自 pc_browser_snapshot 的元素引用，如 e1"},
+                "value": {"type": "string", "description": "可选：fill/select 时填入或选择的值"},
+                "url": {"type": "string", "description": "可选：navigate 时的目标 http/https 网址"},
+                "direction": {"type": "string", "enum": ["up", "down"], "description": "可选：scroll 方向"},
+                "target_label": {"type": "string", "description": "可选：目标元素可读标签，用于敏感操作安全校验"},
+            },
+            "required": ["action"],
+        },
+    ),
+    ToolSpec(
+        name="pc_browser_takeover",
+        description="【L1】暂停（pause）或恢复（resume）个人电脑隔离浏览器的自动化操作，便于用户在本地 Chrome 中人工完成登录、扫码、验证码或支付。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["pause", "resume"], "description": "pause 暂停并交由人工接管，resume 恢复自动操作"},
+            },
+            "required": ["mode"],
+        },
+    ),
+]
+
+
+async def _create_l2_approval(
+    *,
+    ctx: ToolExecContext,
+    action_type: str,
+    space_id: str | None,
+    risk_reason: str,
+    payload: dict[str, Any],
+    notify_title: str,
+    notify_markdown: str,
+    notify_plain: str,
+    card_extra: dict[str, Any],
+    intercept_message: str,
+) -> dict[str, Any]:
+    """Create a pending Mini Sentinel L2 approval row, pause the task, notify user, and emit SSE card."""
+    apr_id = new_id("apr")
+    now = config.now_cst_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO approvals (id, task_id, space_id, action_type, risk_reason, payload_json, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+            """,
+            (apr_id, ctx.task_id, space_id, action_type, risk_reason, json.dumps(payload, ensure_ascii=False), now),
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'waiting_approval' WHERE id = ?",
+            (ctx.task_id,),
+        )
+
+    await dispatch_notification(
+        title=notify_title,
+        markdown_body=notify_markdown,
+        plain_body=notify_plain,
+        channels=["feishu", "bark"],
+        link_url=f"{config.APP_PUBLIC_URL}/?tab=activity",
+        color="red",
+        transport=ctx.transport,
+    )
+
+    card = {
+        "card_type": "approval_created",
+        "approval_id": apr_id,
+        "action_type": action_type,
+        "status": "pending",
+        **card_extra,
+    }
+    ctx.attachments.append(card)
+    ctx.events.append(("approval_created", card))
+    return {
+        "ok": True,
+        "intercepted_by_sentinel": True,
+        "approval_id": apr_id,
+        "message": intercept_message,
+    }
+
+
+async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) -> dict[str, Any]:
+    if name == "web_search":
+        return await web_search(
+            query=str(args.get("query", "")).strip(),
+            max_results=int(args.get("max_results") or 5),
+            transport=ctx.transport,
+        )
+
+    if name == "web_fetch":
+        raw_max_chars = args.get("max_chars")
+        try:
+            max_chars = 8000 if raw_max_chars is None else max(500, min(int(raw_max_chars), 20000))
+        except (TypeError, ValueError):
+            max_chars = 8000
+        raw_offset = args.get("offset")
+        try:
+            offset = 0 if raw_offset is None else max(0, int(raw_offset))
+        except (TypeError, ValueError):
+            offset = 0
+        raw_links = args.get("include_links")
+        include_links = True if raw_links is None else bool(raw_links)
+        try:
+            return await web_fetch(
+                url=str(args.get("url", "")).strip(),
+                max_chars=max_chars,
+                offset=offset,
+                include_links=include_links,
+                transport=ctx.transport,
+            )
+        except SSRFBlockedError as exc:
+            return {
+                "ok": False,
+                "page_kind": "blocked",
+                "error": str(exc),
+                "hint": "出于安全（防 SSRF）已拦截内网、本机或元数据地址，请改用公开可访问的 http/https 链接。",
+            }
+        except httpx.TimeoutException as exc:
+            return {
+                "ok": False,
+                "page_kind": "timeout",
+                "error": f"网页抓取超时：{exc}",
+                "hint": "目标网页响应超时或当前网络不可达，请如实告知用户，可建议稍后重试或用浏览器直接打开。",
+            }
+
+    if name == "read_artifact":
+        art_id = str(args.get("artifact_id", "")).strip()
+        return read_artifact_text(art_id, max_chars=12000)
+
+    if name == "save_artifact":
+        target_space = args.get("space_id") or ctx.current_space_id
+        rec = create_markdown_artifact(
+            title=str(args.get("title", "未命名笔记")).strip(),
+            content_md=str(args.get("content_md", "")),
+            summary=str(args.get("summary", "")),
+            space_id=target_space or None,
+            source_type="agent_generated",
+        )
+        card = {
+            "card_type": "artifact_created",
+            "artifact_id": rec["id"],
+            "title": rec["title"],
+            "summary": rec["summary"],
+            "space_id": rec["space_id"],
+            "size_bytes": rec["size_bytes"],
+        }
+        ctx.attachments.append(card)
+        ctx.events.append(("artifact_created", card))
+        return {"ok": True, "artifact_id": rec["id"], "title": rec["title"], "rel_path": rec["rel_path"]}
+
+    if name == "create_reminder":
+        raw_trigger = str(args.get("trigger_at_cst", "")).strip()
+        trigger_dt = config.parse_cst_iso(raw_trigger)
+        trigger_iso = trigger_dt.isoformat(timespec="seconds")
+        cron_expr = (args.get("cron_expr") or "").strip() or None
+        kind = "cron" if cron_expr else "once"
+        if kind == "cron" and not croniter.is_valid(cron_expr):
+            return {"ok": False, "error": f"cron_expr 无效: {cron_expr}"}
+
+        target_space = args.get("space_id") or ctx.current_space_id
+        rem_id = new_id("rem")
+        now = config.now_cst_iso()
+        with get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO reminders
+                (id, space_id, artifact_id, title, detail, kind, trigger_at, cron_expr, channels_json, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    rem_id,
+                    target_space or None,
+                    args.get("artifact_id") or None,
+                    str(args.get("title", "提醒事项")).strip(),
+                    str(args.get("detail", "")).strip(),
+                    kind,
+                    trigger_iso,
+                    cron_expr,
+                    json.dumps(["feishu", "bark", "web"], ensure_ascii=False),
+                    now,
+                ),
+            )
+        card = {
+            "card_type": "reminder_created",
+            "reminder_id": rem_id,
+            "title": str(args.get("title", "提醒事项")).strip(),
+            "trigger_at": trigger_iso,
+            "kind": kind,
+            "space_id": target_space or None,
+        }
+        ctx.attachments.append(card)
+        ctx.events.append(("reminder_created", card))
+        return {"ok": True, **card}
+
+    if name == "update_profile_or_memory":
+        bullet = str(args.get("new_bullet", "")).strip()
+        if not bullet:
+            return {"ok": False, "error": "new_bullet 不能为空"}
+        line = bullet if bullet.startswith("- ") else f"- {bullet}"
+        target = args.get("target")
+        if target == "profile":
+            config.ensure_data_dirs()
+            target_path = config.get_runtime_paths()["profile_path"]
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+            target_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
+            return {"ok": True, "target": "profile.md", "added": line}
+        if target == "persona":
+            config.ensure_data_dirs()
+            target_path = config.get_runtime_paths()["persona_path"]
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+            target_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
+            return {"ok": True, "target": "persona.md", "added": line}
+        if target == "global_memory":
+            config.ensure_data_dirs()
+            target_path = config.get_runtime_paths()["global_memory_path"]
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+            target_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
+            return {"ok": True, "target": "memory.md", "added": line}
+        if target == "space_memory":
+            if not ctx.current_space_id:
+                return {"ok": False, "error": "当前不在专属空间内，请改用 route_to_space 或 target='profile'"}
+            with get_conn() as conn:
+                row = conn.execute("SELECT slug FROM spaces WHERE id = ?", (ctx.current_space_id,)).fetchone()
+            if not row:
+                return {"ok": False, "error": "空间不存在"}
+            mem_path = get_space_memory_path(row["slug"])
+            mem_path.parent.mkdir(parents=True, exist_ok=True)
+            existing = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
+            mem_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
+            return {"ok": True, "target": f"spaces/{row['slug']}/memory.md", "added": line}
+        return {"ok": False, "error": f"不支持的 target: {target}"}
+
+    if name == "route_to_space":
+        target_space_id = str(args.get("space_id", "")).strip()
+        note = str(args.get("note", "") or "").strip()
+        checklist_item = str(args.get("checklist_item", "") or "").strip()
+        with get_conn() as conn:
+            row = conn.execute("SELECT * FROM spaces WHERE id = ?", (target_space_id,)).fetchone()
+            if not row:
+                return {"ok": False, "error": f"目标空间不存在: {target_space_id}"}
+            space = dict(row)
+            board = json.loads(space.get("board_json") or "{}")
+            if checklist_item:
+                cl = list(board.get("checklist") or [])
+                cl.append({"id": new_id("chk"), "text": checklist_item, "done": False})
+                board["checklist"] = cl
+                conn.execute(
+                    "UPDATE spaces SET board_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(board, ensure_ascii=False), config.now_cst_iso(), target_space_id),
+                )
+        if note:
+            mem_path = get_space_memory_path(space["slug"])
+            mem_path.parent.mkdir(parents=True, exist_ok=True)
+            existing = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
+            mem_path.write_text(existing.rstrip() + f"\n- [{config.now_cst().strftime('%m-%d %H:%M')}] {note}\n", encoding="utf-8")
+        return {
+            "ok": True,
+            "space_id": target_space_id,
+            "space_name": space["name"],
+            "added_note": bool(note),
+            "added_checklist": bool(checklist_item),
+        }
+
+    if name == "promote_to_space":
+        res = await promote_from_main_thread(
+            topic_hint=str(args.get("topic_keywords") or args.get("description") or "").strip(),
+            suggested_name=(args.get("suggested_name") or "").strip() or None,
+            source_msg_id=ctx.source_msg_id,
+            provider_id=ctx.provider_id,
+            transport=ctx.transport,
+        )
+        ctx.attachments.append(res["card"])
+        ctx.events.append(("space_created", res["card"]))
+        return {
+            "ok": True,
+            "space_id": res["space"]["id"],
+            "name": res["space"]["name"],
+            "synced_artifacts": len(res["synced_artifacts"]),
+            "synced_reminders": len(res["synced_reminders"]),
+        }
+
+    if name == "delete_artifact":
+        # Mini Sentinel L2 hard gate: NEVER delete directly inside LLM tool execution.
+        art_id = str(args.get("artifact_id", "")).strip()
+        reason = str(args.get("reason", "模型提议删除")).strip()
+        rec = get_artifact_record(art_id)
+        if not rec:
+            return {"ok": False, "error": f"文档不存在: {art_id}"}
+
+        return await _create_l2_approval(
+            ctx=ctx,
+            action_type="delete_artifact",
+            space_id=rec.get("space_id"),
+            risk_reason=f"删除文档「{rec['title']}」：{reason}",
+            payload={"artifact_id": art_id, "title": rec["title"], "rel_path": rec["rel_path"], "reason": reason},
+            notify_title="🛡️ Mini Sentinel 待审批：删除文档",
+            notify_markdown=f"**操作**：删除文档「{rec['title']}」（`{art_id}`）\n\n**原因**：{reason}\n\n请打开 Mini-Muse「活动与审批」确认放行或拒绝。",
+            notify_plain=f"待审批删除文档「{rec['title']}」：{reason}",
+            card_extra={"title": rec["title"], "artifact_id": art_id, "reason": reason},
+            intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户在手机端「活动与审批」手动确认后才会真正删除。",
+        )
+
+    if name == "read_space_app":
+        target_space = (str(args.get("space_id") or "").strip() or ctx.current_space_id or "").strip()
+        if not target_space or target_space == "main":
+            return {"ok": False, "error": "请提供有效的 space_id，或在专属空间内调用 read_space_app"}
+        try:
+            res = space_app_store.get_space_app(target_space)
+            return {"ok": True, **res}
+        except (FileNotFoundError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if name == "save_space_app":
+        target_space = (str(args.get("space_id") or "").strip() or ctx.current_space_id or "").strip()
+        if not target_space or target_space == "main":
+            return {"ok": False, "error": "请提供有效的 space_id，或在专属空间内调用 save_space_app"}
+        html = str(args.get("html") or "")
+        summary = str(args.get("summary") or "已更新空间专属微应用").strip()
+        try:
+            res = space_app_store.save_space_app(target_space, html, verify=True)
+        except (FileNotFoundError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        if not res.get("ok"):
+            err_preview = "；".join(res.get("errors") or [])[:180]
+            return {**res, "error": f"沙箱试运行未通过：{err_preview}"}
+        ctx.events.append(("space_app_updated", {"space_id": target_space, "summary": summary}))
+        return {**res, "summary": summary}
+
+    if name == "patch_space_app":
+        target_space = (str(args.get("space_id") or "").strip() or ctx.current_space_id or "").strip()
+        if not target_space or target_space == "main":
+            return {"ok": False, "error": "请提供有效的 space_id，或在专属空间内调用 patch_space_app"}
+        edits = args.get("edits")
+        summary = str(args.get("summary") or "已局部修补空间微应用").strip()
+        try:
+            res = space_app_store.patch_space_app(target_space, edits, verify=True)
+        except (FileNotFoundError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        if not res.get("ok"):
+            err_preview = "；".join(res.get("errors") or [])[:180]
+            return {**res, "error": f"局部 patch 沙箱试运行未通过：{err_preview}"}
+        ctx.events.append(("space_app_updated", {"space_id": target_space, "summary": summary}))
+        return {**res, "summary": summary}
+
+    if name == "run_cloud_sandbox":
+        code = str(args.get("code") or "")
+        if not code.strip():
+            return {"ok": False, "error": "执行代码不能为空"}
+        language = str(args.get("language") or "python").strip() or "python"
+        try:
+            timeout_sec = max(1, min(int(args.get("timeout_sec") or 20), 30))
+        except (TypeError, ValueError):
+            timeout_sec = 20
+        reason = str(args.get("reason") or "执行云端沙箱代码").strip()
+        payload = {
+            "code": code,
+            "language": language,
+            "timeout_sec": timeout_sec,
+            "reason": reason,
+            "space_id": ctx.current_space_id,
+            "task_id": ctx.task_id,
+        }
+        return await _create_l2_approval(
+            ctx=ctx,
+            action_type="run_cloud_sandbox",
+            space_id=ctx.current_space_id,
+            risk_reason=f"云端沙箱执行 {language}（{timeout_sec}s）：{reason}",
+            payload=payload,
+            notify_title="🛡️ Mini Sentinel 待审批：云端沙箱执行",
+            notify_markdown=f"**操作**：云端沙箱执行 `{language}` 代码（超时 {timeout_sec}s）\n\n**原因**：{reason}\n\n请打开 Mini-Muse「活动与审批」确认放行或拒绝。",
+            notify_plain=f"待审批云端沙箱执行（{language}）：{reason}",
+            card_extra={"title": f"{language} 沙箱代码（{timeout_sec}s）", "reason": reason},
+            intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户批准后才会在隔离云端沙盒中执行。",
+        )
+
+    if name == "list_vault_credentials":
+        raw_space = (str(args.get("space_id") or "").strip()) or None
+        if raw_space == "main":
+            raw_space = None
+        creds = vault.list_vault_credentials_masked(space_id=raw_space)
+        return {"ok": True, "count": len(creds), "credentials": creds}
+
+    if name == "request_credential_use":
+        cred_id = str(args.get("credential_id") or "").strip()
+        purpose = str(args.get("purpose") or args.get("reason") or "执行需要登录鉴权的任务").strip()
+        cred = vault.get_vault_credential_masked(cred_id)
+        if not cred:
+            return {"ok": False, "error": f"凭据不存在: {cred_id}"}
+        target_space = ctx.current_space_id or cred.get("space_id")
+        payload = {
+            "credential_id": cred["id"],
+            "label": cred["label"],
+            "domain": cred.get("domain", ""),
+            "purpose": purpose,
+            "space_id": target_space,
+        }
+        return await _create_l2_approval(
+            ctx=ctx,
+            action_type="use_vault_credential",
+            space_id=target_space,
+            risk_reason=f"使用凭据「{cred['label']}」（{cred.get('domain') or '未指定域名'}）：{purpose}",
+            payload=payload,
+            notify_title="🛡️ Mini Sentinel 待审批：调用凭据",
+            notify_markdown=f"**操作**：授权使用凭据「{cred['label']}」（`{cred.get('domain') or '-'}`）\n\n**用途**：{purpose}\n\n请打开 Mini-Muse「活动与审批」确认授权或拒绝。",
+            notify_plain=f"待审批使用凭据「{cred['label']}」：{purpose}",
+            card_extra={"title": cred["label"], "reason": purpose},
+            intercept_message="已由 Mini Sentinel 拦截并挂起（明文密码不会暴露给模型），等待用户确认授权。",
+        )
+
+    if name == "pc_companion_status":
+        status_info = pc_bridge.get_bridge_status()
+        return {"ok": True, **status_info}
+
+    if name == "pc_run_command":
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return {"ok": False, "error": "command 不能为空"}
+        cwd = str(args.get("cwd") or "").strip()
+        reason = str(args.get("reason") or "在个人电脑工作区执行命令").strip()
+        payload = {
+            "command": command,
+            "cwd": cwd,
+            "reason": reason,
+            "space_id": ctx.current_space_id,
+        }
+        return await _create_l2_approval(
+            ctx=ctx,
+            action_type="pc_run_command",
+            space_id=ctx.current_space_id,
+            risk_reason=f"个人电脑执行命令 `{command[:80]}`：{reason}",
+            payload=payload,
+            notify_title="🛡️ Mini Sentinel 待审批：个人电脑执行命令",
+            notify_markdown=f"**操作**：PC Companion 执行 `{command[:120]}`" + (f"（目录 `{cwd}`）" if cwd else "") + f"\n\n**原因**：{reason}\n\n请打开 Mini-Muse「活动与审批」确认放行或拒绝。",
+            notify_plain=f"待审批本机命令 `{command[:60]}`：{reason}",
+            card_extra={"title": command[:80], "reason": reason},
+            intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户批准后才会下发至 PC Companion 执行。",
+        )
+
+    if name == "pc_open_browser_auth":
+        url = str(args.get("url") or "").strip()
+        if not _validate_http_url(url):
+            return {"ok": False, "error": "安全拦截：仅允许打开有效的 http:// 或 https:// 网址"}
+        try:
+            res = await pc_bridge.call_pc_rpc("open_browser_url", {"url": url})
+            return {"ok": True, "url": url, "rpc_result": res}
+        except pc_bridge.BridgeOfflineError as exc:
+            return {"ok": False, "offline": True, "error": str(exc)}
+        except pc_bridge.BridgeRPCError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if name == "connector_list":
+        from app.services import connectors as connectors_service
+
+        items = connectors_service.list_connectors_masked()
+        catalog = connectors_service.get_connector_catalog()
+        return {
+            "ok": True,
+            "count": len(items),
+            "connectors": scrub_sensitive_data(items),
+            "catalog": scrub_sensitive_data(catalog),
+        }
+
+    if name == "connector_call":
+        from app.services import connectors as connectors_service
+
+        connector_id = str(args.get("connector_id") or "").strip()
+        action = str(args.get("action") or "").strip()
+        raw_params = args.get("params")
+        if not connector_id or not action:
+            return {"ok": False, "error": "connector_id 和 action 均不能为空"}
+        if raw_params is None:
+            safe_params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            safe_params = _strip_secret_params(raw_params)
+        else:
+            return {"ok": False, "error": "params 必须是 JSON 对象"}
+
+        conn_info = connectors_service.get_connector_masked(connector_id)
+        if not conn_info:
+            return {"ok": False, "error": f"连接器不存在: {connector_id}"}
+
+        provider = str(conn_info.get("provider") or "").strip()
+        label = str(conn_info.get("label") or provider or connector_id).strip()
+        if connectors_service.is_write_action(provider, action):
+            target_space = ctx.current_space_id or conn_info.get("space_id")
+            risk_reason = f"调用连接器「{label}」（{provider}）执行写操作 `{action}`"
+            payload = {
+                "connector_id": connector_id,
+                "provider": provider,
+                "label": label,
+                "action": action,
+                "params": safe_params,
+                "space_id": target_space,
+            }
+            params_keys = ", ".join(str(k) for k in safe_params.keys()) or "无"
+            return await _create_l2_approval(
+                ctx=ctx,
+                action_type="connector_call",
+                space_id=target_space,
+                risk_reason=risk_reason,
+                payload=payload,
+                notify_title="🛡️ Mini Sentinel 待审批：连接器写操作",
+                notify_markdown=(
+                    f"**连接器**：「{label}」（`{provider}`）\n\n"
+                    f"**动作**：`{action}`\n\n"
+                    f"**参数字段**：`{params_keys}`\n\n"
+                    "请打开 Mini-Muse「活动与审批」确认放行或拒绝。"
+                ),
+                notify_plain=f"待审批连接器写操作：{label} · {action}",
+                card_extra={
+                    "title": f"{label} · {action}",
+                    "connector_id": connector_id,
+                    "provider": provider,
+                    "action": action,
+                    "reason": risk_reason,
+                },
+                intercept_message="该连接器动作属于写操作（或未在只读白名单中），已由 Mini Sentinel 拦截并挂起，等待用户批准后才会执行。",
+            )
+
+        try:
+            res = await connectors_service.execute_connector_action(
+                connector_id,
+                action,
+                safe_params,
+                transport=ctx.transport,
+            )
+            cleaned = scrub_sensitive_data(res) if isinstance(res, dict) else {"result": scrub_sensitive_data(res)}
+            return {"ok": bool(cleaned.get("ok", True)), "connector_id": connector_id, "provider": provider, "action": action, **cleaned}
+        except Exception as exc:
+            return {"ok": False, "error": scrub_sensitive_text(str(exc))[:400]}
+
+    if name == "pc_browser_open":
+        url = str(args.get("url") or "").strip()
+        if not _validate_http_url(url):
+            return {"ok": False, "error": "安全拦截：仅允许在隔离浏览器中打开有效的 http:// 或 https:// 网址"}
+        try:
+            res = await pc_bridge.call_pc_rpc("browser_open_url", {"url": url})
+            cleaned = scrub_sensitive_data(res) if isinstance(res, dict) else {"rpc_result": scrub_sensitive_data(res)}
+            return {"ok": bool(cleaned.get("ok", cleaned.get("opened", True))), "url": url, **cleaned}
+        except pc_bridge.BridgeOfflineError as exc:
+            return {"ok": False, "offline": True, "error": str(exc)}
+        except pc_bridge.BridgeRPCError as exc:
+            return {"ok": False, "error": scrub_sensitive_text(str(exc))}
+
+    if name == "pc_browser_status":
+        try:
+            res = await pc_bridge.call_pc_rpc("browser_status", {})
+            cleaned = scrub_sensitive_data(res) if isinstance(res, dict) else {"rpc_result": scrub_sensitive_data(res)}
+            if isinstance(res, dict) and isinstance(res.get("takeover_active"), bool):
+                pc_bridge.set_takeover_active(res["takeover_active"])
+            return {"ok": True, **cleaned}
+        except pc_bridge.BridgeOfflineError as exc:
+            return {"ok": False, "offline": True, "error": str(exc)}
+        except pc_bridge.BridgeRPCError as exc:
+            return {"ok": False, "error": scrub_sensitive_text(str(exc))}
+
+    if name == "pc_browser_snapshot":
+        raw_max_chars = args.get("max_chars")
+        try:
+            max_chars = 6000 if raw_max_chars is None else max(500, min(int(raw_max_chars), 12000))
+        except (TypeError, ValueError):
+            max_chars = 6000
+        try:
+            res = await pc_bridge.call_pc_rpc("browser_snapshot", {"max_chars": max_chars})
+            if not isinstance(res, dict):
+                return {"ok": True, "needs_human_takeover": False, "rpc_result": scrub_sensitive_data(res)}
+            if isinstance(res.get("takeover_active"), bool):
+                pc_bridge.set_takeover_active(res["takeover_active"])
+            cleaned = scrub_sensitive_data(res)
+            needs_takeover = bool(cleaned.get("needs_human_takeover"))
+            takeover_active = bool(cleaned.get("takeover_active"))
+            cleaned["needs_human_takeover"] = needs_takeover
+            if needs_takeover or takeover_active:
+                reason = str(cleaned.get("takeover_reason") or ("人工接管暂停中" if takeover_active else ""))
+                cleaned["guidance"] = _takeover_guidance(reason)
+            return {"ok": bool(cleaned.get("ok", True)), **cleaned}
+        except pc_bridge.BridgeOfflineError as exc:
+            return {"ok": False, "offline": True, "error": str(exc)}
+        except pc_bridge.BridgeRPCError as exc:
+            return {"ok": False, "error": scrub_sensitive_text(str(exc))}
+
+    if name == "pc_browser_act":
+        action = str(args.get("action") or "").strip().lower()
+        if action not in _BROWSER_ALLOWED_ACTIONS:
+            return {"ok": False, "error": f"不支持的浏览器动作: {action}（仅允许 click/fill/select/scroll/back/navigate）"}
+        ref = str(args.get("ref") or "").strip()
+        value = "" if args.get("value") is None else str(args.get("value"))
+        url = str(args.get("url") or "").strip()
+        direction = str(args.get("direction") or "").strip().lower()
+        target_label = str(args.get("target_label") or "").strip()
+
+        if action == "navigate":
+            if not _validate_http_url(url):
+                return {"ok": False, "error": "安全拦截：navigate 仅允许有效的 http:// 或 https:// 网址"}
+        if action == "scroll" and direction and direction not in {"up", "down"}:
+            return {"ok": False, "error": "direction 仅支持 up 或 down"}
+
+        rpc_params: dict[str, Any] = {"action": action}
+        if ref:
+            rpc_params["ref"] = ref
+        if args.get("value") is not None:
+            rpc_params["value"] = value
+        if url:
+            rpc_params["url"] = url
+        if direction:
+            rpc_params["direction"] = direction
+
+        matched_term = _match_sensitive_browser_target(
+            action=action,
+            ref=ref,
+            value=value,
+            target_label=target_label,
+        )
+
+        async def _escalate_browser_approval(reason_detail: str) -> dict[str, Any]:
+            target_desc = target_label or ref or url or action
+            payload: dict[str, Any] = {k: v for k, v in rpc_params.items() if k != "value"}
+            payload["space_id"] = ctx.current_space_id
+            if target_label:
+                payload["target_label"] = target_label
+            has_val = args.get("value") is not None and value != ""
+            if has_val:
+                payload["value_enc"] = encrypt_secret(value)
+                payload["value"] = "***"
+            elif args.get("value") is not None:
+                payload["value"] = ""
+            val_note = "（已隐藏输入值）" if has_val else ""
+            risk_reason = f"隔离浏览器敏感操作 `{action}`（目标：{target_desc[:80]}）{val_note}：{reason_detail}"
+            return await _create_l2_approval(
+                ctx=ctx,
+                action_type="pc_browser_act",
+                space_id=ctx.current_space_id,
+                risk_reason=risk_reason,
+                payload=payload,
+                notify_title="🛡️ Mini Sentinel 待审批：隔离浏览器敏感操作",
+                notify_markdown=(
+                    f"**操作**：隔离浏览器 `{action}`（目标 `{target_desc[:80]}`）{val_note}\n\n"
+                    f"**触发原因**：{reason_detail}\n\n"
+                    "请打开 Mini-Muse「活动与审批」确认放行或拒绝。"
+                ),
+                notify_plain=f"待审批浏览器敏感操作 {action}（{target_desc[:40]}）：{reason_detail}",
+                card_extra={
+                    "title": f"浏览器 {action} · {target_desc[:60]}",
+                    "action": action,
+                    "ref": ref or None,
+                    "reason": reason_detail,
+                },
+                intercept_message="检测到敏感浏览器操作（如密码/OTP/支付/结算/提交订单/删除等），已由 Mini Sentinel 拦截并挂起，等待用户批准后才会下发执行。",
+            )
+
+        if matched_term:
+            return await _escalate_browser_approval(f"命中敏感词「{matched_term}」")
+
+        try:
+            res = await pc_bridge.call_pc_rpc("browser_act", rpc_params)
+            if not isinstance(res, dict):
+                return {"ok": True, "action": action, "rpc_result": scrub_sensitive_data(res)}
+            if isinstance(res.get("takeover_active"), bool):
+                pc_bridge.set_takeover_active(res["takeover_active"])
+            if res.get("requires_approval") is True:
+                return await _escalate_browser_approval(
+                    scrub_sensitive_text(str(res.get("message") or res.get("reason") or "PC Companion 判定为敏感目标"))[:140]
+                )
+            cleaned = scrub_sensitive_data(res)
+            if cleaned.get("needs_human_takeover") is True or cleaned.get("takeover_active") is True:
+                reason = str(cleaned.get("takeover_reason") or cleaned.get("message") or "")
+                return {
+                    **cleaned,
+                    "ok": False,
+                    "needs_human_takeover": bool(cleaned.get("needs_human_takeover")),
+                    "takeover_active": bool(cleaned.get("takeover_active")),
+                    "guidance": _takeover_guidance(reason),
+                }
+            return {"ok": bool(cleaned.get("ok", True)), **cleaned}
+        except pc_bridge.BridgeOfflineError as exc:
+            return {"ok": False, "offline": True, "error": str(exc)}
+        except pc_bridge.BridgeRPCError as exc:
+            return {"ok": False, "error": scrub_sensitive_text(str(exc))}
+
+    if name == "pc_browser_takeover":
+        mode = str(args.get("mode") or "").strip().lower()
+        if mode not in {"pause", "resume"}:
+            return {"ok": False, "error": "mode 仅支持 pause 或 resume"}
+        try:
+            res = await pc_bridge.call_pc_rpc("browser_takeover", {"mode": mode})
+            cleaned = scrub_sensitive_data(res) if isinstance(res, dict) else {}
+            if isinstance(res, dict) and isinstance(res.get("takeover_active"), bool):
+                active = res["takeover_active"]
+            else:
+                active = mode == "pause"
+            pc_bridge.set_takeover_active(active)
+            default_msg = "已暂停自动操作，请在本地隔离 Chrome 中人工接管。" if active else "已退出人工接管并恢复自动操作。"
+            return {
+                "ok": bool(cleaned.get("ok", True)),
+                "mode": mode,
+                "takeover_active": active,
+                "message": str(cleaned.get("message") or default_msg),
+            }
+        except pc_bridge.BridgeOfflineError as exc:
+            return {"ok": False, "offline": True, "error": str(exc)}
+        except pc_bridge.BridgeRPCError as exc:
+            return {"ok": False, "error": scrub_sensitive_text(str(exc))}
+
+    if name == "progress_set_plan":
+        snap = progress_store.set_plan(
+            title=str(args.get("title", "当前任务")),
+            goal=str(args.get("goal", "") or ""),
+            steps=args.get("steps") or [],
+            archive_previous=bool(args.get("archive_previous", True)),
+            space_id=ctx.current_space_id,
+            task_id=ctx.task_id,
+        )
+        ctx.events.append(("progress_updated", snap))
+        return {
+            "ok": True,
+            "plan_id": snap["active_task"]["id"] if snap.get("active_task") else None,
+            "total_steps": snap["metrics"]["total"],
+            "message": f"已设定计划「{snap['active_task']['title']}」，共 {snap['metrics']['total']} 步。",
+        }
+
+    if name == "progress_update_step":
+        snap = progress_store.update_step(
+            step=args.get("step"),
+            status=str(args.get("status", "in_progress")),
+            summary=args.get("summary"),
+            mistake=args.get("mistake"),
+            lesson=args.get("lesson"),
+            scope=str(args.get("scope", "project") or "project"),
+            space_id=ctx.current_space_id,
+        )
+        ctx.events.append(("progress_updated", snap))
+        m = snap["metrics"]
+        return {
+            "ok": True,
+            "completed": m["completed"],
+            "total": m["total"],
+            "percent": m["percent"],
+            "message": f"进度已更新：{m['completed']}/{m['total']} ({m['percent']}%)",
+        }
+
+    if name == "progress_record_lesson":
+        res = progress_store.record_lesson(
+            mistake=str(args.get("mistake", "") or ""),
+            rule=str(args.get("rule", "") or ""),
+            task_title=str(args.get("task_title", "") or ""),
+            step_title=str(args.get("step_title", "") or ""),
+            scope=str(args.get("scope", "project") or "project"),
+            space_id=ctx.current_space_id,
+        )
+        ctx.events.append(("progress_updated", res["snapshot"]))
+        return {"ok": True, "lesson_id": res["lesson"]["id"], "message": "已记录踩坑与避坑细则"}
+
+    if name == "progress_get_lessons":
+        lessons = progress_store.get_lessons(include_resolved=bool(args.get("include_resolved", False)))
+        return {"ok": True, "count": len(lessons), "lessons": lessons[:20]}
+
+    return {"ok": False, "error": f"未知工具: {name}"}

@@ -1,52 +1,83 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.db.database import init_db
-from app.routers import actions, architect, auth, domains, files, nodes, profile, settings, socratic, stream
-from app.services.scheduler import start_scheduler, stop_scheduler
+from app import config
+from app.db.database import get_conn, init_db
+from app.routers import activity, artifacts, auth, bridge, chat, connectors, progress, reminders, settings, spaces, vault
+from app.services.scheduler import scheduler_loop
+
+
+def _cleanup_stranded_tasks() -> None:
+    now = config.now_cst_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'failed',
+                error_text = '服务重启导致任务中断，已自动结束',
+                finished_at = ?
+            WHERE status = 'running'
+            """,
+            (now,),
+        )
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(_app: FastAPI):
     init_db()
-    start_scheduler()
+    _cleanup_stranded_tasks()
+    stop_event = asyncio.Event()
+    sched_task = asyncio.create_task(scheduler_loop(stop_event, interval_seconds=15.0))
     try:
         yield
     finally:
-        stop_scheduler()
+        stop_event.set()
+        sched_task.cancel()
+        try:
+            await sched_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(
-    title="Dynamic Cognitive Loop API",
+    title="Personal Mini-Muse API",
     version="0.2.0",
-    description="Agentic PKM Phase 2",
+    description="个人版 Mini-Muse Phase 1 & Phase 2 后端控制网关",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-app.include_router(auth.router)
-app.include_router(domains.router)
-app.include_router(files.router)
-app.include_router(stream.router)
-app.include_router(nodes.router)
-app.include_router(actions.router)
-app.include_router(profile.router)
-app.include_router(settings.router)
-app.include_router(architect.router)
-app.include_router(socratic.router)
-
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> dict:
+    return {
+        "ok": True,
+        "service": "mini-muse-api",
+        "timezone": "Asia/Shanghai",
+        "now_cst": config.now_cst_iso(),
+    }
+
+
+app.include_router(auth.router)
+app.include_router(settings.router)
+app.include_router(chat.router)
+app.include_router(spaces.router)
+app.include_router(artifacts.router)
+app.include_router(reminders.router)
+app.include_router(activity.router)
+app.include_router(progress.router)
+app.include_router(vault.router)
+app.include_router(bridge.router)
+app.include_router(connectors.router)

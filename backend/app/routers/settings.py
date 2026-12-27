@@ -1,66 +1,318 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
-from app.config import LLMSettings, get_llm_settings, save_llm_settings
-from app.services.auth import get_current_user
-from app.services.llm_client import LLMConfigError, test_llm_connection
+from app import config
+from app.db.database import get_all_settings, get_conn, new_id, set_setting
+from app.models.schemas import (
+    ProfileUpdateRequest,
+    ProviderCreateRequest,
+    ProviderUpdateRequest,
+    SettingsUpdateRequest,
+)
+from app.services.llm_router import (
+    get_today_usage_summary,
+    load_provider,
+    ollama_reachability_hint,
+    test_provider_connection,
+)
+from app.services.security import decrypt_secret, encrypt_secret, mask_secret, require_auth
+from app.services.sft_logger import (
+    export_sft_records,
+    get_sft_stats,
+    is_sft_logging_enabled,
+    is_sft_redact_pii_enabled,
+)
 
-router = APIRouter(prefix="/api/settings", tags=["settings"])
-
-
-def _mask_settings(settings: LLMSettings) -> dict:
-    data = settings.model_dump()
-    for p in data["profiles"].values():
-        key = p.get("api_key", "")
-        p["has_api_key"] = bool(key and key != "ollama")
-        if len(key) > 8:
-            p["api_key_masked"] = f"{key[:4]}...{key[-4:]}"
-        elif key:
-            p["api_key_masked"] = "****"
-        else:
-            p["api_key_masked"] = ""
-        # Never return plaintext API keys over the network
-        p["api_key"] = ""
-    if "vision" in data:
-        vk = data["vision"].get("api_key", "")
-        data["vision"]["has_api_key"] = bool(vk and vk != "ollama")
-        if len(vk) > 8:
-            data["vision"]["api_key_masked"] = f"{vk[:4]}...{vk[-4:]}"
-        elif vk:
-            data["vision"]["api_key_masked"] = "****"
-        else:
-            data["vision"]["api_key_masked"] = ""
-        data["vision"]["api_key"] = ""
-    return data
+router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_auth)])
 
 
-@router.get("/llm")
-def get_llm_config(current_user: dict = Depends(get_current_user)) -> dict:
-    return _mask_settings(get_llm_settings(user_id=current_user["id"]))
+def _serialize_provider(row: dict) -> dict:
+    plain_key = decrypt_secret(row.get("api_key_enc", ""))
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "protocol": row["protocol"],
+        "base_url": row["base_url"],
+        "fast_model": row["fast_model"],
+        "strong_model": row["strong_model"],
+        "is_default": bool(row["is_default"]),
+        "enabled": bool(row["enabled"]),
+        "has_api_key": bool(plain_key),
+        "api_key_masked": mask_secret(plain_key),
+        "reachability_hint": ollama_reachability_hint(row["base_url"]) if row["protocol"] == "ollama" else None,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
 
 
-@router.put("/llm")
-def update_llm_config(
-    new_settings: LLMSettings,
-    current_user: dict = Depends(get_current_user),
-) -> dict:
-    user_id = current_user["id"]
-    existing = get_llm_settings(user_id=user_id)
-    for provider_key, profile in new_settings.profiles.items():
-        if profile.api_key == "__KEEP__":
-            profile.api_key = existing.profiles[provider_key].api_key
-    if new_settings.vision.api_key == "__KEEP__":
-        new_settings.vision.api_key = existing.vision.api_key
-    saved = save_llm_settings(new_settings, user_id=user_id)
-    return _mask_settings(saved)
+def _read_memory_doc(path) -> str:
+    config.ensure_data_dirs()
+    return path.read_text(encoding="utf-8")
 
 
-@router.post("/llm/test")
-async def test_llm_endpoint(current_user: dict = Depends(get_current_user)) -> dict:
+def _read_profile_md() -> str:
+    return _read_memory_doc(config.get_runtime_paths()["profile_path"])
+
+
+@router.get("")
+async def get_settings() -> dict:
+    raw = get_all_settings()
+    search_key = decrypt_secret(raw.get("search_api_key_enc", ""))
+    feishu_secret = decrypt_secret(raw.get("feishu_secret_enc", ""))
+    bark_url = decrypt_secret(raw.get("bark_url_enc", ""))
+    paths = config.get_runtime_paths()
+
+    with get_conn() as conn:
+        provider_rows = conn.execute(
+            "SELECT * FROM llm_providers ORDER BY is_default DESC, created_at ASC"
+        ).fetchall()
+
+    return {
+        "daily_token_cap": int(raw.get("daily_token_cap", "500000") or 500000),
+        "max_tool_steps": int(raw.get("max_tool_steps", "8") or 8),
+        "search_provider": raw.get("search_provider", "auto"),
+        "has_search_key": bool(search_key),
+        "search_key_masked": mask_secret(search_key),
+        "searxng_base_url": raw.get("searxng_base_url", ""),
+        "feishu_webhook_url": raw.get("feishu_webhook_url", ""),
+        "has_feishu_secret": bool(feishu_secret),
+        "feishu_secret_masked": mask_secret(feishu_secret),
+        "has_bark_url": bool(bark_url),
+        "bark_url_masked": mask_secret(bark_url),
+        "timezone": raw.get("timezone", "Asia/Shanghai"),
+        "today_usage": get_today_usage_summary(),
+        "sft_logging_enabled": is_sft_logging_enabled(),
+        "sft_redact_pii": is_sft_redact_pii_enabled(),
+        "sft_stats": get_sft_stats(),
+        "providers": [_serialize_provider(dict(r)) for r in provider_rows],
+        "profile_md": _read_memory_doc(paths["profile_path"]),
+        "persona_md": _read_memory_doc(paths["persona_path"]),
+        "global_memory_md": _read_memory_doc(paths["global_memory_path"]),
+        "memory_files_dir": str(paths["memory_dir"]),
+    }
+
+
+@router.put("")
+async def update_settings(body: SettingsUpdateRequest) -> dict:
+    if body.daily_token_cap is not None:
+        set_setting("daily_token_cap", str(body.daily_token_cap))
+    if body.max_tool_steps is not None:
+        set_setting("max_tool_steps", str(body.max_tool_steps))
+    if body.search_provider is not None:
+        set_setting("search_provider", body.search_provider)
+    if body.searxng_base_url is not None:
+        set_setting("searxng_base_url", body.searxng_base_url.strip())
+    if body.feishu_webhook_url is not None:
+        set_setting("feishu_webhook_url", body.feishu_webhook_url.strip())
+
+    if body.clear_search_api_key:
+        set_setting("search_api_key_enc", "")
+    elif body.search_api_key is not None and body.search_api_key.strip():
+        set_setting("search_api_key_enc", encrypt_secret(body.search_api_key.strip()))
+
+    if body.clear_feishu_secret:
+        set_setting("feishu_secret_enc", "")
+    elif body.feishu_secret is not None and body.feishu_secret.strip():
+        set_setting("feishu_secret_enc", encrypt_secret(body.feishu_secret.strip()))
+
+    if body.clear_bark_url:
+        set_setting("bark_url_enc", "")
+    elif body.bark_url is not None and body.bark_url.strip():
+        set_setting("bark_url_enc", encrypt_secret(body.bark_url.strip()))
+
+    if body.sft_logging_enabled is not None:
+        set_setting("sft_logging_enabled", "true" if body.sft_logging_enabled else "false")
+    if body.sft_redact_pii is not None:
+        set_setting("sft_redact_pii", "true" if body.sft_redact_pii else "false")
+
+    return await get_settings()
+
+
+@router.get("/sft-export")
+async def export_sft_dataset_endpoint(
+    format: str = Query(default="openai", pattern="^(openai|sharegpt)$"),
+    only_succeeded: bool = Query(default=True),
+    only_with_tools: bool = Query(default=False),
+    include_reasoning: bool = Query(default=False),
+    include_metadata: bool = Query(default=False),
+) -> Response:
+    import json
+
+    records = export_sft_records(
+        fmt=format,
+        only_succeeded=only_succeeded,
+        only_with_tools=only_with_tools,
+        include_reasoning=include_reasoning,
+        include_metadata=include_metadata,
+        dedup=True,
+    )
+    body = "\n".join(json.dumps(r, ensure_ascii=False) for r in records)
+    if body:
+        body += "\n"
+    day_str = config.now_cst().strftime("%Y%m%d")
+    filename = f"mini-muse-sft-{format}-{day_str}.jsonl"
+    return Response(
+        content=body.encode("utf-8"),
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.put("/profile")
+async def update_profile(body: ProfileUpdateRequest) -> dict:
+    config.ensure_data_dirs()
+    target_path = config.get_runtime_paths()["profile_path"]
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(body.content, encoding="utf-8")
+    return {"ok": True, "profile_md": body.content}
+
+
+@router.put("/persona")
+async def update_persona(body: ProfileUpdateRequest) -> dict:
+    config.ensure_data_dirs()
+    target_path = config.get_runtime_paths()["persona_path"]
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(body.content, encoding="utf-8")
+    return {"ok": True, "persona_md": body.content}
+
+
+@router.put("/memory")
+async def update_global_memory(body: ProfileUpdateRequest) -> dict:
+    config.ensure_data_dirs()
+    target_path = config.get_runtime_paths()["global_memory_path"]
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(body.content, encoding="utf-8")
+    return {"ok": True, "global_memory_md": body.content}
+
+
+@router.post("/providers")
+async def create_provider(body: ProviderCreateRequest) -> dict:
+    now = config.now_cst_iso()
+    pid = new_id("prov")
+    api_key_enc = encrypt_secret(body.api_key.strip()) if body.api_key.strip() else ""
+    with get_conn() as conn:
+        if body.is_default:
+            conn.execute("UPDATE llm_providers SET is_default = 0")
+        conn.execute(
+            """
+            INSERT INTO llm_providers
+            (id, name, protocol, base_url, api_key_enc, fast_model, strong_model,
+             is_default, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pid,
+                body.name.strip(),
+                body.protocol,
+                body.base_url.strip(),
+                api_key_enc,
+                body.fast_model.strip(),
+                body.strong_model.strip(),
+                1 if body.is_default else 0,
+                1 if body.enabled else 0,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (pid,)).fetchone()
+    return _serialize_provider(dict(row))
+
+
+@router.put("/providers/{provider_id}")
+async def update_provider(provider_id: str, body: ProviderUpdateRequest) -> dict:
+    now = config.now_cst_iso()
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="模型服务商不存在")
+
+        current = dict(existing)
+        api_key_enc = current["api_key_enc"]
+        if body.clear_api_key:
+            api_key_enc = ""
+        elif body.api_key is not None and body.api_key.strip():
+            api_key_enc = encrypt_secret(body.api_key.strip())
+
+        is_default = int(body.is_default) if body.is_default is not None else current["is_default"]
+        if is_default:
+            conn.execute("UPDATE llm_providers SET is_default = 0")
+
+        conn.execute(
+            """
+            UPDATE llm_providers SET
+                name = ?,
+                protocol = ?,
+                base_url = ?,
+                api_key_enc = ?,
+                fast_model = ?,
+                strong_model = ?,
+                is_default = ?,
+                enabled = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                body.name.strip() if body.name is not None else current["name"],
+                body.protocol if body.protocol is not None else current["protocol"],
+                body.base_url.strip() if body.base_url is not None else current["base_url"],
+                api_key_enc,
+                body.fast_model.strip() if body.fast_model is not None else current["fast_model"],
+                body.strong_model.strip() if body.strong_model is not None else current["strong_model"],
+                is_default,
+                int(body.enabled) if body.enabled is not None else current["enabled"],
+                now,
+                provider_id,
+            ),
+        )
+        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+    return _serialize_provider(dict(row))
+
+
+@router.delete("/providers/{provider_id}")
+async def delete_provider(provider_id: str) -> dict:
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id, is_default FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="模型服务商不存在")
+        count = conn.execute("SELECT COUNT(*) AS c FROM llm_providers").fetchone()["c"]
+        if count <= 1:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="至少保留一个模型服务商配置")
+        conn.execute("DELETE FROM llm_providers WHERE id = ?", (provider_id,))
+        if existing["is_default"]:
+            conn.execute(
+                """
+                UPDATE llm_providers SET is_default = 1
+                WHERE id = (SELECT id FROM llm_providers ORDER BY created_at ASC LIMIT 1)
+                """
+            )
+    return {"ok": True}
+
+
+from app.services.notifier import dispatch_notification
+
+
+@router.post("/providers/{provider_id}/test")
+async def test_provider(provider_id: str) -> dict:
     try:
-        return await test_llm_connection(user_id=current_user["id"])
-    except LLMConfigError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        provider = load_provider(provider_id)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"连接测试失败: {exc}") from exc
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return await test_provider_connection(provider)
+
+
+@router.post("/notifications/test")
+async def test_notifications() -> dict:
+    now_human = config.now_cst_human()
+    res = await dispatch_notification(
+        title="Mini-Muse 通知连通性测试",
+        markdown_body=f"恭喜！你的 **Mini-Muse** 推送通道已成功连通。\n\n测试时间：`{now_human}`",
+        plain_body=f"Mini-Muse 推送通道测试成功（{now_human}）",
+        channels=["feishu", "bark"],
+        link_url=config.APP_PUBLIC_URL,
+        color="green",
+    )
+    return {
+        "ok": res["succeeded_external"] > 0,
+        **res,
+    }

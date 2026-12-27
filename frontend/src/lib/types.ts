@@ -1,0 +1,404 @@
+export type ProtocolType = "openai" | "anthropic" | "ollama";
+export type SearchProviderType = "auto" | "deepseek" | "zhipu" | "bocha" | "tavily" | "searxng";
+
+export interface MessageAttachment {
+  card_type:
+    | "artifact_created"
+    | "artifact_ref"
+    | "reminder_created"
+    | "reminder_fired"
+    | "reminder_expired"
+    | "space_created"
+    | "approval_created";
+  artifact_id?: string;
+  reminder_id?: string;
+  space_id?: string;
+  approval_id?: string;
+  title?: string;
+  name?: string;
+  summary?: string;
+  description?: string;
+  detail?: string;
+  trigger_at?: string;
+  fired_at?: string;
+  reason?: string;
+  status?: string;
+  action_type?: string;
+  synced_messages?: number;
+  synced_artifacts?: number;
+  synced_reminders?: number;
+  size_bytes?: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  space_id: string | null;
+  task_id: string | null;
+  role: "user" | "assistant" | "system_card";
+  content: string;
+  attachments: MessageAttachment[];
+  model_used?: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  created_at: string;
+}
+
+export interface ChecklistItem {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+export interface SpaceBoard {
+  checklist?: ChecklistItem[];
+  key_facts?: string[];
+  app_state?: Record<string, unknown>;
+}
+
+export interface SpaceItem {
+  id: string;
+  slug: string;
+  name: string;
+  icon: string;
+  description: string;
+  board: SpaceBoard;
+  status: "active" | "archived";
+  source_msg_id?: string | null;
+  artifact_count: number;
+  pending_reminder_count: number;
+  memory_md?: string;
+  artifacts?: ArtifactItem[];
+  reminders?: ReminderItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArtifactItem {
+  id: string;
+  space_id: string | null;
+  title: string;
+  rel_path: string;
+  mime_type: string;
+  size_bytes: number;
+  summary: string;
+  source_type: "agent_generated" | "user_upload" | "web_clip";
+  is_text?: boolean;
+  content?: string | null;
+  truncated?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReminderItem {
+  id: string;
+  space_id: string | null;
+  artifact_id: string | null;
+  title: string;
+  detail: string;
+  kind: "once" | "cron";
+  trigger_at: string;
+  cron_expr?: string | null;
+  channels: string[];
+  status: "pending" | "sent" | "failed" | "cancelled" | "expired";
+  retry_count: number;
+  last_triggered_at?: string | null;
+  last_error?: string | null;
+  created_at: string;
+}
+
+export interface ToolStep {
+  step: number;
+  tool: string;
+  args?: Record<string, unknown>;
+  status: "running" | "done" | "error" | "waiting_approval";
+  summary?: string;
+  ts?: string;
+}
+
+export interface TaskItem {
+  id: string;
+  space_id: string | null;
+  title: string;
+  kind: "chat_agent" | "space_promote" | "scheduled_job";
+  status: "running" | "waiting_approval" | "succeeded" | "failed" | "cancelled";
+  steps: ToolStep[];
+  error_text?: string | null;
+  token_total: number;
+  created_at: string;
+  finished_at?: string | null;
+}
+
+export interface ApprovalItem {
+  id: string;
+  task_id: string;
+  space_id: string | null;
+  action_type: string;
+  risk_reason: string;
+  payload: Record<string, unknown>;
+  status: "pending" | "approved" | "rejected" | "expired";
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface ActivityResponse {
+  approvals: ApprovalItem[];
+  tasks: TaskItem[];
+  reminders: ReminderItem[];
+  counts: {
+    pending_approvals: number;
+    pending_reminders: number;
+    running_tasks: number;
+  };
+}
+
+export interface LLMProviderItem {
+  id: string;
+  name: string;
+  protocol: ProtocolType;
+  base_url: string;
+  fast_model: string;
+  strong_model: string;
+  is_default: boolean;
+  enabled: boolean;
+  has_api_key: boolean;
+  api_key_masked: string;
+  reachability_hint?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SettingsResponse {
+  daily_token_cap: number;
+  max_tool_steps: number;
+  search_provider: SearchProviderType;
+  has_search_key: boolean;
+  search_key_masked: string;
+  searxng_base_url: string;
+  feishu_webhook_url: string;
+  has_feishu_secret: boolean;
+  feishu_secret_masked: string;
+  has_bark_url: boolean;
+  bark_url_masked: string;
+  timezone: string;
+  today_usage: {
+    date_cst: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    tool_steps: number;
+    daily_token_cap: number;
+  };
+  sft_logging_enabled?: boolean;
+  sft_redact_pii?: boolean;
+  sft_stats?: {
+    enabled: boolean;
+    redact_pii: boolean;
+    log_dir: string;
+    file_count: number;
+    total_records: number;
+    succeeded_records: number;
+    tool_records: number;
+    total_bytes: number;
+    models: Record<string, number>;
+    tool_counts: Record<string, number>;
+  };
+  providers: LLMProviderItem[];
+  profile_md: string;
+  persona_md?: string;
+  global_memory_md?: string;
+  memory_files_dir?: string;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  reply_preview: string;
+  hint?: string | null;
+  error_detail?: string | null;
+}
+
+export type ProgressStepStatus = "pending" | "in_progress" | "done" | "failed" | "skipped";
+
+export interface ProgressStep {
+  id: number;
+  title: string;
+  status: ProgressStepStatus;
+  summary: string;
+  mistake: string;
+  lesson: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface ProgressMetrics {
+  total: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  in_progress: number;
+  pending: number;
+  completed: number;
+  percent: number;
+  elapsed_sec: number;
+}
+
+export interface ProgressPlan {
+  id: string;
+  space_id: string | null;
+  task_id?: string | null;
+  title: string;
+  goal: string;
+  steps: ProgressStep[];
+  status: "active" | "archived";
+  metrics: ProgressMetrics;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
+export interface ProgressLesson {
+  id: string;
+  space_id: string | null;
+  task_title: string;
+  step_title: string;
+  mistake: string;
+  rule: string;
+  scope: "project" | "global";
+  resolved: boolean;
+  created_at: string;
+}
+
+export interface RuntimeTaskSnapshot {
+  id: string;
+  space_id: string | null;
+  title: string;
+  kind: string;
+  status: "running" | "waiting_approval" | "succeeded" | "failed" | "cancelled";
+  steps: ToolStep[];
+  error_text?: string | null;
+  token_total: number;
+  created_at: string;
+  finished_at?: string | null;
+}
+
+export interface ProgressSnapshot {
+  active_task: ProgressPlan | null;
+  metrics: ProgressMetrics;
+  runtime_tasks?: RuntimeTaskSnapshot[];
+  history: ProgressPlan[];
+  lessons: ProgressLesson[];
+  lesson_stats: {
+    total: number;
+    unresolved: number;
+  };
+  server_time: string;
+}
+
+export interface SpaceAppResponse {
+  space_id: string;
+  has_app: boolean;
+  html: string;
+}
+
+export interface SpaceAppSaveResponse {
+  ok: boolean;
+  space_id: string;
+  has_app: boolean;
+}
+
+export interface VaultCredentialItem {
+  id: string;
+  label: string;
+  domain: string;
+  username_masked: string;
+  has_secret: boolean;
+  secret_masked: string;
+  notes: string;
+  space_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BridgeStatusResponse {
+  connected: boolean;
+  device_name: string;
+  os: string;
+  capabilities: string[];
+  connected_at: string | null;
+  last_heartbeat_at: string | null;
+  has_token: boolean;
+  token_masked: string;
+  browser_ready?: boolean;
+  takeover_active?: boolean;
+}
+
+export interface BridgeTokenResponse {
+  token: string;
+  token_masked: string;
+  ws_url_hint: string;
+}
+
+export type ConnectorAuthKind = "oauth2_pkce" | "api_token";
+export type ConnectorStatus = "connected" | "expired" | "revoked" | "pending_oauth";
+
+export interface ConnectorRecord {
+  id: string;
+  provider: string;
+  label: string;
+  auth_kind: ConnectorAuthKind;
+  base_url: string;
+  scopes: string[];
+  status: ConnectorStatus;
+  account_meta: Record<string, unknown>;
+  space_id: string | null;
+  has_access_token: boolean;
+  token_masked: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConnectorCatalogItem {
+  provider: string;
+  name: string;
+  auth_kinds: ConnectorAuthKind[];
+  description: string;
+  default_base_url: string;
+  default_scopes: string[];
+  read_actions: string[];
+  write_actions: string[];
+  token_help_url: string;
+}
+
+export interface ConnectorsResponse {
+  connectors: ConnectorRecord[];
+  catalog: ConnectorCatalogItem[];
+}
+
+export interface CreateConnectorPayload {
+  provider: string;
+  label: string;
+  auth_kind: ConnectorAuthKind;
+  base_url?: string;
+  api_token?: string;
+  app_id?: string;
+  app_secret?: string;
+  client_id?: string;
+  client_secret?: string;
+  scopes?: string[];
+  space_id?: string | null;
+}
+
+export interface ConnectorTestResponse {
+  ok: boolean;
+  status: string;
+  account_meta: Record<string, unknown>;
+  message: string;
+}
+
+export interface ConnectorOAuthStartResponse {
+  ok: boolean;
+  authorize_url: string;
+  state: string;
+  expires_at: string;
+}
