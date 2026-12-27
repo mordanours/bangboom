@@ -230,3 +230,12 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_states_connector ON oauth_states(connector_id, used);
+
+CREATE TABLE IF NOT EXISTS feishu_event_dedup (
+    event_id    TEXT PRIMARY KEY,
+    event_type  TEXT NOT NULL DEFAULT '',
+    sender_id   TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_feishu_event_dedup_time ON feishu_event_dedup(created_at);

@@ -388,7 +388,7 @@ async def run_agent_task(
         except Exception:
             is_ollama_space = False
 
-        user_prompt_text = _load_user_message_text(user_msg_id) if is_ollama_space else ""
+        user_prompt_text = _load_user_message_text(user_msg_id)
         if is_ollama_space and space_id and _is_space_app_generation_request(user_prompt_text):
             lean_ollama_app_mode = True
             prefetched_pages = await _prefetch_urls_for_lean_mode(user_prompt_text, transport=transport)
@@ -755,8 +755,8 @@ async def run_agent_task(
         try:
             from app.services.memory_engine import index_message_row
 
-            if user_msg_id and user_text:
-                index_message_row(msg_id=user_msg_id, role="user", content=user_text, space_id=space_id, created_at=now)
+            if user_msg_id and user_prompt_text:
+                index_message_row(msg_id=user_msg_id, role="user", content=user_prompt_text, space_id=space_id, created_at=now)
             index_message_row(msg_id=assistant_msg_id, role="assistant", content=final_content, space_id=space_id, created_at=now)
         except Exception:
             pass

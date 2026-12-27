@@ -26,6 +26,7 @@ import type {
   ConnectorAuthKind,
   ConnectorCatalogItem,
   ConnectorRecord,
+  FeishuBotConfigResponse,
   LLMProviderItem,
   ProtocolType,
   ProviderTestResult,
@@ -383,6 +384,13 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
   const [showAddConnector, setShowAddConnector] = useState(false);
   const [savingConnector, setSavingConnector] = useState(false);
   const [busyConnectorId, setBusyConnectorId] = useState<string | null>(null);
+  const [feishuBotCfg, setFeishuBotCfg] = useState<FeishuBotConfigResponse | null>(null);
+  const [feishuBotOpen, setFeishuBotOpen] = useState(false);
+  const [feishuBotSaving, setFeishuBotSaving] = useState(false);
+  const [feishuBotVerToken, setFeishuBotVerToken] = useState("");
+  const [feishuBotEncKey, setFeishuBotEncKey] = useState("");
+  const [feishuBotOpenIds, setFeishuBotOpenIds] = useState("");
+  const [feishuBotConnId, setFeishuBotConnId] = useState("");
   const [newConnector, setNewConnector] = useState({
     provider: "github",
     label: "",
@@ -421,9 +429,17 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
     setConnectorsLoading(true);
     setConnectorsError(null);
     try {
-      const res = await api.listConnectors();
+      const [res, botRes] = await Promise.all([
+        api.listConnectors(),
+        api.getFeishuBotConfig().catch(() => null),
+      ]);
       setConnectors(res.connectors || []);
       setConnectorCatalog(res.catalog || []);
+      if (botRes) {
+        setFeishuBotCfg(botRes);
+        setFeishuBotOpenIds((botRes.allowed_open_ids || []).join(", "));
+        setFeishuBotConnId(botRes.connector_id || "");
+      }
     } catch (err) {
       setConnectorsError(err instanceof Error ? err.message : "加载云端连接器失败");
     } finally {
@@ -771,6 +787,31 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
       setConnectorsError(err instanceof Error ? err.message : "添加连接器失败");
     } finally {
       setSavingConnector(false);
+    }
+  };
+
+  const saveFeishuBotConfig = async (e: FormEvent) => {
+    e.preventDefault();
+    setFeishuBotSaving(true);
+    setConnectorsError(null);
+    setConnectorNotice(null);
+    try {
+      const updated = await api.updateFeishuBotConfig({
+        ...(feishuBotVerToken.trim() ? { verification_token: feishuBotVerToken.trim() } : {}),
+        ...(feishuBotEncKey.trim() ? { encrypt_key: feishuBotEncKey.trim() } : {}),
+        allowed_open_ids: feishuBotOpenIds,
+        connector_id: feishuBotConnId.trim() || null,
+      });
+      setFeishuBotCfg(updated);
+      setFeishuBotVerToken("");
+      setFeishuBotEncKey("");
+      setFeishuBotOpenIds((updated.allowed_open_ids || []).join(", "));
+      setFeishuBotConnId(updated.connector_id || "");
+      setConnectorNotice({ text: "已保存飞书双向私聊机器人回调配置。" });
+    } catch (err) {
+      setConnectorsError(err instanceof Error ? err.message : "保存飞书机器人回调配置失败");
+    } finally {
+      setFeishuBotSaving(false);
     }
   };
 
@@ -1639,6 +1680,107 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
                   })}
                 </div>
               )}
+
+              {/* Compact Feishu Two-Way Bot Callback Settings */}
+              <div className="border-t border-[#dedcd1] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setFeishuBotOpen((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 text-left py-1"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono-label text-[11px] text-[#141413]">
+                      FEISHU TWO-WAY DM BOT
+                    </span>
+                    {feishuBotCfg?.configured ? (
+                      <span className="badge-new">ENABLED</span>
+                    ) : (
+                      <span className="font-mono-label text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[#e8e6dc] text-[#5e5d59]">
+                        UNCONFIGURED
+                      </span>
+                    )}
+                    <span className="text-[12px] text-[#5e5d59]">
+                      飞书机器人私聊事件回调（单人 open_id 白名单）
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#87867f]">
+                    {feishuBotOpen ? "收起" : "配置"}
+                  </span>
+                </button>
+
+                {feishuBotOpen && (
+                  <form
+                    onSubmit={saveFeishuBotConfig}
+                    className="mt-3 rounded-[10px] bg-[#faf9f5] border border-[#dedcd1] p-4 space-y-2.5"
+                  >
+                    <div className="text-[11.5px] text-[#5e5d59] font-mono break-all">
+                      请求网址（Event Callback URL）：
+                      <span className="text-[#141413] select-all ml-1">
+                        {feishuBotCfg?.callback_url_hint ||
+                          "https://mordanours.site/api/connectors/feishu/events"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={feishuBotVerToken}
+                        onChange={(e) => setFeishuBotVerToken(e.target.value)}
+                        placeholder={
+                          feishuBotCfg?.has_verification_token
+                            ? `Verification Token (${feishuBotCfg.verification_token_masked})，留空保留`
+                            : "飞书 Verification Token（必填）"
+                        }
+                        className="h-[34px] px-3 text-[12.5px] font-mono rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1]"
+                      />
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={feishuBotEncKey}
+                        onChange={(e) => setFeishuBotEncKey(e.target.value)}
+                        placeholder={
+                          feishuBotCfg?.has_encrypt_key
+                            ? `Encrypt Key (${feishuBotCfg.encrypt_key_masked})，留空保留`
+                            : "Encrypt Key（可选，建议开启加密）"
+                        }
+                        className="h-[34px] px-3 text-[12.5px] font-mono rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1]"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        value={feishuBotOpenIds}
+                        onChange={(e) => setFeishuBotOpenIds(e.target.value)}
+                        placeholder="本人 open_id 白名单（如 ou_xxx，必填防他人触发）"
+                        className="h-[34px] px-3 text-[12.5px] font-mono rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1]"
+                      />
+                      <select
+                        value={feishuBotConnId}
+                        onChange={(e) => setFeishuBotConnId(e.target.value)}
+                        className="h-[34px] px-3 text-[12.5px] rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1]"
+                      >
+                        <option value="">自动选用已连接的飞书连接器回发</option>
+                        {connectors
+                          .filter((c) => c.provider === "feishu")
+                          .map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.label}（{c.id}）
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div className="flex justify-end pt-0.5">
+                      <button
+                        type="submit"
+                        disabled={feishuBotSaving}
+                        className="btn-primary !h-[28px] !px-4 !text-[12.5px] !rounded-[8px]"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>保存回调配置</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
             </div>
           ) : (
             <div className="space-y-3">

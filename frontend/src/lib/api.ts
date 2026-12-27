@@ -9,6 +9,8 @@ import type {
   ConnectorsResponse,
   ConnectorTestResponse,
   CreateConnectorPayload,
+  FeishuBotConfigResponse,
+  FeishuBotConfigUpdatePayload,
   LLMProviderItem,
   ProgressSnapshot,
   ProtocolType,
@@ -420,6 +422,12 @@ export const api = {
   deleteConnector: (id: string) =>
     request<{ ok: boolean; deleted_id: string }>(`/api/connectors/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    }),
+  getFeishuBotConfig: () => request<FeishuBotConfigResponse>("/api/connectors/feishu/bot-config"),
+  updateFeishuBotConfig: (payload: FeishuBotConfigUpdatePayload) =>
+    request<FeishuBotConfigResponse>("/api/connectors/feishu/bot-config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
     }),
 };
 

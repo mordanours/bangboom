@@ -430,3 +430,23 @@ export interface ConnectorOAuthStartResponse {
   state: string;
   expires_at: string;
 }
+
+export interface FeishuBotConfigResponse {
+  configured: boolean;
+  has_verification_token: boolean;
+  verification_token_masked: string;
+  has_encrypt_key: boolean;
+  encrypt_key_masked: string;
+  allowed_open_ids: string[];
+  connector_id: string | null;
+  callback_url_hint: string;
+}
+
+export interface FeishuBotConfigUpdatePayload {
+  verification_token?: string;
+  clear_verification_token?: boolean;
+  encrypt_key?: string;
+  clear_encrypt_key?: boolean;
+  allowed_open_ids?: string[] | string;
+  connector_id?: string | null;
+}

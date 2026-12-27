@@ -3,8 +3,8 @@ from __future__ import annotations
 import html
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.services.connectors import (
@@ -19,6 +19,11 @@ from app.services.connectors import (
     start_oauth_pkce,
     test_connector,
     validate_connector_url_async,
+)
+from app.services.feishu_bot import (
+    get_feishu_bot_config_masked,
+    handle_feishu_event_request,
+    update_feishu_bot_config,
 )
 from app.services.security import require_auth
 from app.services.web_research import SSRFBlockedError
@@ -43,6 +48,15 @@ class ConnectorCreateRequest(BaseModel):
 
 class OAuthStartRequest(BaseModel):
     redirect_uri: str | None = Field(default=None, max_length=500)
+
+
+class FeishuBotConfigRequest(BaseModel):
+    verification_token: str | None = Field(default=None, max_length=500)
+    clear_verification_token: bool = False
+    encrypt_key: str | None = Field(default=None, max_length=500)
+    clear_encrypt_key: bool = False
+    allowed_open_ids: list[str] | str | None = None
+    connector_id: str | None = None
 
 
 def _oauth_html_page(ok: bool, title: str, message: str) -> HTMLResponse:
@@ -204,6 +218,47 @@ async def oauth_callback_endpoint(
 
     label = str(res.get("label") or res.get("provider") or "连接器")
     return _oauth_html_page(True, "连接器授权成功", f"已成功加密保存「{label}」的访问凭据（未在页面暴露任何令牌）。")
+
+
+@router.get("/feishu/bot-config")
+async def get_feishu_bot_config_endpoint(
+    _user: dict = Depends(require_auth),
+) -> dict:
+    return get_feishu_bot_config_masked()
+
+
+@router.put("/feishu/bot-config")
+async def update_feishu_bot_config_endpoint(
+    body: FeishuBotConfigRequest,
+    _user: dict = Depends(require_auth),
+) -> dict:
+    fields = body.model_fields_set
+    try:
+        return update_feishu_bot_config(
+            verification_token=body.verification_token,
+            clear_verification_token=body.clear_verification_token,
+            encrypt_key=body.encrypt_key,
+            clear_encrypt_key=body.clear_encrypt_key,
+            allowed_open_ids=body.allowed_open_ids,
+            connector_id=body.connector_id if "connector_id" in fields else ...,  # type: ignore[arg-type]
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/feishu/events")
+async def feishu_events_endpoint(request: Request) -> JSONResponse:
+    # Intentionally NO Bearer JWT auth: verified by Feishu Verification Token,
+    # optional X-Lark-Signature + AES-256-CBC decryption, and single-owner open_id whitelist.
+    raw_body = await request.body()
+    status_code, payload, _bg_task = await handle_feishu_event_request(
+        raw_body=raw_body,
+        headers=request.headers,
+        background=True,
+    )
+    return JSONResponse(status_code=status_code, content=payload)
 
 
 @router.delete("/{connector_id}")
