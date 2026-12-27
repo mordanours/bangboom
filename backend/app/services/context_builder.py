@@ -59,6 +59,129 @@ def _build_runtime_capabilities_section() -> str:
     return f"## 外部连接器与个人电脑状态\n{bridge_line}\n{conn_block}"
 
 
+def _build_sentinel_receipts_section(conn, space_id: str | None) -> str:
+    """Summarize recent Mini Sentinel L2 approvals & real execution results (zero secrets) for LLM awareness."""
+    try:
+        from app.services.tools import scrub_sensitive_data, scrub_sensitive_text
+    except Exception:
+        scrub_sensitive_text = lambda s: str(s)  # type: ignore[assignment]
+        scrub_sensitive_data = lambda v: v  # type: ignore[assignment]
+
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, space_id, action_type, risk_reason, payload_json, status, created_at, resolved_at
+            FROM approvals
+            ORDER BY COALESCE(resolved_at, created_at) DESC, created_at DESC
+            LIMIT 20
+            """
+        ).fetchall()
+    except Exception as exc:
+        logger.debug("Sentinel receipts load skipped: %s", exc)
+        return "（暂无审批记录）"
+
+    matched: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        try:
+            payload = json.loads(item.get("payload_json") or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        eff_space = item.get("space_id") or payload.get("space_id") or None
+        if eff_space == "main":
+            eff_space = None
+        if space_id is None:
+            if eff_space is not None and item.get("status") != "pending":
+                continue
+        else:
+            if eff_space != space_id:
+                continue
+        item["_payload"] = payload
+        matched.append(item)
+        if len(matched) >= 8:
+            break
+
+    if not matched:
+        return "（暂无 Sentinel L2 审批记录）"
+
+    lines: list[str] = []
+    for item in reversed(matched):
+        apr_id = item["id"]
+        status = str(item.get("status") or "pending")
+        action_type = str(item.get("action_type") or "")
+        risk_reason = scrub_sensitive_text(str(item.get("risk_reason") or ""))[:140]
+        payload = item["_payload"]
+        ts = item.get("resolved_at") or item.get("created_at") or ""
+
+        if status == "pending":
+            lines.append(
+                f"- [{apr_id}] status=PENDING（待用户批准）| 动作={action_type} | 创建={ts} | 说明={risk_reason}"
+            )
+            continue
+
+        if status in {"rejected", "expired"}:
+            verdict = "REJECTED（用户已明确拒绝）" if status == "rejected" else "EXPIRED（已过期）"
+            lines.append(
+                f"- [{apr_id}] status={verdict} | 动作={action_type} | 时间={ts} | 说明={risk_reason}"
+            )
+            continue
+
+        # Approved -> inspect execution_result cleanly without leaking secrets.
+        exec_res = payload.get("execution_result")
+        detail = ""
+        verdict = "APPROVED_SUCCEEDED（用户已批准，实际执行成功）"
+        if isinstance(exec_res, dict):
+            executed = exec_res.get("executed")
+            ok_flag = exec_res.get("ok")
+            if ok_flag is False or executed is False:
+                verdict = "APPROVED_FAILED（用户已点批准，但实际执行失败）"
+            err = exec_res.get("error")
+            if not err and isinstance(exec_res.get("result"), dict):
+                err = exec_res["result"].get("error") or exec_res["result"].get("message")
+            if err:
+                detail = f"错误={scrub_sensitive_text(str(err))[:220]}"
+            elif isinstance(exec_res.get("result"), dict):
+                safe_res = scrub_sensitive_data(exec_res["result"])
+                res_data = safe_res.get("data") if isinstance(safe_res, dict) else None
+                if isinstance(res_data, dict):
+                    compact = {
+                        k: v
+                        for k, v in res_data.items()
+                        if k in {"id", "message_id", "number", "html_url", "url", "code", "msg"}
+                    }
+                    if isinstance(res_data.get("data"), dict):
+                        sub = res_data["data"]
+                        for k in ("message_id", "chat_id", "id", "open_id"):
+                            if k in sub and sub[k] is not None:
+                                compact[k] = sub[k]
+                    if compact:
+                        detail = "回执=" + scrub_sensitive_text(json.dumps(compact, ensure_ascii=False))[:200]
+                if not detail:
+                    detail = "回执=" + scrub_sensitive_text(json.dumps(safe_res, ensure_ascii=False))[:200]
+            elif isinstance(exec_res.get("rpc_result"), dict):
+                safe_rpc = scrub_sensitive_data(exec_res["rpc_result"])
+                detail = "回执=" + scrub_sensitive_text(json.dumps(safe_rpc, ensure_ascii=False))[:200]
+            elif exec_res.get("authorized"):
+                detail = f"已授权凭据={exec_res.get('label') or exec_res.get('credential_id')}"
+            elif "deleted_artifact_id" in exec_res:
+                detail = f"已删除文档={exec_res.get('deleted_artifact_id')}"
+
+        line = f"- [{apr_id}] status={verdict} | 动作={action_type} | 时间={ts} | 说明={risk_reason}"
+        if detail:
+            line += f" | {detail}"
+        lines.append(line)
+
+    lines.append(
+        "- **严格遵守**："
+        "(1) `status=PENDING` 时切勿重复提交同一审批，请提示用户去「活动与提醒」确认；"
+        "(2) `status=APPROVED_FAILED` 说明**用户已经点过批准但上游接口报错**，必须如实承认用户已批准、分析报错原因并修正参数，严禁误称用户没点批准；"
+        "(3) `status=APPROVED_SUCCEEDED` 时直接向用户确认操作已完成。"
+    )
+    return "\n".join(lines)
+
+
 def _load_summary(conn, scope_key: str) -> str:
     row = conn.execute(
         "SELECT summary_text FROM conversation_summaries WHERE scope_key = ?",
@@ -83,6 +206,7 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
 
     with get_conn() as conn:
         summary_text = _load_summary(conn, scope_key)
+        sentinel_section = _build_sentinel_receipts_section(conn, space_id)
 
         if space_id is None:
             space_rows = conn.execute(
@@ -158,6 +282,9 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
    - **长期记忆与 24h 主动值守**：需要回忆更早的决定、文档或避坑经验时，主动调用 `memory_search`（全库 FTS5 毫秒检索）；用户需要每天定时调研、晨报或监控某网页/仓库变化时，调用 `create_scheduled_job`（可用 `notify_on_change_only=true` 静默监控）或 `list_scheduled_jobs`/`toggle_scheduled_job`。
 
 {runtime_caps_section}
+
+## Mini Sentinel L2 审批状态与真实执行回执
+{sentinel_section}
 
 ## AI 人设 (persona.md)
 {persona_text}
@@ -243,6 +370,9 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
   {web_fetch_rule}
 
 {runtime_caps_section}
+
+## Mini Sentinel L2 审批状态与真实执行回执
+{sentinel_section}
 
 ## AI 人设 (persona.md)
 {persona_text}

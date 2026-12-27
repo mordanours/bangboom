@@ -1039,15 +1039,7 @@ def _build_action_request(
                 raise ValueError("send_message 需要提供 receive_id")
             receive_id_type = str(params.get("receive_id_type") or "open_id").strip()
             msg_type = str(params.get("msg_type") or "text").strip()
-            raw_content = params.get("content")
-            if raw_content is None and params.get("text") is not None:
-                raw_content = json.dumps({"text": str(params["text"])}, ensure_ascii=False)
-            elif isinstance(raw_content, dict):
-                raw_content = json.dumps(raw_content, ensure_ascii=False)
-            else:
-                raw_content = str(raw_content or "").strip()
-            if not raw_content:
-                raise ValueError("send_message 需要提供 content 或 text")
+            raw_content = _normalize_feishu_message_content(msg_type, params)
             return (
                 "POST",
                 f"{base_url}/open-apis/im/v1/messages",
@@ -1081,6 +1073,42 @@ def _mark_connector_status(connector_id: str, status: str) -> None:
             "UPDATE connectors SET status = ?, updated_at = ? WHERE id = ?",
             (status, config.now_cst_iso(), connector_id),
         )
+
+
+def _normalize_feishu_message_content(msg_type: str, params: dict[str, Any]) -> str:
+    """Wrap plain-text Feishu `text` content into JSON `{"text": ...}` without double-wrapping."""
+    raw_content = params.get("content")
+    if (
+        raw_content is None or (isinstance(raw_content, str) and not raw_content.strip())
+    ) and params.get("text") is not None:
+        text_val = str(params["text"]).strip()
+        if not text_val:
+            raise ValueError("send_message 需要提供非空 content 或 text")
+        return json.dumps({"text": text_val}, ensure_ascii=False) if msg_type == "text" else text_val
+
+    if isinstance(raw_content, dict):
+        if not raw_content:
+            raise ValueError("send_message 的 content 不能为空对象")
+        if msg_type == "text" and "text" not in raw_content and isinstance(raw_content.get("content"), str):
+            return json.dumps({"text": raw_content["content"]}, ensure_ascii=False)
+        return json.dumps(raw_content, ensure_ascii=False)
+
+    content_str = str(raw_content or "").strip()
+    if not content_str:
+        raise ValueError("send_message 需要提供 content 或 text")
+
+    if msg_type == "text":
+        try:
+            parsed = json.loads(content_str)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and "text" in parsed:
+            return json.dumps(parsed, ensure_ascii=False)
+        if isinstance(parsed, str):
+            return json.dumps({"text": parsed}, ensure_ascii=False)
+        return json.dumps({"text": content_str}, ensure_ascii=False)
+
+    return content_str
 
 
 def _extract_account_meta(provider: str, data: Any) -> dict[str, Any]:
@@ -1224,6 +1252,24 @@ async def execute_connector_action(
                 raw_data = scrubbed_check
     elif isinstance(raw_data, str):
         raw_data = scrub_secrets(raw_data, secrets_to_hide)
+
+    if provider == "feishu" and isinstance(raw_data, dict):
+        f_code = raw_data.get("code")
+        if f_code not in (None, 0):
+            err_msg = scrub_secrets(
+                f"飞书接口返回错误 (code={f_code}): {raw_data.get('msg') or raw_data}",
+                secrets_to_hide,
+            )
+            return {
+                "ok": False,
+                "connector_id": connector_id,
+                "provider": provider,
+                "action": clean_action,
+                "status_code": resp.status_code,
+                "feishu_code": f_code,
+                "data": raw_data,
+                "error": err_msg[:400],
+            }
 
     truncated_data, was_truncated, total_chars = _truncate_payload(raw_data, MAX_ACTION_RESPONSE_CHARS)
     result: dict[str, Any] = {

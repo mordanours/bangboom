@@ -156,6 +156,12 @@ async def _execute_approved_action(
                 summary = f"🔌 已批准并执行连接器「{label}」操作 `{action}`"
                 if isinstance(safe_res, dict) and safe_res.get("message"):
                     summary += f"：{_preview_text(safe_res['message'], 200)}"
+                elif isinstance(safe_res, dict) and isinstance(safe_res.get("data"), dict):
+                    d = safe_res["data"]
+                    inner = d.get("data") if isinstance(d.get("data"), dict) else d
+                    receipt = inner.get("message_id") or inner.get("html_url") or inner.get("url") or inner.get("id")
+                    if receipt:
+                        summary += f"（回执：{_preview_text(receipt, 120)}）"
             else:
                 err_msg = safe_res.get("error") if isinstance(safe_res, dict) else safe_res
                 summary = f"⚠️ 连接器「{label}」操作 `{action}` 执行失败：{_preview_text(err_msg, 240)}"

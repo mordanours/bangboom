@@ -617,3 +617,162 @@ async def test_mock_transport_github_notion_feishu_actions(isolated_env):
     assert fs_send["ok"] is True
     assert fs_send["data"]["data"]["message_id"] == "om_123"
     assert token_exchanges == 1  # Cached encrypted token reused!
+
+
+async def test_feishu_text_autowrap_230001_and_sentinel_context_receipts(isolated_env, monkeypatch):
+    from app.db.database import new_id
+    from app.services import context_builder, tools
+
+    client, _ = isolated_env
+    headers = _login_headers(client)
+
+    fs = connectors.create_connector(
+        "feishu",
+        "飞书提醒助手",
+        "api_token",
+        api_token="t-feishu-mock-token-secret-xyz",
+    )
+
+    seen_contents: list[str] = []
+    mode = {"fail_230001": False}
+
+    def fs_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/open-apis/im/v1/messages"
+        body = json.loads(request.content.decode("utf-8"))
+        seen_contents.append(body["content"])
+        if mode["fail_230001"]:
+            return httpx.Response(200, json={"code": 230001, "msg": "param invalid"})
+        return httpx.Response(200, json={"code": 0, "data": {"message_id": "om_wrap_ok"}})
+
+    fs_t = httpx.MockTransport(fs_handler)
+
+    # 1. Plain string `content` with msg_type="text" is auto-wrapped to {"text": ...}
+    r_plain = await connectors.execute_connector_action(
+        fs["id"],
+        "send_message",
+        {"receive_id": "ou_user", "msg_type": "text", "content": "纯文本容错测试"},
+        transport=fs_t,
+    )
+    assert r_plain["ok"] is True
+    assert json.loads(seen_contents[-1]) == {"text": "纯文本容错测试"}
+
+    # 2. Pre-formatted JSON string is NOT double-wrapped
+    r_json = await connectors.execute_connector_action(
+        fs["id"],
+        "send_message",
+        {"receive_id": "ou_user", "msg_type": "text", "content": '{"text": "已格式化的消息"}'},
+        transport=fs_t,
+    )
+    assert r_json["ok"] is True
+    assert json.loads(seen_contents[-1]) == {"text": "已格式化的消息"}
+
+    # 3. JSON-quoted string literal is cleanly wrapped once
+    r_q = await connectors.execute_connector_action(
+        fs["id"],
+        "send_message",
+        {"receive_id": "ou_user", "content": '"带引号的纯文本"'},
+        transport=fs_t,
+    )
+    assert r_q["ok"] is True
+    assert json.loads(seen_contents[-1]) == {"text": "带引号的纯文本"}
+
+    # 4. Feishu business error code != 0 even on HTTP 200 -> ok=False with feishu_code
+    mode["fail_230001"] = True
+    r_err = await connectors.execute_connector_action(
+        fs["id"],
+        "send_message",
+        {"receive_id": "ou_user", "content": "会触发模拟230001"},
+        transport=fs_t,
+    )
+    assert r_err["ok"] is False
+    assert r_err["feishu_code"] == 230001
+    assert "230001" in r_err["error"]
+
+    # 5. Deduplicate identical pending Sentinel L2 approvals (prevents opening 5 identical cards)
+    notify_calls = 0
+
+    async def fake_notify(**_kwargs):
+        nonlocal notify_calls
+        notify_calls += 1
+        return {"succeeded_external": 0, "errors": [], "all_external_failed": False}
+
+    monkeypatch.setattr(tools, "dispatch_notification", fake_notify)
+
+    tsk_id = new_id("tsk")
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, kind, status, created_at) VALUES (?, 'feishu', 'chat_agent', 'running', ?)",
+            (tsk_id, config.now_cst_iso()),
+        )
+    ctx = ToolExecContext(task_id=tsk_id)
+    call_args = {
+        "connector_id": fs["id"],
+        "action": "send_message",
+        "params": {"receive_id": "ou_user", "msg_type": "text", "content": "早报送达"},
+    }
+    res1 = await execute_tool("connector_call", call_args, ctx)
+    res2 = await execute_tool("connector_call", call_args, ctx)
+    assert res1["intercepted_by_sentinel"] is True
+    assert res2["intercepted_by_sentinel"] is True
+    assert res2["deduplicated"] is True
+    assert res2["approval_id"] == res1["approval_id"]
+    assert notify_calls == 1
+
+    with get_conn() as conn:
+        pend_cnt = conn.execute("SELECT COUNT(*) FROM approvals WHERE status = 'pending'").fetchone()[0]
+    assert pend_cnt == 1
+
+    # Context prompt clearly shows PENDING before resolution
+    msgs_pending = context_builder.build_agent_messages()
+    sys_pending = msgs_pending[0]["content"]
+    assert res1["approval_id"] in sys_pending
+    assert "status=PENDING" in sys_pending
+
+    # 6. Resolve approval -> simulate upstream execution failure (e.g. 230001) and verify AI context sees APPROVED_FAILED
+    orig_exec = connectors.execute_connector_action
+
+    async def mocked_resolve_fail(connector_id, action, params=None, transport=None):
+        return await orig_exec(connector_id, action, params, transport=fs_t)
+
+    monkeypatch.setattr(connectors, "execute_connector_action", mocked_resolve_fail)
+    r_resolve_fail = client.post(
+        f"/api/approvals/{res1['approval_id']}/resolve",
+        headers=headers,
+        json={"decision": "approve"},
+    )
+    assert r_resolve_fail.status_code == 200
+    assert r_resolve_fail.json()["result"]["ok"] is False
+
+    msgs_after_fail = context_builder.build_agent_messages()
+    sys_fail = msgs_after_fail[0]["content"]
+    assert res1["approval_id"] in sys_fail
+    assert "APPROVED_FAILED" in sys_fail
+    assert "230001" in sys_fail
+    assert "t-feishu-mock-token-secret-xyz" not in sys_fail
+
+    # 7. Create another approval after previous was resolved -> succeeds and context shows APPROVED_SUCCEEDED + receipt
+    mode["fail_230001"] = False
+    res3 = await execute_tool(
+        "connector_call",
+        {
+            "connector_id": fs["id"],
+            "action": "send_message",
+            "params": {"receive_id": "ou_user", "msg_type": "text", "content": "第二次发送"},
+        },
+        ctx,
+    )
+    assert res3["approval_id"] != res1["approval_id"]
+    r_resolve_ok = client.post(
+        f"/api/approvals/{res3['approval_id']}/resolve",
+        headers=headers,
+        json={"decision": "approve"},
+    )
+    assert r_resolve_ok.status_code == 200
+    assert r_resolve_ok.json()["result"]["ok"] is True
+
+    msgs_after_ok = context_builder.build_agent_messages()
+    sys_ok = msgs_after_ok[0]["content"]
+    assert res3["approval_id"] in sys_ok
+    assert "APPROVED_SUCCEEDED" in sys_ok
+    assert "om_wrap_ok" in sys_ok
+    assert "t-feishu-mock-token-secret-xyz" not in sys_ok

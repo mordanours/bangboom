@@ -468,7 +468,11 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="connector_call",
-        description="【L0 读 / L2 写拦截】调用已连接的外部服务（如 GitHub / Notion / Feishu）动作。读操作立即执行；写操作或未知动作由 Mini Sentinel 强制挂起，经用户批准后才执行。",
+        description=(
+            "【L0 读 / L2 写拦截】调用已连接的外部服务（如 GitHub / Notion / Feishu）动作。读操作立即执行；写操作或未知动作由 Mini Sentinel 强制挂起，经用户批准后才执行。\n"
+            "注意：飞书 `send_message` 的 `params` 只需传 `receive_id` 与 `text`（或 `content`），系统会自动将纯文本包装为 JSON `{\"text\":...}`。"
+            "若返回 `intercepted_by_sentinel: true`，说明审批单已生成，请勿在当前轮或用户未处理前重复发起同一操作。"
+        ),
         parameters={
             "type": "object",
             "properties": {
@@ -599,6 +603,42 @@ TOOL_SPECS: list[ToolSpec] = [
 ]
 
 
+def _approval_dedup_fingerprint(action_type: str, payload: dict[str, Any]) -> str:
+    """Build a canonical fingerprint for pending Sentinel L2 approvals (ignores randomized Fernet value_enc)."""
+    normalized = {k: v for k, v in (payload or {}).items() if k not in {"value_enc", "execution_result", "reason"}}
+    if action_type == "pc_browser_act" and "value_enc" in (payload or {}):
+        normalized["has_enc_value"] = True
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+
+
+def _find_pending_duplicate_approval(
+    conn,
+    *,
+    action_type: str,
+    space_id: str | None,
+    payload: dict[str, Any],
+) -> str | None:
+    target_fp = _approval_dedup_fingerprint(action_type, payload)
+    rows = conn.execute(
+        """
+        SELECT id, payload_json
+        FROM approvals
+        WHERE status = 'pending' AND action_type = ? AND space_id IS ?
+        ORDER BY created_at DESC
+        LIMIT 20
+        """,
+        (action_type, space_id),
+    ).fetchall()
+    for row in rows:
+        try:
+            existing_payload = json.loads(row["payload_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(existing_payload, dict) and _approval_dedup_fingerprint(action_type, existing_payload) == target_fp:
+            return str(row["id"])
+    return None
+
+
 async def _create_l2_approval(
     *,
     ctx: ToolExecContext,
@@ -616,6 +656,23 @@ async def _create_l2_approval(
     apr_id = new_id("apr")
     now = config.now_cst_iso()
     with get_conn() as conn:
+        dup_id = _find_pending_duplicate_approval(
+            conn,
+            action_type=action_type,
+            space_id=space_id,
+            payload=payload,
+        )
+        if dup_id:
+            return {
+                "ok": True,
+                "intercepted_by_sentinel": True,
+                "deduplicated": True,
+                "approval_id": dup_id,
+                "message": (
+                    f"相同操作已有一条待审批单（{dup_id}，等待用户批准中），请勿重复提交；"
+                    "请直接提醒用户前往「活动与提醒」批准或拒绝即可。"
+                ),
+            }
         conn.execute(
             """
             INSERT INTO approvals (id, task_id, space_id, action_type, risk_reason, payload_json, status, created_at)
