@@ -539,6 +539,63 @@ TOOL_SPECS: list[ToolSpec] = [
             "required": ["mode"],
         },
     ),
+    ToolSpec(
+        name="memory_search",
+        description="【L0】使用零内存 SQLite FTS5 全库检索历史对话、云盘文档、用户画像、全局/空间记忆与避坑经验，用于回忆很久以前的决定或资料。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "中文或英文检索关键词/短语"},
+                "space_id": {"type": "string", "description": "可选：限定检索范围（空间 ID 或 'main'）；留空检索全库"},
+                "source_types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["message", "artifact", "space_memory", "global_memory", "profile", "lesson"]},
+                    "description": "可选：限定检索来源类型",
+                },
+                "limit": {"type": "integer", "description": "最多返回条数（1-20，默认 8）"},
+            },
+            "required": ["query"],
+        },
+    ),
+    ToolSpec(
+        name="create_scheduled_job",
+        description="【L1】创建 24 小时自主定时值守任务（如每日早报、定期上网巡检、仓库动态监控）。支持仅在结果有变化时通知与单次 Token 预算上限，高风险写操作仍走 Sentinel L2 审批。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "简短任务名称，如：AI 每日晨报 / GitHub 竞品巡检"},
+                "prompt": {"type": "string", "description": "每次触发时自主管家要执行的具体指令（可含网址、检索主题、落盘或汇总要求）"},
+                "cron_expr": {"type": "string", "description": "东八区 5 位 Cron 表达式（间隔至少 5 分钟），如 0 8 * * * 或 0 */6 * * *"},
+                "space_id": {"type": "string", "description": "可选：绑定到指定空间；留空则汇报到主对话"},
+                "notify_on_change_only": {"type": "boolean", "description": "设为 true 时仅当巡检结果较上次有实质变化才推送通知与发卡片（防打扰）"},
+                "max_tokens_per_run": {"type": "integer", "description": "单次执行硬性 Token 上限（2000-100000，默认 20000）"},
+            },
+            "required": ["name", "prompt", "cron_expr"],
+        },
+    ),
+    ToolSpec(
+        name="list_scheduled_jobs",
+        description="【L0】列出已配置的 24 小时自主定时值守任务及其上次运行状态、耗时 Token 与下次触发时间。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "space_id": {"type": "string", "description": "可选：仅查看指定空间的任务"},
+                "enabled_only": {"type": "boolean", "description": "可选：仅返回启用的任务"},
+            },
+        },
+    ),
+    ToolSpec(
+        name="toggle_scheduled_job",
+        description="【L1】启用或暂停指定的 24 小时自主定时值守任务。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "任务 ID，如 job_xxx"},
+                "enabled": {"type": "boolean", "description": "true 启用，false 暂停"},
+            },
+            "required": ["job_id", "enabled"],
+        },
+    ),
 ]
 
 
@@ -723,6 +780,9 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             target_path.parent.mkdir(parents=True, exist_ok=True)
             existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
             target_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
+            from app.services.memory_engine import index_memory_doc
+
+            index_memory_doc(source_type="profile", source_id="profile", title="用户画像 (profile.md)", path=target_path)
             return {"ok": True, "target": "profile.md", "added": line}
         if target == "persona":
             config.ensure_data_dirs()
@@ -737,18 +797,30 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             target_path.parent.mkdir(parents=True, exist_ok=True)
             existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
             target_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
+            from app.services.memory_engine import index_memory_doc
+
+            index_memory_doc(source_type="global_memory", source_id="global_memory", title="全局长期记忆 (memory.md)", path=target_path)
             return {"ok": True, "target": "memory.md", "added": line}
         if target == "space_memory":
             if not ctx.current_space_id:
                 return {"ok": False, "error": "当前不在专属空间内，请改用 route_to_space 或 target='profile'"}
             with get_conn() as conn:
-                row = conn.execute("SELECT slug FROM spaces WHERE id = ?", (ctx.current_space_id,)).fetchone()
+                row = conn.execute("SELECT slug, name FROM spaces WHERE id = ?", (ctx.current_space_id,)).fetchone()
             if not row:
                 return {"ok": False, "error": "空间不存在"}
             mem_path = get_space_memory_path(row["slug"])
             mem_path.parent.mkdir(parents=True, exist_ok=True)
             existing = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
             mem_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
+            from app.services.memory_engine import index_memory_doc
+
+            index_memory_doc(
+                source_type="space_memory",
+                source_id=f"space_mem:{ctx.current_space_id}",
+                title=f"空间记忆：{row['name']}",
+                path=mem_path,
+                space_id=ctx.current_space_id,
+            )
             return {"ok": True, "target": f"spaces/{row['slug']}/memory.md", "added": line}
         return {"ok": False, "error": f"不支持的 target: {target}"}
 
@@ -1275,5 +1347,68 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
     if name == "progress_get_lessons":
         lessons = progress_store.get_lessons(include_resolved=bool(args.get("include_resolved", False)))
         return {"ok": True, "count": len(lessons), "lessons": lessons[:20]}
+
+    if name == "memory_search":
+        from app.services.memory_engine import memory_search
+
+        raw_types = args.get("source_types")
+        source_types = [str(t) for t in raw_types] if isinstance(raw_types, list) else None
+        res = memory_search(
+            query=str(args.get("query") or "").strip(),
+            space_id=(str(args.get("space_id") or "").strip() or None),
+            source_types=source_types,
+            limit=int(args.get("limit") or 8),
+        )
+        return scrub_sensitive_data(res)
+
+    if name == "create_scheduled_job":
+        from app.services.scheduled_jobs import DEFAULT_MAX_TOKENS_PER_RUN, create_scheduled_job
+
+        target_space = (str(args.get("space_id") or "").strip() or ctx.current_space_id or None)
+        if target_space == "main":
+            target_space = None
+        try:
+            job = create_scheduled_job(
+                name=str(args.get("name") or "").strip(),
+                prompt=str(args.get("prompt") or "").strip(),
+                cron_expr=str(args.get("cron_expr") or "").strip(),
+                space_id=target_space,
+                notify_on_change_only=bool(args.get("notify_on_change_only", False)),
+                max_tokens_per_run=int(args.get("max_tokens_per_run") or DEFAULT_MAX_TOKENS_PER_RUN),
+            )
+        except (LookupError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        card = {
+            "card_type": "scheduled_job_created",
+            "job_id": job["id"],
+            "title": job["name"],
+            "detail": f"Cron `{job['cron_expr']}` · 下次执行 {job['next_run_at']}",
+            "space_id": job["space_id"],
+        }
+        ctx.attachments.append(card)
+        ctx.events.append(("scheduled_job_created", card))
+        return {"ok": True, "job": job, "message": f"已创建 24h 值守任务「{job['name']}」，下次执行：{job['next_run_at']}"}
+
+    if name == "list_scheduled_jobs":
+        from app.services.scheduled_jobs import list_scheduled_jobs
+
+        jobs_list = list_scheduled_jobs(
+            space_id=(str(args.get("space_id") or "").strip() or None),
+            enabled_only=bool(args.get("enabled_only", False)),
+        )
+        return {"ok": True, "count": len(jobs_list), "jobs": jobs_list}
+
+    if name == "toggle_scheduled_job":
+        from app.services.scheduled_jobs import update_scheduled_job
+
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            return {"ok": False, "error": "job_id 不能为空"}
+        try:
+            job = update_scheduled_job(job_id, enabled=bool(args.get("enabled", True)))
+        except (LookupError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        state_str = "已启用" if job["enabled"] else "已暂停"
+        return {"ok": True, "job": job, "message": f"24h 值守任务「{job['name']}」{state_str}"}
 
     return {"ok": False, "error": f"未知工具: {name}"}

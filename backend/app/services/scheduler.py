@@ -193,6 +193,19 @@ async def run_scheduler_tick(
                 )
                 stats["sent"] += 1
 
+    # Also execute any due 24h autonomous scheduled jobs (Phase C1).
+    try:
+        from app.services.scheduled_jobs import run_due_scheduled_jobs
+
+        job_stats = await run_due_scheduled_jobs(now=current, transport=transport)
+        stats["jobs_ran"] = job_stats.get("ran", 0)
+        stats["jobs_unchanged"] = job_stats.get("unchanged", 0)
+        stats["jobs_failed"] = job_stats.get("failed", 0)
+        stats["jobs_budget_exceeded"] = job_stats.get("budget_exceeded", 0)
+    except Exception as exc:
+        logger.exception("Scheduled jobs tick failed: %s", exc)
+        stats["jobs_failed"] = stats.get("jobs_failed", 0) + 1
+
     return stats
 
 

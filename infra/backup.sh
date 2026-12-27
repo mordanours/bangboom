@@ -51,7 +51,8 @@ DB_SRC="$DATA_DIR/db/muse.sqlite"
 if [ -f "$DB_SRC" ]; then
   mkdir -p "$STAGING_DIR/data/db"
   DB_DST="$STAGING_DIR/data/db/muse.sqlite"
-  "$PYTHON_BIN" - "$DB_SRC" "$DB_DST" <<'PY'
+  if [ -w "$DB_SRC" ] && [ -w "$(dirname "$DB_SRC")" ]; then
+    "$PYTHON_BIN" - "$DB_SRC" "$DB_DST" <<'PY'
 import sqlite3
 import sys
 
@@ -69,6 +70,32 @@ finally:
     dst_conn.close()
     src_conn.close()
 PY
+  elif command -v docker >/dev/null 2>&1 && docker inspect -f '{{.State.Running}}' mini-muse-api 2>/dev/null | grep -qx true; then
+    CONTAINER_TMP="/tmp/muse-backup-${TIMESTAMP}.sqlite"
+    docker exec mini-muse-api python - "$CONTAINER_TMP" <<'PY'
+import sqlite3
+import sys
+
+dst_path = sys.argv[1]
+src_conn = sqlite3.connect("/data/db/muse.sqlite", timeout=30.0)
+dst_conn = sqlite3.connect(dst_path)
+try:
+    src_conn.execute("PRAGMA busy_timeout = 5000;")
+    src_conn.backup(dst_conn)
+    row = dst_conn.execute("PRAGMA integrity_check;").fetchone()
+    status = row[0] if row else "unknown"
+    if status != "ok":
+        raise SystemExit(f"SQLite backup integrity_check failed: {status}")
+finally:
+    dst_conn.close()
+    src_conn.close()
+PY
+    docker cp "mini-muse-api:${CONTAINER_TMP}" "$DB_DST"
+    docker exec mini-muse-api rm -f "$CONTAINER_TMP" >/dev/null 2>&1 || true
+  else
+    echo "[backup] ERROR: Cannot open $DB_SRC as non-root $(id -un). Re-run with: sudo bash infra/backup.sh" >&2
+    exit 1
+  fi
   chmod 600 "$DB_DST" 2>/dev/null || true
   HAS_CONTENT=1
   echo "[backup] SQLite online backup + integrity_check OK: muse.sqlite"
@@ -78,9 +105,9 @@ fi
 
 # Preserve auto-generated local key files if present so backups stay decryptable.
 for key_file in .fernet_key .jwt_secret; do
-  if [ -f "$DATA_DIR/db/$key_file" ]; then
+  if [ -r "$DATA_DIR/db/$key_file" ]; then
     mkdir -p "$STAGING_DIR/data/db"
-    cp -p "$DATA_DIR/db/$key_file" "$STAGING_DIR/data/db/$key_file"
+    cp "$DATA_DIR/db/$key_file" "$STAGING_DIR/data/db/$key_file"
     chmod 600 "$STAGING_DIR/data/db/$key_file" 2>/dev/null || true
     HAS_CONTENT=1
   fi
@@ -88,7 +115,7 @@ done
 
 for subdir in memory files; do
   if [ -d "$DATA_DIR/$subdir" ]; then
-    cp -a "$DATA_DIR/$subdir" "$STAGING_DIR/data/$subdir"
+    cp -R "$DATA_DIR/$subdir" "$STAGING_DIR/data/$subdir"
     HAS_CONTENT=1
   else
     echo "[backup] WARN: Optional directory missing: $DATA_DIR/$subdir"

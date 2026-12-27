@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import config
 from app.db.database import get_conn, init_db
-from app.routers import activity, artifacts, auth, bridge, chat, connectors, progress, reminders, settings, spaces, vault
+from app.routers import activity, artifacts, auth, bridge, chat, connectors, jobs, progress, reminders, settings, spaces, vault
 from app.services.scheduler import scheduler_loop
 
 
@@ -81,3 +81,4 @@ app.include_router(progress.router)
 app.include_router(vault.router)
 app.include_router(bridge.router)
 app.include_router(connectors.router)
+app.include_router(jobs.router)

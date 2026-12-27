@@ -283,16 +283,22 @@ async def get_activity() -> dict:
                 "SELECT * FROM reminders ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END, trigger_at ASC LIMIT 60"
             ).fetchall()
         ]
+    from app.services.scheduled_jobs import list_scheduled_jobs
+
+    scheduled_jobs = list_scheduled_jobs()
     pending_approvals_count = sum(1 for a in approvals if a["status"] == "pending")
     pending_reminders_count = sum(1 for r in reminders if r["status"] == "pending")
+    active_jobs_count = sum(1 for j in scheduled_jobs if j["enabled"])
     return {
         "approvals": approvals,
         "tasks": tasks,
         "reminders": reminders,
+        "scheduled_jobs": scheduled_jobs,
         "counts": {
             "pending_approvals": pending_approvals_count,
             "pending_reminders": pending_reminders_count,
             "running_tasks": sum(1 for t in tasks if t["status"] == "running"),
+            "active_jobs": active_jobs_count,
         },
     }
 

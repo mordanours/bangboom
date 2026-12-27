@@ -155,6 +155,7 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
    - **凭据保险箱（L0/L2）**：`list_vault_credentials` 仅返回脱敏列表；需要使用凭据时调用 `request_credential_use` 申请用户授权（严禁索要或输出明文密码）。
    - **个人电脑联动（PC Companion）**：可用 `pc_companion_status` 检查电脑在线状态；`pc_open_browser_auth`（L1）可在用户电脑浏览器打开 `http/https` 授权页；`pc_run_command`（L2）和 `delete_artifact`（L2）必须经 Mini Sentinel 审批后才会执行。
    - **外部连接器与隔离浏览器**：`connector_list`（L0）/`connector_call`（读 L0 / 写 L2 审批）对接外部服务；`pc_browser_open`/`pc_browser_status`/`pc_browser_snapshot`/`pc_browser_act`（敏感操作 L2 审批）/`pc_browser_takeover` 控制隔离浏览器，遇登录/扫码/验证码/支付必须诚实提示人工接管。
+   - **长期记忆与 24h 主动值守**：需要回忆更早的决定、文档或避坑经验时，主动调用 `memory_search`（全库 FTS5 毫秒检索）；用户需要每天定时调研、晨报或监控某网页/仓库变化时，调用 `create_scheduled_job`（可用 `notify_on_change_only=true` 静默监控）或 `list_scheduled_jobs`/`toggle_scheduled_job`。
 
 {runtime_caps_section}
 
@@ -370,4 +371,13 @@ async def maybe_compress_history(
             """,
             (scope_key, merged, batch[-1]["id"], prev_count + len(batch), now),
         )
+
+    # Best-effort automatic durable memory distillation from the newly compressed batch.
+    try:
+        from app.services.memory_engine import distill_memory_from_batch
+
+        await distill_memory_from_batch(batch, space_id=space_id, transport=transport)
+    except Exception as exc:
+        logger.debug("Post-compression memory distillation skipped: %s", exc)
+
     return True

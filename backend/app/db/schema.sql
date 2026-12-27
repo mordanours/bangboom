@@ -160,6 +160,43 @@ CREATE TABLE IF NOT EXISTS credential_vault (
     updated_at    TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    id                    TEXT PRIMARY KEY,
+    space_id              TEXT REFERENCES spaces(id) ON DELETE SET NULL,
+    name                  TEXT NOT NULL,
+    prompt                TEXT NOT NULL,
+    cron_expr             TEXT NOT NULL,
+    next_run_at           TEXT NOT NULL,
+    enabled               INTEGER NOT NULL DEFAULT 1,
+    notify_channels_json  TEXT NOT NULL DEFAULT '["feishu", "bark", "web"]',
+    notify_on_change_only INTEGER NOT NULL DEFAULT 0,
+    max_tokens_per_run    INTEGER NOT NULL DEFAULT 20000,
+    max_steps             INTEGER NOT NULL DEFAULT 6,
+    last_run_at           TEXT,
+    last_status           TEXT,
+    last_summary          TEXT,
+    last_error            TEXT,
+    last_result_hash      TEXT,
+    last_task_id          TEXT,
+    last_tokens           INTEGER NOT NULL DEFAULT 0,
+    run_count             INTEGER NOT NULL DEFAULT 0,
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    source_type UNINDEXED,
+    source_id UNINDEXED,
+    space_id UNINDEXED,
+    title UNINDEXED,
+    raw_body UNINDEXED,
+    updated_at UNINDEXED,
+    search_tokens,
+    tokenize='unicode61'
+);
+
 CREATE TABLE IF NOT EXISTS connectors (
     id                 TEXT PRIMARY KEY,
     provider           TEXT NOT NULL,

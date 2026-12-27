@@ -9,9 +9,12 @@ export interface MessageAttachment {
     | "reminder_fired"
     | "reminder_expired"
     | "space_created"
-    | "approval_created";
+    | "approval_created"
+    | "scheduled_job_created"
+    | "scheduled_job_ran";
   artifact_id?: string;
   reminder_id?: string;
+  job_id?: string;
   space_id?: string;
   approval_id?: string;
   title?: string;
@@ -140,14 +143,39 @@ export interface ApprovalItem {
   resolved_at?: string | null;
 }
 
+export interface ScheduledJobItem {
+  id: string;
+  space_id: string | null;
+  name: string;
+  prompt: string;
+  cron_expr: string;
+  next_run_at: string;
+  enabled: boolean;
+  notify_channels: ("feishu" | "bark" | "web")[];
+  notify_on_change_only: boolean;
+  max_tokens_per_run: number;
+  max_steps: number;
+  last_run_at?: string | null;
+  last_status?: string | null;
+  last_summary?: string | null;
+  last_error?: string | null;
+  last_task_id?: string | null;
+  last_tokens: number;
+  run_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ActivityResponse {
   approvals: ApprovalItem[];
   tasks: TaskItem[];
   reminders: ReminderItem[];
+  scheduled_jobs?: ScheduledJobItem[];
   counts: {
     pending_approvals: number;
     pending_reminders: number;
     running_tasks: number;
+    active_jobs?: number;
   };
 }
 

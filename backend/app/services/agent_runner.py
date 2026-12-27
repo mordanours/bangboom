@@ -751,6 +751,16 @@ async def run_agent_task(
             if space_id:
                 conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
 
+        # Best-effort real-time FTS5 memory indexing for user + assistant turn.
+        try:
+            from app.services.memory_engine import index_message_row
+
+            if user_msg_id and user_text:
+                index_message_row(msg_id=user_msg_id, role="user", content=user_text, space_id=space_id, created_at=now)
+            index_message_row(msg_id=assistant_msg_id, role="assistant", content=final_content, space_id=space_id, created_at=now)
+        except Exception:
+            pass
+
         done_payload = {
             "task_id": task_id,
             "status": final_status,

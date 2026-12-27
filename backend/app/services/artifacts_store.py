@@ -99,7 +99,21 @@ def create_markdown_artifact(
             (art_id, space_id, title.strip(), rel_path, len(encoded), clean_summary, source_type, now, now),
         )
         row = conn.execute("SELECT * FROM artifacts WHERE id = ?", (art_id,)).fetchone()
-    return dict(row)
+    rec = dict(row)
+    try:
+        from app.services.memory_engine import index_artifact_row
+
+        index_artifact_row(
+            artifact_id=art_id,
+            title=rec["title"],
+            summary=rec["summary"],
+            body=content_md,
+            space_id=space_id,
+            updated_at=now,
+        )
+    except Exception:
+        pass
+    return rec
 
 
 def save_uploaded_artifact(
@@ -135,7 +149,22 @@ def save_uploaded_artifact(
             (art_id, space_id, (title or Path(safe_name).stem).strip()[:160], rel_path, mime, len(data), summary, now, now),
         )
         row = conn.execute("SELECT * FROM artifacts WHERE id = ?", (art_id,)).fetchone()
-    return dict(row)
+    rec = dict(row)
+    try:
+        from app.services.memory_engine import index_artifact_row
+
+        text_body = data[:12000].decode("utf-8", errors="ignore") if is_text else ""
+        index_artifact_row(
+            artifact_id=art_id,
+            title=rec["title"],
+            summary=rec["summary"],
+            body=text_body,
+            space_id=space_id,
+            updated_at=now,
+        )
+    except Exception:
+        pass
+    return rec
 
 
 def get_artifact_record(artifact_id: str) -> dict[str, Any] | None:
@@ -218,4 +247,10 @@ def delete_artifact_hard(artifact_id: str) -> dict[str, Any] | None:
     abs_path = resolve_safe_path(rec["rel_path"])
     if abs_path.exists():
         abs_path.unlink(missing_ok=True)
+    try:
+        from app.services.memory_engine import delete_memory_entry
+
+        delete_memory_entry("artifact", artifact_id)
+    except Exception:
+        pass
     return rec

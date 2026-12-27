@@ -14,6 +14,7 @@ import type {
   ProtocolType,
   ProviderTestResult,
   ReminderItem,
+  ScheduledJobItem,
   SettingsResponse,
   SpaceAppResponse,
   SpaceAppSaveResponse,
@@ -263,6 +264,30 @@ export const api = {
     }),
   deleteReminder: (id: string) =>
     request<{ ok: boolean }>(`/api/reminders/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  getJobs: () => request<{ jobs: ScheduledJobItem[] }>("/api/jobs"),
+  createJob: (payload: {
+    name: string;
+    prompt: string;
+    cron_expr: string;
+    space_id?: string | null;
+    notify_on_change_only?: boolean;
+    max_tokens_per_run?: number;
+    max_steps?: number;
+  }) =>
+    request<ScheduledJobItem>("/api/jobs", { method: "POST", body: JSON.stringify(payload) }),
+  updateJob: (id: string, payload: Record<string, unknown>) =>
+    request<ScheduledJobItem>(`/api/jobs/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  runJobNow: (id: string) =>
+    request<{ job: ScheduledJobItem; run: Record<string, unknown> }>(
+      `/api/jobs/${encodeURIComponent(id)}/run`,
+      { method: "POST" }
+    ),
+  deleteJob: (id: string) =>
+    request<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   getActivity: () => request<ActivityResponse>("/api/activity"),
   resolveApproval: (id: string, decision: "approve" | "reject") =>

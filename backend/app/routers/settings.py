@@ -165,6 +165,12 @@ async def update_profile(body: ProfileUpdateRequest) -> dict:
     target_path = config.get_runtime_paths()["profile_path"]
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_text(body.content, encoding="utf-8")
+    try:
+        from app.services.memory_engine import index_memory_doc
+
+        index_memory_doc(source_type="profile", source_id="profile", title="用户画像 (profile.md)", path=target_path)
+    except Exception:
+        pass
     return {"ok": True, "profile_md": body.content}
 
 
@@ -183,6 +189,17 @@ async def update_global_memory(body: ProfileUpdateRequest) -> dict:
     target_path = config.get_runtime_paths()["global_memory_path"]
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_text(body.content, encoding="utf-8")
+    try:
+        from app.services.memory_engine import index_memory_doc
+
+        index_memory_doc(
+            source_type="global_memory",
+            source_id="global_memory",
+            title="全局长期记忆 (memory.md)",
+            path=target_path,
+        )
+    except Exception:
+        pass
     return {"ok": True, "global_memory_md": body.content}
 
 

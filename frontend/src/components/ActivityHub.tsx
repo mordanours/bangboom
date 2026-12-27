@@ -1,5 +1,6 @@
 import { FormEvent, useState } from "react";
-import { ChevronDown, ChevronRight, Plus, Shield, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Pause, Play, Plus, Shield, Trash2, X } from "lucide-react";
+import { api } from "../lib/api";
 import type { ActivityResponse, ApprovalItem, SpaceItem } from "../lib/types";
 
 const APPROVAL_ACTION_LABEL: Record<string, string> = {
@@ -176,6 +177,7 @@ function defaultNextHourLocal(): string {
 export function ActivityHub({
   activity,
   spaces,
+  onRefresh,
   onResolveApproval,
   onCreateReminder,
   onCancelReminder,
@@ -191,9 +193,45 @@ export function ActivityHub({
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  const [showNewJob, setShowNewJob] = useState(false);
+  const [jobName, setJobName] = useState("");
+  const [jobPrompt, setJobPrompt] = useState("");
+  const [jobCron, setJobCron] = useState("0 8 * * *");
+  const [jobSpaceId, setJobSpaceId] = useState("");
+  const [jobChangeOnly, setJobChangeOnly] = useState(true);
+  const [jobMaxTokens, setJobMaxTokens] = useState(20000);
+  const [jobBusyId, setJobBusyId] = useState<string | null>(null);
+  const [jobFeedback, setJobFeedback] = useState<string | null>(null);
+
   const pendingApprovals = (activity?.approvals || []).filter((a) => a.status === "pending");
   const tasks = activity?.tasks || [];
   const reminders = activity?.reminders || [];
+  const scheduledJobs = activity?.scheduled_jobs || [];
+
+  const submitJob = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!jobName.trim() || !jobPrompt.trim() || !jobCron.trim()) return;
+    setJobFeedback(null);
+    setJobBusyId("create");
+    try {
+      await api.createJob({
+        name: jobName.trim(),
+        prompt: jobPrompt.trim(),
+        cron_expr: jobCron.trim(),
+        space_id: jobSpaceId || null,
+        notify_on_change_only: jobChangeOnly,
+        max_tokens_per_run: jobMaxTokens,
+      });
+      setJobName("");
+      setJobPrompt("");
+      setShowNewJob(false);
+      await onRefresh();
+    } catch (err) {
+      setJobFeedback(err instanceof Error ? err.message : "创建 24h 值守任务失败");
+    } finally {
+      setJobBusyId(null);
+    }
+  };
 
   const submitReminder = async (e: FormEvent) => {
     e.preventDefault();
@@ -365,6 +403,244 @@ export function ActivityHub({
             </div>
           </section>
         )}
+
+        {/* 24h Autonomous Scheduled Jobs (Phase C1) */}
+        <section className="space-y-4">
+          <div className="pb-2.5 border-b border-[#dedcd1] flex items-center justify-between gap-2">
+            <div className="font-mono-label text-[12px] text-[#141413]">
+              {String(scheduledJobs.length).padStart(2, "0")}{" "}
+              <span className="text-[#87867f]">24H AUTONOMOUS JOBS</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowNewJob((v) => !v);
+                setJobFeedback(null);
+              }}
+              className="btn-small"
+            >
+              <Plus className="w-3 h-3" />
+              <span>新建值守</span>
+            </button>
+          </div>
+
+          {jobFeedback && (
+            <div className="text-[12.5px] text-[#141413] bg-[#f5f4ed] border border-[#dedcd1] rounded-[8px] px-3.5 py-2">
+              {jobFeedback}
+            </div>
+          )}
+
+          {showNewJob && (
+            <form
+              onSubmit={submitJob}
+              className="bg-[#f5f4ed] border border-[#dedcd1] rounded-[16px] p-5 space-y-3"
+            >
+              <div className="font-mono-label text-[11px] text-[#5e5d59]">
+                NEW AUTONOMOUS JOB · ASIA/SHANGHAI · PER-RUN BUDGET GUARDED
+              </div>
+              <input
+                value={jobName}
+                onChange={(e) => setJobName(e.target.value)}
+                placeholder="值守名称，如：AI 论文与 GitHub 每日早报"
+                className="w-full h-[38px] px-3.5 text-[14px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
+              />
+              <textarea
+                rows={3}
+                value={jobPrompt}
+                onChange={(e) => setJobPrompt(e.target.value)}
+                placeholder="每次触发时让管家自主执行什么（如：联网查过去 24h 世界模型重要进展并结合我的 GitHub 通知生成 5 条摘要落盘）"
+                className="w-full px-3.5 py-2.5 text-[13.5px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1] resize-y"
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  value={jobCron}
+                  onChange={(e) => setJobCron(e.target.value)}
+                  placeholder="Cron，如 0 8 * * *"
+                  className="h-[34px] px-3 text-[13px] font-mono rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
+                />
+                <select
+                  value={jobSpaceId}
+                  onChange={(e) => setJobSpaceId(e.target.value)}
+                  className="h-[34px] px-3 text-[13px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
+                >
+                  <option value="">汇报至：主对话</option>
+                  {spaces.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      空间：{s.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  min={2000}
+                  max={100000}
+                  step={1000}
+                  value={jobMaxTokens}
+                  onChange={(e) => setJobMaxTokens(Number(e.target.value) || 20000)}
+                  title="单次最大 Token 预算"
+                  className="h-[34px] px-3 text-[13px] font-mono rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { label: "每日早 8 点", expr: "0 8 * * *" },
+                    { label: "每 6 小时", expr: "0 */6 * * *" },
+                    { label: "周一早 9 点", expr: "0 9 * * 1" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.expr}
+                      type="button"
+                      onClick={() => setJobCron(preset.expr)}
+                      className="font-mono text-[11px] px-2 py-0.5 rounded-[6px] bg-[#faf9f5] border border-[#dedcd1] text-[#5e5d59] hover:text-[#141413]"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <label className="inline-flex items-center gap-2 text-[12.5px] text-[#5e5d59] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={jobChangeOnly}
+                    onChange={(e) => setJobChangeOnly(e.target.checked)}
+                    className="accent-[#141413]"
+                  />
+                  <span>仅结果有变化时推送通知</span>
+                </label>
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={() => setShowNewJob(false)} className="btn-small">
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={jobBusyId === "create"}
+                  className="btn-primary !h-[28px] !px-4 !text-[13px] !rounded-[8px]"
+                >
+                  保存值守
+                </button>
+              </div>
+            </form>
+          )}
+
+          {scheduledJobs.length === 0 ? (
+            <div className="py-4 font-serif-editorial text-[15px] text-[#5e5d59]">
+              暂无 24 小时自主值守任务。可在主对话直接说“每天早上 8 点帮我查一次最新 AI 论文并推飞书”。
+            </div>
+          ) : (
+            <div>
+              {scheduledJobs.map((job) => (
+                <div
+                  key={job.id}
+                  className="py-4 border-b border-[#dedcd1] flex items-start justify-between gap-4"
+                >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {job.enabled ? (
+                        <span className="badge-new">ACTIVE</span>
+                      ) : (
+                        <span className="font-mono-label text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[#e8e6dc] text-[#5e5d59]">
+                          PAUSED
+                        </span>
+                      )}
+                      <span className="code-chip">{job.cron_expr}</span>
+                      {job.notify_on_change_only && (
+                        <span className="font-mono-label text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[#f5f4ed] border border-[#dedcd1] text-[#5e5d59]">
+                          CHANGE-ONLY
+                        </span>
+                      )}
+                      {job.last_status && (
+                        <span className="font-mono-label text-[10px] text-[#87867f]">
+                          LAST: {job.last_status.toUpperCase()}
+                        </span>
+                      )}
+                      {job.space_id && spaceNameMap[job.space_id] && (
+                        <span className="text-[12px] text-[#5e5d59]">
+                          · {spaceNameMap[job.space_id]}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[16px] font-bold text-[#141413]">{job.name}</div>
+                    <div className="font-serif-editorial text-[13.5px] text-[#5e5d59] line-clamp-2">
+                      {job.prompt}
+                    </div>
+                    <div className="font-mono-label text-[11px] text-[#87867f]">
+                      NEXT: {job.next_run_at} · CAP: {job.max_tokens_per_run.toLocaleString()} TOK · RUNS: {job.run_count}
+                      {job.last_tokens > 0 ? ` · LAST TOK: ${job.last_tokens.toLocaleString()}` : ""}
+                    </div>
+                    {job.last_summary && (
+                      <div className="text-[12.5px] text-[#5e5d59] bg-[#f5f4ed] border border-[#dedcd1] rounded-[8px] px-3 py-1.5 line-clamp-2">
+                        {job.last_summary}
+                      </div>
+                    )}
+                    {job.last_error && (
+                      <div className="text-[12px] text-[#5e5d59]">上次异常：{job.last_error}</div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={jobBusyId === job.id}
+                      onClick={async () => {
+                        setJobBusyId(job.id);
+                        setJobFeedback(null);
+                        try {
+                          const res = await api.runJobNow(job.id);
+                          const st = String((res.run as Record<string, unknown>)?.status || "done");
+                          setJobFeedback(`「${job.name}」试跑完成（状态：${st}）`);
+                          await onRefresh();
+                        } catch (err) {
+                          setJobFeedback(err instanceof Error ? err.message : "试跑失败");
+                        } finally {
+                          setJobBusyId(null);
+                        }
+                      }}
+                      title="立即试跑一次"
+                      className="btn-icon"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={jobBusyId === job.id}
+                      onClick={async () => {
+                        setJobBusyId(job.id);
+                        try {
+                          await api.updateJob(job.id, { enabled: !job.enabled });
+                          await onRefresh();
+                        } finally {
+                          setJobBusyId(null);
+                        }
+                      }}
+                      title={job.enabled ? "暂停值守" : "恢复启用"}
+                      className="btn-icon"
+                    >
+                      <Pause className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={jobBusyId === job.id}
+                      onClick={async () => {
+                        setJobBusyId(job.id);
+                        try {
+                          await api.deleteJob(job.id);
+                          await onRefresh();
+                        } finally {
+                          setJobBusyId(null);
+                        }
+                      }}
+                      title="删除值守"
+                      className="btn-icon"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
 
         {/* Hairline-Ruled Reminders List (release-row rhythm) */}
         <section>

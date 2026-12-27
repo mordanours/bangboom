@@ -115,17 +115,33 @@ fi
 if [ -f "$NGINX_CONF" ]; then
   CERT_PATH="$(awk '/^[[:space:]]*ssl_certificate[[:space:]]+/ {sub(/;$/, "", $2); print $2; exit}' "$NGINX_CONF" || true)"
   KEY_PATH="$(awk '/^[[:space:]]*ssl_certificate_key[[:space:]]+/ {sub(/;$/, "", $2); print $2; exit}' "$NGINX_CONF" || true)"
-  if [ -n "$CERT_PATH" ] && [ ! -r "$CERT_PATH" ]; then
-    echo "[deploy] ERROR: TLS certificate not found: $CERT_PATH" >&2
+  _check_tls_file() {
+    local path="$1"
+    local label="$2"
+    [ -z "$path" ] && return 0
+    if [ -r "$path" ]; then
+      return 0
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+      if command -v sudo >/dev/null 2>&1 && sudo -n test -r "$path" 2>/dev/null; then
+        return 0
+      fi
+      # /etc/letsencrypt/live is normally 0700 root:root; Docker reads it as root when mounting.
+      local parent_dir
+      parent_dir="$(dirname "$path")"
+      if [ ! -x "$parent_dir" ] && [ -d "/etc/letsencrypt" ]; then
+        echo "[deploy] WARN: Running as non-root ($(id -un)); cannot inspect root-only $label ($path). Continuing (Docker mounts it as root)."
+        return 0
+      fi
+    fi
+    echo "[deploy] ERROR: TLS $label not found: $path" >&2
     echo "[deploy] Issue it first (see docs/mini-muse/deploy-phase-b.md), e.g.:" >&2
     echo "  sudo certbot certonly --standalone -d mordanours.site -d www.mordanours.site" >&2
     exit 1
-  fi
-  if [ -n "$KEY_PATH" ] && [ ! -r "$KEY_PATH" ]; then
-    echo "[deploy] ERROR: TLS private key not found: $KEY_PATH" >&2
-    exit 1
-  fi
-  if [ -n "$CERT_PATH" ] && [ -n "$KEY_PATH" ]; then
+  }
+  _check_tls_file "$CERT_PATH" "certificate"
+  _check_tls_file "$KEY_PATH" "private key"
+  if [ -n "$CERT_PATH" ] && [ -r "$CERT_PATH" ] && [ -n "$KEY_PATH" ] && [ -r "$KEY_PATH" ]; then
     echo "[deploy] TLS cert check OK: $CERT_PATH"
   fi
 fi
