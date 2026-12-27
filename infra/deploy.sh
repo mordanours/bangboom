@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'echo "[deploy] ERROR at line $LINENO (exit $?)" >&2' ERR
 
 # Safe, idempotent production deploy script for Personal Mini-Muse.
 # Target host: 4 vCPU / 3.6 GiB RAM / 40 GB SSD (mordanours.site).
@@ -188,13 +189,14 @@ while true; do
   sleep 2
 done
 
-# 11. Verify web container status (and HTTPS endpoint if curl is available)
+# 11. Verify web container status, reload nginx.conf (bind-mounted), and check HTTPS endpoint
 WEB_STATE="$(docker inspect -f '{{.State.Status}}' mini-muse-web 2>/dev/null || echo 'missing')"
 if [ "$WEB_STATE" != "running" ]; then
   echo "[deploy] ERROR: mini-muse-web is not running (state: $WEB_STATE)." >&2
   docker compose -f "$COMPOSE_FILE" logs --tail=60 web >&2 || true
   exit 1
 fi
+docker exec mini-muse-web nginx -s reload >/dev/null 2>&1 || true
 
 HTTPS_CHECK="skipped (curl not installed)"
 if command -v curl >/dev/null 2>&1; then

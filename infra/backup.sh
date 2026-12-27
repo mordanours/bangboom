@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'echo "[backup] ERROR at line $LINENO (exit $?)" >&2' ERR
 
 # Online-safe backup for Personal Mini-Muse (SQLite WAL + memory + files).
 # Uses Python's sqlite3.Connection.backup() instead of raw cp on a live WAL DB.
@@ -70,7 +71,7 @@ finally:
     dst_conn.close()
     src_conn.close()
 PY
-  elif command -v docker >/dev/null 2>&1 && docker inspect -f '{{.State.Running}}' mini-muse-api 2>/dev/null | grep -qx true; then
+  elif command -v docker >/dev/null 2>&1 && [ "$(docker inspect -f '{{.State.Running}}' mini-muse-api 2>/dev/null || true)" = "true" ]; then
     CONTAINER_TMP="/tmp/muse-backup-${TIMESTAMP}.sqlite"
     docker exec mini-muse-api python - "$CONTAINER_TMP" <<'PY'
 import sqlite3
@@ -130,10 +131,10 @@ fi
 tar -czf "$TMP_ARCHIVE" -C "$STAGING_DIR" data
 chmod 600 "$TMP_ARCHIVE" 2>/dev/null || true
 
-# Verify gzip + tar structure before promoting archive.
-tar -tzf "$TMP_ARCHIVE" >/dev/null
+# Verify gzip + tar structure before promoting archive (write TOC to file to avoid SIGPIPE with grep -q under pipefail).
+tar -tzf "$TMP_ARCHIVE" > "$STAGING_DIR/toc.txt"
 if [ -f "$DB_SRC" ]; then
-  tar -tzf "$TMP_ARCHIVE" | grep -qx "data/db/muse.sqlite"
+  grep -qx "data/db/muse.sqlite" "$STAGING_DIR/toc.txt"
 fi
 
 mv "$TMP_ARCHIVE" "$ARCHIVE_PATH"
