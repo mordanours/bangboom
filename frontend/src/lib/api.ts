@@ -31,7 +31,11 @@ import type {
   VaultCredentialItem,
 } from "./types";
 
-const BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") || "";
+const BASE_URL =
+  ((import.meta as { env?: Record<string, unknown> }).env?.VITE_API_BASE_URL as string | undefined)?.replace(
+    /\/$/,
+    ""
+  ) || "";
 const TOKEN_KEY = "mini_muse_jwt";
 
 export function getToken(): string | null {
@@ -54,6 +58,140 @@ export class ApiError extends Error {
   }
 }
 
+interface ValidationErrorItem {
+  loc?: unknown[];
+  msg?: unknown;
+  type?: unknown;
+  ctx?: Record<string, unknown>;
+}
+
+const VALIDATION_FIELD_LABELS: Record<string, string> = {
+  name: "名称",
+  prompt: "任务内容",
+  cron_expr: "执行规则",
+  max_tokens_per_run: "单次预算",
+  max_steps: "最大步数",
+  space_id: "目标空间",
+  space_name: "空间名称",
+  notify_channels: "通知渠道",
+  notify_on_change_only: "仅变化时通知",
+  title: "标题",
+  detail: "补充说明",
+  content: "内容",
+  trigger_at: "提醒时间",
+  kind: "重复方式",
+  label: "标签",
+  username: "用户名",
+  password: "密码",
+  current_password: "当前密码",
+  new_password: "新密码",
+  invite_code: "邀请码",
+  provider: "服务商",
+  base_url: "接口地址",
+  api_key: "密钥",
+  api_token: "令牌",
+  secret: "凭据内容",
+  fast_model: "快速模型",
+  strong_model: "强力模型",
+  html: "页面内容",
+};
+
+const VALIDATION_LOC_PREFIXES = new Set(["body", "query", "path", "header", "cookie"]);
+const HAS_CJK_RE = /[\u4e00-\u9fff]/;
+
+function extractValidationField(loc: unknown): string {
+  if (!Array.isArray(loc)) return "";
+  for (let i = loc.length - 1; i >= 0; i--) {
+    const part = loc[i];
+    if (typeof part === "string" && !VALIDATION_LOC_PREFIXES.has(part)) {
+      return part;
+    }
+  }
+  return "";
+}
+
+function formatValidationItem(raw: unknown): string {
+  if (typeof raw === "string") return raw.trim();
+  if (!raw || typeof raw !== "object") return "";
+  const item = raw as ValidationErrorItem;
+  const field = extractValidationField(item.loc);
+  const label = VALIDATION_FIELD_LABELS[field] || (field ? `参数「${field}」` : "提交参数");
+  const type = typeof item.type === "string" ? item.type : "";
+  const msg = typeof item.msg === "string" ? item.msg.trim() : "";
+  const ctx = item.ctx && typeof item.ctx === "object" ? item.ctx : {};
+
+  if (field === "cron_expr") {
+    if (type === "missing") return "执行规则不能为空";
+    if (type === "string_too_long" && ctx.max_length !== undefined) {
+      return `执行规则不能超过 ${ctx.max_length} 个字符`;
+    }
+    return "执行规则格式不对（需为 5 段 Cron 表达式，如 0 8 * * *）";
+  }
+
+  switch (type) {
+    case "missing":
+      return `${label}不能为空`;
+    case "string_too_short":
+      if (ctx.min_length === 1) return `${label}不能为空`;
+      return ctx.min_length !== undefined ? `${label}至少需要 ${ctx.min_length} 个字符` : `${label}长度不足`;
+    case "string_too_long":
+      return ctx.max_length !== undefined ? `${label}不能超过 ${ctx.max_length} 个字符` : `${label}超出长度限制`;
+    case "greater_than_equal":
+      return ctx.ge !== undefined ? `${label}不能小于 ${ctx.ge}` : `${label}数值过小`;
+    case "less_than_equal":
+      return ctx.le !== undefined ? `${label}不能大于 ${ctx.le}` : `${label}数值过大`;
+    case "greater_than":
+      return ctx.gt !== undefined ? `${label}必须大于 ${ctx.gt}` : `${label}数值过小`;
+    case "less_than":
+      return ctx.lt !== undefined ? `${label}必须小于 ${ctx.lt}` : `${label}数值过大`;
+    case "int_parsing":
+    case "int_type":
+    case "int_from_float":
+      return `${label}必须是整数`;
+    case "float_parsing":
+    case "float_type":
+      return `${label}必须是数字`;
+    case "bool_parsing":
+    case "bool_type":
+      return `${label}格式不对`;
+    case "string_type":
+      return `${label}必须是文本`;
+    case "literal_error":
+    case "enum":
+      return `${label}选项无效`;
+    case "json_invalid":
+      return "请求数据格式有误";
+    case "value_error": {
+      const cleaned = msg.replace(/^Value error,\s*/i, "").trim();
+      if (cleaned && HAS_CJK_RE.test(cleaned)) return cleaned;
+      return `${label}格式不对`;
+    }
+    default:
+      if (msg && HAS_CJK_RE.test(msg)) return msg;
+      return `${label}格式不对`;
+  }
+}
+
+export function formatApiErrorDetail(rawDetail: unknown, status: number, fallbackPrefix = "请求失败"): string {
+  const fallback =
+    status === 422 ? "提交的参数格式有误，请检查填写内容" : `${fallbackPrefix} (HTTP ${status})`;
+  if (typeof rawDetail === "string") {
+    const trimmed = rawDetail.trim();
+    return trimmed || fallback;
+  }
+  if (Array.isArray(rawDetail)) {
+    const parts = Array.from(new Set(rawDetail.map(formatValidationItem).filter(Boolean)));
+    return parts.length > 0 ? parts.join("；") : fallback;
+  }
+  if (rawDetail && typeof rawDetail === "object") {
+    const obj = rawDetail as Record<string, unknown>;
+    if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
+    if (typeof obj.error === "string" && obj.error.trim()) return obj.error.trim();
+    if (typeof obj.msg === "string" && obj.msg.trim()) return formatValidationItem(obj) || fallback;
+  }
+  return fallback;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers = new Headers(init.headers || {});
@@ -65,10 +203,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   const resp = await fetch(`${BASE_URL}${path}`, { ...init, headers });
   if (!resp.ok) {
-    let detail = `请求失败 (HTTP ${resp.status})`;
+    let detail = formatApiErrorDetail(undefined, resp.status);
     try {
       const json = await resp.json();
-      if (json?.detail) detail = String(json.detail);
+      if (json && typeof json === "object" && "detail" in json) {
+        detail = formatApiErrorDetail((json as { detail?: unknown }).detail, resp.status);
+      }
     } catch {
       // ignore non-json error body
     }
@@ -227,10 +367,12 @@ export const api = {
       body: fd,
     });
     if (!resp.ok) {
-      let detail = `导入失败 (${resp.status})`;
+      let detail = formatApiErrorDetail(undefined, resp.status, "导入失败");
       try {
         const j = await resp.json();
-        if (j?.detail) detail = String(j.detail);
+        if (j && typeof j === "object" && "detail" in j) {
+          detail = formatApiErrorDetail((j as { detail?: unknown }).detail, resp.status, "导入失败");
+        }
       } catch {
         // ignore
       }

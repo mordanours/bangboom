@@ -55,16 +55,23 @@ _TIMESTAMP_STRIP_RES = (
 
 def validate_cron_expr(cron_expr: str) -> str:
     expr = (cron_expr or "").strip()
+    if not expr:
+        raise ValueError("执行规则（cron_expr）不能为空，请填写 5 位 Cron 表达式，例如 `0 8 * * *`（每天早 8 点）")
+    if len(expr) > 80:
+        raise ValueError("执行规则（cron_expr）不能超过 80 个字符，请填写标准 5 位 Cron 表达式，例如 `0 8 * * *`")
+    if not expr.isascii():
+        raise ValueError("执行规则（cron_expr）仅支持英文半角 5 位 Cron 表达式（不含中文或全角字符），例如 `0 8 * * *`")
     parts = expr.split()
-    if len(parts) != 5 or not croniter.is_valid(expr):
-        raise ValueError("cron_expr 必须是有效的 5 位 Cron 表达式，例如 `0 8 * * *`（每天早 8 点）或 `0 */6 * * *`")
+    norm = " ".join(parts)
+    if len(parts) != 5 or len(norm) < 5 or not croniter.is_valid(norm):
+        raise ValueError("执行规则（cron_expr）必须是有效的 5 位 Cron 表达式，例如 `0 8 * * *`（每天早 8 点）或 `0 */6 * * *`")
     base = datetime(2026, 1, 1, 0, 0, tzinfo=config.CST)
-    itr = croniter(expr, base)
+    itr = croniter(norm, base)
     first = itr.get_next(datetime)
     second = itr.get_next(datetime)
     if (second - first).total_seconds() < MIN_CRON_INTERVAL_SECONDS:
         raise ValueError("出于防烧钱保护，自主定时任务间隔至少为 5 分钟（例如 `*/5 * * * *` 或 `0 */6 * * *`）")
-    return expr
+    return norm
 
 
 def compute_next_run_iso(cron_expr: str, base_dt: datetime | None = None) -> str:

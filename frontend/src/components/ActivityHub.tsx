@@ -2,6 +2,16 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Play, Plus, Shield } from "lucide-react";
 import { api } from "../lib/api";
 import { formatAgo, formatTokens, formatWhen } from "../lib/format";
+import {
+  clampJobMaxTokens,
+  JOB_NAME_MAX,
+  JOB_PROMPT_MAX,
+  JOB_TOKENS_DEFAULT,
+  JOB_TOKENS_MAX,
+  JOB_TOKENS_MIN,
+  validateJobInput,
+  type JobFieldErrors,
+} from "../lib/jobValidation";
 import type { ActivityResponse, ApprovalItem, SpaceItem } from "../lib/types";
 import { SegmentedControl } from "./SegmentedControl";
 
@@ -310,9 +320,11 @@ export function ActivityHub({
   const [jobCron, setJobCron] = useState("0 8 * * *");
   const [jobSpaceId, setJobSpaceId] = useState("");
   const [jobChangeOnly, setJobChangeOnly] = useState(true);
-  const [jobMaxTokens, setJobMaxTokens] = useState(20000);
+  const [jobMaxTokens, setJobMaxTokens] = useState(String(JOB_TOKENS_DEFAULT));
   const [jobBusyId, setJobBusyId] = useState<string | null>(null);
   const [jobFeedback, setJobFeedback] = useState<string | null>(null);
+  const [jobErrors, setJobErrors] = useState<JobFieldErrors>({});
+  const [jobFormError, setJobFormError] = useState<string | null>(null);
 
   const pendingApprovals = (activity?.approvals || []).filter((a) => a.status === "pending");
   const tasks = activity?.tasks || [];
@@ -321,24 +333,41 @@ export function ActivityHub({
 
   const submitJob = async (e: FormEvent) => {
     e.preventDefault();
-    if (!jobName.trim() || !jobPrompt.trim() || !jobCron.trim()) return;
+    const check = validateJobInput({
+      name: jobName,
+      prompt: jobPrompt,
+      cron_expr: jobCron,
+      max_tokens_per_run: jobMaxTokens,
+    });
+    if (!check.ok) {
+      setJobErrors(check.errors);
+      setJobFormError(check.message);
+      return;
+    }
+    setJobErrors({});
+    setJobFormError(null);
     setJobFeedback(null);
+    setJobMaxTokens(String(check.data.max_tokens_per_run));
     setJobBusyId("create");
     try {
       await api.createJob({
-        name: jobName.trim(),
-        prompt: jobPrompt.trim(),
-        cron_expr: jobCron.trim(),
+        name: check.data.name,
+        prompt: check.data.prompt,
+        cron_expr: check.data.cron_expr,
         space_id: jobSpaceId || null,
         notify_on_change_only: jobChangeOnly,
-        max_tokens_per_run: jobMaxTokens,
+        max_tokens_per_run: check.data.max_tokens_per_run,
       });
       setJobName("");
       setJobPrompt("");
+      setJobCron("0 8 * * *");
+      setJobMaxTokens(String(JOB_TOKENS_DEFAULT));
+      setJobErrors({});
+      setJobFormError(null);
       setShowNewJob(false);
       await onRefresh();
     } catch (err) {
-      setJobFeedback(err instanceof Error ? err.message : "创建定时任务失败");
+      setJobFormError(err instanceof Error ? err.message : "创建定时任务失败");
     } finally {
       setJobBusyId(null);
     }
@@ -367,6 +396,8 @@ export function ActivityHub({
     if (view === "jobs") {
       setShowNewJob(true);
       setJobFeedback(null);
+      setJobErrors({});
+      setJobFormError(null);
     } else {
       setView("todo");
       setShowNewRem(true);
@@ -465,42 +496,94 @@ export function ActivityHub({
     </form>
   );
 
+  const jobNameLen = jobName.trim().length;
+  const jobPromptLen = jobPrompt.trim().length;
+
   const jobForm = (
-    <form onSubmit={submitJob} className="anim-rise rounded-[12px] bg-oat border border-line p-4 space-y-3">
+    <form
+      onSubmit={submitJob}
+      noValidate
+      className="anim-rise rounded-[12px] bg-oat border border-line p-4 space-y-3"
+    >
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-        <input
-          autoFocus
-          value={jobName}
-          onChange={(e) => setJobName(e.target.value)}
-          placeholder="任务名称，如：每日 AI 早报"
-          aria-label="任务名称"
-          className="field !bg-canvas"
-        />
+        <div>
+          <input
+            autoFocus
+            value={jobName}
+            onChange={(e) => {
+              setJobName(e.target.value);
+              if (jobErrors.name) setJobErrors((prev) => ({ ...prev, name: undefined }));
+              if (jobFormError) setJobFormError(null);
+            }}
+            placeholder="任务名称，如：每日 AI 早报"
+            aria-label="任务名称"
+            aria-invalid={Boolean(jobErrors.name)}
+            className="field !bg-canvas"
+          />
+          {jobErrors.name ? (
+            <div className="text-[12px] text-danger mt-1">{jobErrors.name}</div>
+          ) : (
+            jobNameLen > 100 && (
+              <div className={`hint mt-1 ${jobNameLen > JOB_NAME_MAX ? "!text-danger" : ""}`}>
+                {jobNameLen}/{JOB_NAME_MAX} 字
+              </div>
+            )
+          )}
+        </div>
         <div>
           <input
             value={jobCron}
-            onChange={(e) => setJobCron(e.target.value)}
+            onChange={(e) => {
+              setJobCron(e.target.value);
+              if (jobErrors.cron_expr) setJobErrors((prev) => ({ ...prev, cron_expr: undefined }));
+              if (jobFormError) setJobFormError(null);
+            }}
             placeholder="执行规则，如 0 8 * * *"
             aria-label="执行规则"
+            aria-invalid={Boolean(jobErrors.cron_expr)}
             className="field num !bg-canvas"
           />
-          <div className="hint mt-1">{describeCron(jobCron) || "分 时 日 月 周"} · 北京时间</div>
+          {jobErrors.cron_expr ? (
+            <div className="text-[12px] text-danger mt-1">{jobErrors.cron_expr}</div>
+          ) : (
+            <div className="hint mt-1">{describeCron(jobCron) || "分 时 日 月 周"} · 北京时间</div>
+          )}
         </div>
       </div>
-      <textarea
-        rows={2}
-        value={jobPrompt}
-        onChange={(e) => setJobPrompt(e.target.value)}
-        placeholder="每次触发时让管家做什么，如：联网查过去 24 小时世界模型进展，整理 5 条摘要"
-        aria-label="任务内容"
-        className="field !bg-canvas resize-y"
-      />
+      <div>
+        <textarea
+          rows={2}
+          value={jobPrompt}
+          onChange={(e) => {
+            setJobPrompt(e.target.value);
+            if (jobErrors.prompt) setJobErrors((prev) => ({ ...prev, prompt: undefined }));
+            if (jobFormError) setJobFormError(null);
+          }}
+          placeholder="每次触发时让管家做什么，如：联网查过去 24 小时世界模型进展，整理 5 条摘要"
+          aria-label="任务内容"
+          aria-invalid={Boolean(jobErrors.prompt)}
+          className="field !bg-canvas resize-y"
+        />
+        {jobErrors.prompt ? (
+          <div className="text-[12px] text-danger mt-1">{jobErrors.prompt}</div>
+        ) : (
+          jobPromptLen > 3500 && (
+            <div className={`hint mt-1 ${jobPromptLen > JOB_PROMPT_MAX ? "!text-danger" : ""}`}>
+              {jobPromptLen}/{JOB_PROMPT_MAX} 字
+            </div>
+          )
+        )}
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         {CRON_PRESETS.map((preset) => (
           <button
             key={preset.expr}
             type="button"
-            onClick={() => setJobCron(preset.expr)}
+            onClick={() => {
+              setJobCron(preset.expr);
+              if (jobErrors.cron_expr) setJobErrors((prev) => ({ ...prev, cron_expr: undefined }));
+              if (jobFormError) setJobFormError(null);
+            }}
             className="chip is-outline hover:text-ink"
           >
             {preset.label}
@@ -538,24 +621,35 @@ export function ActivityHub({
           <input
             id="job-max-tokens"
             type="number"
-            min={2000}
-            max={100000}
+            min={JOB_TOKENS_MIN}
+            max={JOB_TOKENS_MAX}
             step={1000}
             value={jobMaxTokens}
-            onChange={(e) => setJobMaxTokens(Number(e.target.value) || 20000)}
+            onChange={(e) => setJobMaxTokens(e.target.value)}
+            onBlur={() => setJobMaxTokens(String(clampJobMaxTokens(jobMaxTokens)))}
             className="field num !bg-canvas"
           />
+          <div className="hint mt-1">范围 2,000–100,000（超出自动调整）</div>
         </div>
       </details>
+      {jobFormError && (
+        <div role="alert" className="text-[12.5px] text-danger">
+          {jobFormError}
+        </div>
+      )}
       <div className="flex justify-end gap-2">
-        <button type="button" onClick={() => setShowNewJob(false)} className="btn-ghost">
+        <button
+          type="button"
+          onClick={() => {
+            setShowNewJob(false);
+            setJobErrors({});
+            setJobFormError(null);
+          }}
+          className="btn-ghost"
+        >
           取消
         </button>
-        <button
-          type="submit"
-          disabled={jobBusyId === "create" || !jobName.trim() || !jobPrompt.trim()}
-          className="btn-small-dark"
-        >
+        <button type="submit" disabled={jobBusyId === "create"} className="btn-small-dark">
           保存
         </button>
       </div>

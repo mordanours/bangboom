@@ -24,7 +24,7 @@ router = APIRouter(prefix="/api/jobs", tags=["jobs"], dependencies=[Depends(requ
 class ScheduledJobCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     prompt: str = Field(..., min_length=1, max_length=4000)
-    cron_expr: str = Field(..., min_length=5, max_length=80)
+    cron_expr: str
     space_id: str | None = None
     enabled: bool = True
     notify_channels: list[Literal["feishu", "bark", "web"]] = Field(
@@ -38,7 +38,7 @@ class ScheduledJobCreateRequest(BaseModel):
 class ScheduledJobUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     prompt: str | None = Field(default=None, min_length=1, max_length=4000)
-    cron_expr: str | None = Field(default=None, min_length=5, max_length=80)
+    cron_expr: str | None = None
     space_id: str | None = None
     enabled: bool | None = None
     notify_channels: list[Literal["feishu", "bark", "web"]] | None = None
