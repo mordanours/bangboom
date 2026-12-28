@@ -162,6 +162,7 @@ class ToolExecContext:
     transport: httpx.AsyncBaseTransport | None = None
     attachments: list[dict[str, Any]] = field(default_factory=list)
     events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    space_dev_spec_injected: bool = False
 
 
 TOOL_SPECS: list[ToolSpec] = [
@@ -362,7 +363,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="read_space_app",
-        description="【L0】读取指定空间当前的 Muse 风格交互式 HTML 微应用源码（app.html），用于增量升级前检查现有结构。",
+        description="【L0】读取指定空间当前的 Muse 风格交互式 HTML 微应用源码（app.html），用于增量升级前检查现有结构；若本轮尚未注入规范，首次调用会自动附带《空间微应用开发规范》精简版。",
         parameters={
             "type": "object",
             "properties": {
@@ -372,7 +373,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="save_space_app",
-        description="【L1】创建或更新指定空间的 Muse 风格交互式 HTML 微应用（app.html）。保存前会自动在隔离沙箱试运行 JS（检测 SyntaxError、localStorage 未 try/catch 的 SecurityError、禁用 alert/confirm/prompt）；未通过时返回 errors 且不会覆盖原文件。",
+        description="【L1】创建或更新指定空间的 Muse 风格交互式 HTML 微应用（app.html）。须遵循《空间微应用开发规范》（首屏内联样式置顶、禁阻塞外部 CSS、头部 ≤20%、禁横向溢出、暖纸配色与 CSS 近似油画主按钮、localStorage 必包 try/catch、禁 alert/confirm/prompt；修改已有页面前建议先调 read_space_app）。保存前自动在隔离沙箱试运行 JS，未通过时返回 errors 且不会覆盖原文件。",
         parameters={
             "type": "object",
             "properties": {
@@ -385,7 +386,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="patch_space_app",
-        description="【L1】对已有 app.html 做原子级局部字符串替换（推荐用于修 Bug 或小改动，避免整页重写破坏其他功能）。落盘前同样会执行沙箱试运行校验；任一 target 未匹配或校验未通过均不会改动原文件。",
+        description="【L1】对已有 app.html 做原子级局部字符串替换（推荐用于修 Bug 或小改动，避免整页重写破坏其他功能；改动须遵循《空间微应用开发规范》）。落盘前同样会执行沙箱试运行校验；任一 target 未匹配或校验未通过均不会改动原文件。",
         parameters={
             "type": "object",
             "properties": {
@@ -1015,7 +1016,13 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             return {"ok": False, "error": "请提供有效的 space_id，或在专属空间内调用 read_space_app"}
         try:
             res = space_app_store.get_space_app(target_space)
-            return {"ok": True, **res}
+            payload: dict[str, Any] = {"ok": True, **res}
+            if not ctx.space_dev_spec_injected:
+                from app.prompts.space_dev_spec import get_space_dev_spec_compact
+
+                payload["dev_spec_compact"] = get_space_dev_spec_compact()
+                ctx.space_dev_spec_injected = True
+            return payload
         except (FileNotFoundError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
 

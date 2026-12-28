@@ -12,6 +12,7 @@ import httpx
 
 from app import config
 from app.db.database import get_conn, get_scope_key
+from app.prompts.space_dev_spec import get_space_dev_spec_compact, is_space_app_intent
 from app.services.llm_router import (
     ToolSpec,
     estimate_messages_tokens,
@@ -884,6 +885,13 @@ def build_agent_messages(
 {rems_section}"""
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    if is_space_app_intent(effective_query, in_space=(space_id is not None)):
+        messages.append(
+            {
+                "role": "system",
+                "content": get_space_dev_spec_compact(),
+            }
+        )
     if summary_text:
         bounded_summary = _middle_truncate_text(summary_text, _tokens_to_chars(budget.summary_budget))
         messages.append(

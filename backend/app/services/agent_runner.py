@@ -11,6 +11,7 @@ import httpx
 
 from app import config
 from app.db.database import get_conn, get_setting, new_id
+from app.prompts.space_dev_spec import get_space_dev_spec_lean, is_space_app_intent
 from app.services.context_builder import (
     build_agent_messages,
     compact_tool_result_payload,
@@ -209,14 +210,11 @@ def _build_lean_ollama_app_messages(
         "你是单文件前端微应用开发助手。请直接生成一个完整、简洁、立即可用的单文件 HTML，"
         "放入唯一一个 ```html ... ``` 代码块中（必须从 `<!DOCTYPE html>` 写到 `</html>`，"
         "不要省略代码，不要输出 `<|im_start|>` 等控制符）。\n\n"
-        "## 视觉与工程规范\n"
-        "- 极简暖纸风：底色 `#faf9f5`、卡片 `#f5f4ed`、主文字 `#141413`、次要 `#5e5d59`、细线 `#dedcd1`，无大阴影，适配手机与桌面，简体中文。\n"
-        "- 代码务必精炼干净，避免冗长重复注释，确保完整闭合 `</html>`。\n"
-        "- 禁用 `alert()` / `confirm()` / `prompt()`（用页内提示或二次点击确认）。\n"
-        "- 持久化兼容：`const SDATA = window.__MUSE_SPACE_DATA__ || {};` 优先读取非空 `SDATA.app_state` 否则回退 `try{localStorage}catch(e){}`；"
-        "保存时同时 `try{localStorage.setItem(KEY, JSON.stringify(state))}catch(e){}` 与 "
-        "`if (window.MuseSpace && window.MuseSpace.saveAppState) window.MuseSpace.saveAppState(state);`。\n\n"
-        "## 当前空间信息\n" + "\n".join(meta_lines) + existing_section + prefetch_section
+        + get_space_dev_spec_lean()
+        + "\n\n## 当前空间信息\n"
+        + "\n".join(meta_lines)
+        + existing_section
+        + prefetch_section
     )
     return [
         {"role": "system", "content": system_prompt},
@@ -492,6 +490,8 @@ async def _run_agent_task_scoped(
                 provider=active_prov,
                 model=active_prov.get("strong_model") if active_prov else None,
             )
+            if is_space_app_intent(user_prompt_text, in_space=bool(space_id)):
+                ctx.space_dev_spec_injected = True
             if attachment_ids:
                 messages.append(
                     {

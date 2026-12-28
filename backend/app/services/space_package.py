@@ -7,6 +7,7 @@ from typing import Any
 
 from app import config
 from app.db.database import get_conn, new_id
+from app.prompts.space_dev_spec import get_space_dev_spec_compact
 from app.services.artifacts_store import create_markdown_artifact, resolve_safe_path
 from app.services.context_builder import get_space_memory_path
 from app.services.promoter import _ensure_unique_slug, _slugify
@@ -40,8 +41,9 @@ _CODE_FENCE_RE = re.compile(r"```([a-zA-Z0-9_-]*)\s*\n([\s\S]*?)```", re.MULTILI
 
 def build_external_ai_prompt_template(requirement_hint: str = "") -> str:
     req = requirement_hint.strip() or "【在这里写下你想要的空间主题、核心功能、固定栏目和预置示例数据】"
+    compact_spec = get_space_dev_spec_compact()
     return f"""请你为我设计并生成一个可直接导入「BangBoom」的专属交互空间。
-请严格输出 **一个完整的、自包含的单文件 HTML（不要拆成多个文件，不要省略代码，不要依赖需要编译的 React/Vue 脚手架）**，并遵守以下规范：
+请严格输出 **一个完整的、自包含的单文件 HTML（不要拆成多个文件，不要省略代码，不要依赖需要编译的 React/Vue 脚手架）**，并严格遵守以下开发规范与元数据格式：
 
 ### 1. 必须内嵌空间元数据块
 在 `<head>` 末尾加入如下 `<script type="application/json" id="muse-space-manifest">` 标签（必须是合法严格 JSON，不能含注释或尾逗号）：
@@ -60,22 +62,10 @@ def build_external_ai_prompt_template(requirement_hint: str = "") -> str:
   "reminders": []
 }}
 
-### 2. 视觉与排版规范（极简暖纸编辑部风）
-- 配色固定：页面底色 `#faf9f5`、卡片背景 `#f5f4ed`、主文字 `#141413`、次级文字 `#5e5d59`、弱提示 `#87867f`、分割细线 `#dedcd1`。
-- 禁止炫酷渐变、霓虹色、大投影；依靠留白、1px 细线与清晰层级排版；支持手机端与桌面端自适应。
-- 所有交互与文本使用简体中文。
+### 2. BangBoom 空间微应用开发规范（强制遵守）
+{compact_spec}
 
-### 3. 数据联动与状态持久化规范
-- 页面运行在 `<iframe sandbox="allow-scripts">` 中，且需要同时支持在电脑浏览器直接双击预览：
-  - 读取上下文时兼容：`const SDATA = window.__MUSE_SPACE_DATA__ || {{}};`
-  - 优先从 `SDATA.app_state` 恢复状态（若为空对象 `{{}}` 则跳过并回退 `try {{ localStorage }} catch(e) {{}}`）。
-  - 保存状态时做判空调用：
-    `if (window.MuseSpace && typeof window.MuseSpace.saveAppState === 'function') {{ window.MuseSpace.saveAppState(stateSnapshot); }}`
-    同时 `try {{ localStorage.setItem(KEY, JSON.stringify(stateSnapshot)); }} catch(e) {{}}`。
-  - 如页面提供待办勾选/添加或文档打开按钮，分别判空调用 `window.MuseSpace.toggleChecklist(id)`、`window.MuseSpace.addChecklist(text)`、`window.MuseSpace.openArtifact(id)`。
-- 禁止使用 `alert()` / `confirm()` / `prompt()`（请用页内轻提示或二次点击确认）。
-
-### 4. 我的需求
+### 3. 我的需求
 {req}
 """
 

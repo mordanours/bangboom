@@ -1,5 +1,6 @@
 # BangBoom 空间微应用开发规范（AI 生成前必读）
 
+> **精简注入版同步提醒**：后端自动注入给 AI 的精简规范位于 [backend/app/prompts/space_dev_spec_compact.md](../../backend/app/prompts/space_dev_spec_compact.md)（修改本规范时请务必同步更新精简版）。
 > **文档定位**：本规范为 BangBoom 空间微应用（单文件 `app.html`）的**强制执行标准与交付检查清单**。凡生成、重构或修改 BangBoom 空间微应用前，AI 与开发者**必须先完整通读本文档**并逐项对照执行。
 > **协议版本**：`mini-muse-space-v1`
 > **前置参考**：底层存储与导入导出契约详见 [space-package-spec.md](space-package-spec.md)
