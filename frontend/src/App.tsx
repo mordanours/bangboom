@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  Activity,
   ArrowRight,
-  FolderOpen,
-  Layers,
   Loader2,
-  MessageSquare,
   Plus,
   Settings,
 } from "lucide-react";
@@ -29,8 +25,16 @@ import { ArtifactReaderPanel, DriveViewer } from "./components/DriveViewer";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ProgressBoardPanel } from "./components/ProgressBoardPanel";
 import { SpaceMicroApp } from "./components/SpaceMicroApp";
+import { NavOilIcon } from "./components/NavOilIcon";
 
 type ViewMode = "chat" | "spaces" | "activity" | "drive" | "settings";
+
+const NAV_ICON_SRC = {
+  chat: "/icons/nav/chat.png",
+  spaces: "/icons/nav/spaces.png",
+  activity: "/icons/nav/activity.png",
+  files: "/icons/nav/files.png",
+} as const;
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -59,6 +63,10 @@ export default function App() {
   const [spaceCenterTab, setSpaceCenterTab] = useState<"app" | "chat">("app");
   const [mobileSpacePane, setMobileSpacePane] = useState<"app" | "chat" | "board">("app");
   const [mobileSubTab, setMobileSubTab] = useState<"drive" | "settings">("drive");
+  const [navBounceSeq, setNavBounceSeq] = useState<Record<string, number>>({});
+  const bumpNavBounce = useCallback((key: string) => {
+    setNavBounceSeq((prev) => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
+  }, []);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [spaces, setSpaces] = useState<SpaceItem[]>([]);
@@ -726,16 +734,22 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                bumpNavBounce("chat");
                 setActiveSpaceId(null);
                 setView("chat");
                 setOpenArtifact(null);
               }}
-              className={`w-full justify-between ${
+              className={`nav-oil-btn w-full justify-between ${
                 view === "chat" && !activeSpaceId ? "nav-pill-active" : "nav-pill"
               } !h-[34px] !px-3.5`}
             >
               <span className="inline-flex items-center gap-2">
-                <MessageSquare className="w-3.5 h-3.5" />
+                <NavOilIcon
+                  src={NAV_ICON_SRC.chat}
+                  size={20}
+                  active={view === "chat" && !activeSpaceId}
+                  bounceSeq={navBounceSeq.chat}
+                />
                 <span>主对话</span>
               </span>
               <span className="font-mono-label text-[10px] text-[#87867f]">MAIN</span>
@@ -798,24 +812,54 @@ export default function App() {
           <div className="space-y-1.5 pt-1">
             <div className="font-mono-label text-[11px] text-[#87867f] pb-1">SECTIONS</div>
             {[
-              { id: "spaces" as ViewMode, label: "空间总览", icon: Layers, badge: 0 },
-              { id: "activity" as ViewMode, label: "活动与提醒", icon: Activity, badge: badgeCount },
-              { id: "drive" as ViewMode, label: "云盘文件柜", icon: FolderOpen, badge: 0 },
-              { id: "settings" as ViewMode, label: "系统设置", icon: Settings, badge: 0 },
+              {
+                id: "spaces" as ViewMode,
+                label: "空间总览",
+                oilIcon: { key: "spaces", src: NAV_ICON_SRC.spaces },
+                badge: 0,
+              },
+              {
+                id: "activity" as ViewMode,
+                label: "活动与提醒",
+                oilIcon: { key: "activity", src: NAV_ICON_SRC.activity },
+                badge: badgeCount,
+              },
+              {
+                id: "drive" as ViewMode,
+                label: "云盘文件柜",
+                oilIcon: { key: "files", src: NAV_ICON_SRC.files },
+                badge: 0,
+              },
+              {
+                id: "settings" as ViewMode,
+                label: "系统设置",
+                lucideIcon: Settings,
+                badge: 0,
+              },
             ].map((nav) => (
               <button
                 key={nav.id}
                 type="button"
                 onClick={() => {
+                  if (nav.oilIcon) bumpNavBounce(nav.oilIcon.key);
                   setView(nav.id);
                   setOpenArtifact(null);
                 }}
-                className={`w-full justify-between ${
+                className={`${nav.oilIcon ? "nav-oil-btn " : ""}w-full justify-between ${
                   view === nav.id ? "nav-pill-active" : "nav-pill"
                 } !h-[32px] !px-3.5`}
               >
                 <span className="inline-flex items-center gap-2">
-                  <nav.icon className="w-3.5 h-3.5" />
+                  {nav.oilIcon ? (
+                    <NavOilIcon
+                      src={nav.oilIcon.src}
+                      size={20}
+                      active={view === nav.id}
+                      bounceSeq={navBounceSeq[nav.oilIcon.key]}
+                    />
+                  ) : nav.lucideIcon ? (
+                    <nav.lucideIcon className="w-3.5 h-3.5" />
+                  ) : null}
                   <span>{nav.label}</span>
                 </span>
                 {nav.badge > 0 && <span className="badge-new">{nav.badge}</span>}
@@ -987,9 +1031,10 @@ export default function App() {
           {
             key: "chat",
             label: "主对话",
-            icon: MessageSquare,
+            iconSrc: NAV_ICON_SRC.chat,
             active: view === "chat",
             onClick: () => {
+              bumpNavBounce("chat");
               setOpenArtifact(null);
               setView("chat");
             },
@@ -997,9 +1042,10 @@ export default function App() {
           {
             key: "spaces",
             label: "空间",
-            icon: Layers,
+            iconSrc: NAV_ICON_SRC.spaces,
             active: view === "spaces",
             onClick: () => {
+              bumpNavBounce("spaces");
               setOpenArtifact(null);
               setView("spaces");
             },
@@ -1007,20 +1053,22 @@ export default function App() {
           {
             key: "activity",
             label: "活动",
-            icon: Activity,
+            iconSrc: NAV_ICON_SRC.activity,
             active: view === "activity",
             badge: badgeCount,
             onClick: () => {
+              bumpNavBounce("activity");
               setOpenArtifact(null);
               setView("activity");
             },
           },
           {
-            key: "more",
+            key: "files",
             label: "云盘/设置",
-            icon: FolderOpen,
+            iconSrc: NAV_ICON_SRC.files,
             active: view === "drive" || view === "settings",
             onClick: () => {
+              bumpNavBounce("files");
               setOpenArtifact(null);
               setView(mobileSubTab);
             },
@@ -1030,14 +1078,19 @@ export default function App() {
             key={tab.key}
             type="button"
             onClick={tab.onClick}
-            className={`relative flex flex-col items-center gap-0.5 py-1.5 text-[11px] ${
-              tab.active ? "text-[#141413] font-semibold" : "text-[#87867f]"
+            className={`nav-oil-btn relative flex flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] leading-tight transition-colors duration-200 ${
+              tab.active ? "text-[#141413] font-semibold" : "text-[#87867f] font-normal"
             }`}
           >
-            <tab.icon className="w-4.5 h-4.5" />
+            <NavOilIcon
+              src={tab.iconSrc}
+              size={28}
+              active={tab.active}
+              bounceSeq={navBounceSeq[tab.key]}
+            />
             <span>{tab.label}</span>
             {tab.badge && tab.badge > 0 ? (
-              <span className="badge-new !h-[16px] !px-1.5 !text-[10px] absolute top-0.5 right-3">
+              <span className="badge-new !h-[16px] !px-1.5 !text-[10px] absolute top-0.5 right-3 z-10">
                 {tab.badge}
               </span>
             ) : null}
