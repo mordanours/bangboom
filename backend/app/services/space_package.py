@@ -40,7 +40,7 @@ _CODE_FENCE_RE = re.compile(r"```([a-zA-Z0-9_-]*)\s*\n([\s\S]*?)```", re.MULTILI
 
 def build_external_ai_prompt_template(requirement_hint: str = "") -> str:
     req = requirement_hint.strip() or "【在这里写下你想要的空间主题、核心功能、固定栏目和预置示例数据】"
-    return f"""请你为我设计并生成一个可直接导入「Personal Mini-Muse」的专属交互空间。
+    return f"""请你为我设计并生成一个可直接导入「BangBoom」的专属交互空间。
 请严格输出 **一个完整的、自包含的单文件 HTML（不要拆成多个文件，不要省略代码，不要依赖需要编译的 React/Vue 脚手架）**，并遵守以下规范：
 
 ### 1. 必须内嵌空间元数据块

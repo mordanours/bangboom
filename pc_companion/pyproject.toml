@@ -1,7 +1,7 @@
 [project]
 name = "mini-muse-pc-companion"
 version = "0.2.0"
-description = "Mini-Muse PC Companion 个人电脑联动守护进程（支持穿透本地 Ollama、受控工作区命令与隔离浏览器接管）"
+description = "BangBoom PC Companion 个人电脑联动守护进程（支持穿透本地 Ollama、受控工作区命令与隔离浏览器接管）"
 requires-python = ">=3.11"
 dependencies = [
     "websockets>=13.0",

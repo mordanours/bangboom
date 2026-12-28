@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Automatically pull/export Mini-Muse SFT JSONL datasets and sync to Google Drive for Colab.
+"""Automatically pull/export BangBoom SFT JSONL datasets and sync to Google Drive for Colab.
 
 Supports two data sources:
-  1. --source api   : Pull deduplicated JSONL from a running Mini-Muse backend
+  1. --source api   : Pull deduplicated JSONL from a running BangBoom backend
                       (e.g. https://mordanours.site or http://127.0.0.1:8000).
   2. --source local : Export directly from local data/sft_logs/*.jsonl.
 
@@ -176,7 +176,7 @@ def _fetch_from_api(
                 raise ValueError("使用 --source api 时请提供 --token / MUSE_SYNC_TOKEN 或 --password / MUSE_SYNC_PASSWORD")
             login_resp = client.post(f"{base}/api/auth/login", json={"password": password})
             if login_resp.status_code != 200:
-                raise RuntimeError(f"登录 Mini-Muse 失败 (HTTP {login_resp.status_code}): {login_resp.text[:300]}")
+                raise RuntimeError(f"登录 BangBoom 失败 (HTTP {login_resp.status_code}): {login_resp.text[:300]}")
             auth_token = str(login_resp.json().get("access_token") or "")
 
         params = {
@@ -230,18 +230,18 @@ def _load_sync_state(state_path: Path) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="自动拉取/导出 Mini-Muse SFT 数据集并增量同步至 Google Drive（供 Colab 训练直接读取）"
+        description="自动拉取/导出 BangBoom SFT 数据集并增量同步至 Google Drive（供 Colab 训练直接读取）"
     )
     parser.add_argument(
         "--source",
         choices=("api", "local"),
         default="api" if os.getenv("MUSE_SYNC_SERVER_URL") else "local",
-        help="数据来源：api（从线上/本地 Mini-Muse API 拉取）或 local（直接读取本地 data/sft_logs）",
+        help="数据来源：api（从线上/本地 BangBoom API 拉取）或 local（直接读取本地 data/sft_logs）",
     )
     parser.add_argument(
         "--server-url",
         default=os.getenv("MUSE_SYNC_SERVER_URL", config.APP_PUBLIC_URL),
-        help="Mini-Muse 服务地址（默认读取 MUSE_SYNC_SERVER_URL 或 APP_PUBLIC_URL）",
+        help="BangBoom 服务地址（默认读取 MUSE_SYNC_SERVER_URL 或 APP_PUBLIC_URL）",
     )
     parser.add_argument("--token", default=os.getenv("MUSE_SYNC_TOKEN", ""), help="可选 JWT Token")
     parser.add_argument(

@@ -9,7 +9,7 @@
 
 ## 1. 缘起与核心目标
 
-原会话围绕“如何把 **Muse + Antigravity** 式的 24 小时个人云端工作流，低成本复刻打包成适合国内个人使用的 Mini 版应用（**Personal Mini-Muse**）”展开讨论，最终收敛为将项目**归并至 `NotebookMyBuild`** 并部署到已租用的 1 年云服务器上跑通闭环。
+原会话围绕“如何把 **Muse + Antigravity** 式的 24 小时个人云端工作流，低成本复刻打包成适合国内个人使用的 Mini 版应用（**BangBoom**）”展开讨论，最终收敛为将项目**归并至 `NotebookMyBuild`** 并部署到已租用的 1 年云服务器上跑通闭环。
 
 核心价值闭环：
 1. **随时输入**：在 iOS 手机 / 华为平板上随口发送生活、学业或科研想法；
@@ -34,7 +34,7 @@
 
 已按确认删除原 `Dynamic Cognitive Loop` 业务代码及本地依赖缓存（`frontend/`、`backend/` 源码与 `.venv`、`README.md`、`start_dev.ps1`），仅保留可直接复用的生产部署底座与被 `.gitignore` 忽略的个人本地数据：
 
-- **保留的服务器与 HTTPS 部署底座（供 Mini-Muse 直接复用）**：
+- **保留的服务器与 HTTPS 部署底座（供 BangBoom 直接复用）**：
   - `docker-compose.prod.yml`：已定义 `api`（内部 8000 端口）与 `web`（80/443 端口，Let's Encrypt 证书挂载）
   - `infra/nginx.conf`：已配好域名 `mordanours.site` / `www.mordanours.site` 的 HTTPS、`/api/` 反代与前端静态资源缓存规则
   - `.env.production.example`：已有 `JWT_SECRET`、`FERNET_KEY`、`INVITE_CODE` 模板
@@ -51,7 +51,7 @@
 - **机房位置**：国内服务器（直连飞书 / DeepSeek / 通义 / 豆包等接口延迟极低）
 - **环境与域名**：Docker / Docker Compose 已就绪，已绑定域名 `mordanours.site` 及 Let's Encrypt HTTPS 证书
 
-> **部署约束提示**：4C4G + 21 GB 剩余磁盘非常适合跑 Mini-Muse 的「FastAPI 网关 + SQLite + 轻量前端 + 飞书推送 + 定时提醒」；在服务器上更新部署时，先执行 `docker compose down` 并清理旧 `cognitive-loop` 容器与镜像，即可直接把服务器内存与磁盘让给 Mini-Muse（Phase 2 若接入无头浏览器沙盒需严格限制单容器内存上限并开启 Docker 日志轮转）。
+> **部署约束提示**：4C4G + 21 GB 剩余磁盘非常适合跑 BangBoom 的「FastAPI 网关 + SQLite + 轻量前端 + 飞书推送 + 定时提醒」；在服务器上更新部署时，先执行 `docker compose down` 并清理旧 `cognitive-loop` 容器与镜像，即可直接把服务器内存与磁盘让给 BangBoom（Phase 2 若接入无头浏览器沙盒需严格限制单容器内存上限并开启 Docker 日志轮转）。
 
 ---
 

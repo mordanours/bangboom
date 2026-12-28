@@ -322,9 +322,9 @@ async def test_provider(provider_id: str) -> dict:
 async def test_notifications() -> dict:
     now_human = config.now_cst_human()
     res = await dispatch_notification(
-        title="Mini-Muse 通知连通性测试",
-        markdown_body=f"恭喜！你的 **Mini-Muse** 推送通道已成功连通。\n\n测试时间：`{now_human}`",
-        plain_body=f"Mini-Muse 推送通道测试成功（{now_human}）",
+        title="BangBoom 通知连通性测试",
+        markdown_body=f"恭喜！你的 **BangBoom** 推送通道已成功连通。\n\n测试时间：`{now_human}`",
+        plain_body=f"BangBoom 推送通道测试成功（{now_human}）",
         channels=["feishu", "bark"],
         link_url=config.APP_PUBLIC_URL,
         color="green",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import importlib.util
 import json
 import logging
@@ -10,6 +11,7 @@ import platform
 import re
 import signal
 import socket
+import struct
 import sys
 import webbrowser
 from dataclasses import dataclass, field
@@ -18,8 +20,15 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-import websockets
-from websockets.exceptions import ConnectionClosed
+
+try:
+    import websockets
+    from websockets.exceptions import ConnectionClosed
+except ImportError:  # pragma: no cover - allows importing pure helpers without websockets installed
+    websockets = None  # type: ignore[assignment]
+
+    class ConnectionClosed(Exception):  # type: ignore[no-redef]
+        pass
 
 DEFAULT_SERVER_URL = "wss://mordanours.site/api/bridge/ws"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -28,6 +37,10 @@ MAX_OUTPUT_CHARS = 64_000
 MAX_SNAPSHOT_ELEMENTS = 60
 SNAPSHOT_MIN_CHARS = 500
 SNAPSHOT_MAX_CHARS = 12_000
+SCREENSHOT_DEFAULT_QUALITY = 55
+SCREENSHOT_MIN_QUALITY = 30
+SCREENSHOT_MAX_QUALITY = 80
+SCREENSHOT_MAX_BYTES = 600 * 1024
 BROWSER_ACTIONS = frozenset({"click", "fill", "select", "scroll", "back", "navigate"})
 
 _SENSITIVE_FIELD_KEYS_TO_DROP = frozenset(
@@ -45,6 +58,22 @@ _SENSITIVE_AUTOCOMPLETE_TOKENS = frozenset(
         "cc-exp-year",
     }
 )
+_SENSITIVE_MASK_SELECTORS: tuple[str, ...] = (
+    'input[type="password" i]',
+    'input[autocomplete~="current-password" i]',
+    'input[autocomplete~="new-password" i]',
+    'input[autocomplete~="one-time-code" i]',
+    'input[autocomplete~="cc-number" i]',
+    'input[autocomplete~="cc-csc" i]',
+    'input[autocomplete~="cc-exp" i]',
+    'input[autocomplete~="cc-exp-month" i]',
+    'input[autocomplete~="cc-exp-year" i]',
+    'textarea[autocomplete~="current-password" i]',
+    'textarea[autocomplete~="new-password" i]',
+    'textarea[autocomplete~="one-time-code" i]',
+)
+_SENSITIVE_MASK_CSS_SELECTOR = ", ".join(_SENSITIVE_MASK_SELECTORS)
+_SENSITIVE_MASK_STYLE_ID = "__muse_sensitive_mask_style__"
 
 _DAILY_BROWSER_PROFILE_MARKERS: tuple[str, ...] = (
     "/google/chrome/user data",
@@ -276,7 +305,32 @@ _SNAPSHOT_EXTRACT_JS = """
     elements,
     has_captcha_frame: hasCaptchaFrame,
     has_password_input: hasPasswordInput,
+    viewport_width: Number(window.innerWidth || 0),
+    viewport_height: Number(window.innerHeight || 0),
   };
+}
+"""
+
+_INJECT_MASK_CSS_JS = """
+({ styleId, selector }) => {
+  let styleEl = document.getElementById(styleId);
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = styleId;
+    (document.head || document.documentElement).appendChild(styleEl);
+  }
+  styleEl.textContent = `${selector} { visibility: hidden !important; }`;
+  return true;
+}
+"""
+
+_REMOVE_MASK_CSS_JS = """
+(styleId) => {
+  const styleEl = document.getElementById(styleId);
+  if (styleEl && styleEl.parentNode) {
+    styleEl.parentNode.removeChild(styleEl);
+  }
+  return true;
 }
 """
 
@@ -365,6 +419,107 @@ def clamp_max_chars(value: Any, default: int = 4000) -> int:
     except (TypeError, ValueError):
         parsed = default
     return max(SNAPSHOT_MIN_CHARS, min(SNAPSHOT_MAX_CHARS, parsed))
+
+
+def parse_include_screenshot(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    return default
+
+
+def clamp_screenshot_quality(value: Any, default: int = SCREENSHOT_DEFAULT_QUALITY) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, float):
+        if not value.is_integer():
+            return default
+        parsed = int(value)
+    else:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+    return max(SCREENSHOT_MIN_QUALITY, min(SCREENSHOT_MAX_QUALITY, parsed))
+
+
+def compute_retry_screenshot_quality(quality: int) -> int | None:
+    clamped = clamp_screenshot_quality(quality)
+    if clamped <= SCREENSHOT_MIN_QUALITY:
+        return None
+    return max(SCREENSHOT_MIN_QUALITY, min(clamped - 15, 35))
+
+
+def extract_jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Parse width and height from JPEG SOF markers without external dependencies."""
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return None
+    idx = 2
+    length = len(data)
+    while idx < length:
+        if data[idx] != 0xFF:
+            idx += 1
+            continue
+        while idx < length and data[idx] == 0xFF:
+            idx += 1
+        if idx >= length:
+            break
+        marker = data[idx]
+        idx += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if idx + 2 > length:
+            break
+        seg_len = struct.unpack(">H", data[idx : idx + 2])[0]
+        if seg_len < 2 or idx + seg_len > length:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if idx + 7 <= length:
+                height, width = struct.unpack(">HH", data[idx + 3 : idx + 7])
+                if width > 0 and height > 0:
+                    return int(width), int(height)
+            break
+        idx += seg_len
+    return None
+
+
+def decide_screenshot_skip_reason(
+    *,
+    takeover_active: bool,
+    gate_reason: str | None = None,
+    url: str = "",
+    title: str = "",
+    text: str = "",
+    has_password_input: bool = False,
+    has_captcha_frame: bool = False,
+    elements: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Decide whether screenshot capture must be skipped for security/privacy."""
+    if takeover_active:
+        return "takeover_active"
+    effective_gate = gate_reason
+    if effective_gate is None:
+        effective_gate = detect_human_takeover_gate(
+            url=url,
+            title=title,
+            text=text,
+            has_password_input=has_password_input,
+            has_captcha_frame=has_captcha_frame,
+        )
+    if effective_gate:
+        return f"human_takeover_gate: {effective_gate}"
+    payment_url_reason = classify_sensitive_target(action="navigate", url=url)
+    if payment_url_reason:
+        return f"sensitive_page: {payment_url_reason}"
+    for elem in elements or ():
+        if not isinstance(elem, dict):
+            continue
+        if str(elem.get("input_type") or "").strip().lower() == "password":
+            return "sensitive_page: password_input"
+        ac_tokens = {tok.strip().lower() for tok in str(elem.get("autocomplete") or "").split() if tok.strip()}
+        matched_ac = ac_tokens & _SENSITIVE_AUTOCOMPLETE_TOKENS
+        if matched_ac:
+            return f"sensitive_page: autocomplete={sorted(matched_ac)[0]}"
+    return None
 
 
 def sanitize_error_message(message: str) -> str:
@@ -672,11 +827,62 @@ class IsolatedBrowserManager:
                 "active_title": active_title,
             }
 
-    async def snapshot(self, max_chars: Any = None) -> dict[str, Any]:
+    async def _capture_masked_jpeg(self, page: Any, quality: int) -> bytes:
+        mask_locators: list[Any] = []
+        if hasattr(page, "locator"):
+            try:
+                loc = page.locator(_SENSITIVE_MASK_CSS_SELECTOR)
+                if loc is not None:
+                    mask_locators = [loc]
+            except Exception:
+                mask_locators = []
+
+        if mask_locators:
+            try:
+                return bytes(
+                    await page.screenshot(
+                        type="jpeg",
+                        quality=quality,
+                        full_page=False,
+                        mask=mask_locators,
+                    )
+                )
+            except TypeError:
+                pass
+            except Exception as exc:
+                if "mask" not in str(exc).lower():
+                    raise
+
+        await page.evaluate(
+            _INJECT_MASK_CSS_JS,
+            {"styleId": _SENSITIVE_MASK_STYLE_ID, "selector": _SENSITIVE_MASK_CSS_SELECTOR},
+        )
+        try:
+            return bytes(
+                await page.screenshot(
+                    type="jpeg",
+                    quality=quality,
+                    full_page=False,
+                )
+            )
+        finally:
+            try:
+                await page.evaluate(_REMOVE_MASK_CSS_JS, _SENSITIVE_MASK_STYLE_ID)
+            except Exception:
+                pass
+
+    async def snapshot(
+        self,
+        max_chars: Any = None,
+        include_screenshot: Any = False,
+        screenshot_quality: Any = SCREENSHOT_DEFAULT_QUALITY,
+    ) -> dict[str, Any]:
         limit = clamp_max_chars(max_chars)
+        want_screenshot = parse_include_screenshot(include_screenshot, default=False)
+        quality = clamp_screenshot_quality(screenshot_quality, default=SCREENSHOT_DEFAULT_QUALITY)
         async with self._lock:
             if not is_playwright_available():
-                return {
+                res_unavailable: dict[str, Any] = {
                     "ok": False,
                     "url": "",
                     "title": "",
@@ -686,9 +892,12 @@ class IsolatedBrowserManager:
                     "takeover_active": self.takeover_active,
                     "message": "未安装 Playwright（.[browser]），system_fallback 模式不支持网页快照。",
                 }
+                if want_screenshot:
+                    res_unavailable["screenshot_skipped_reason"] = "playwright_unavailable"
+                return res_unavailable
             page = self._get_active_page()
             if page is None:
-                return {
+                res_no_page: dict[str, Any] = {
                     "ok": False,
                     "url": "",
                     "title": "",
@@ -698,6 +907,9 @@ class IsolatedBrowserManager:
                     "takeover_active": self.takeover_active,
                     "message": "当前没有活动的隔离浏览器标签页，请先调用 browser_open_url。",
                 }
+                if want_screenshot:
+                    res_no_page["screenshot_skipped_reason"] = "no_active_page"
+                return res_no_page
 
             raw = await page.evaluate(_SNAPSHOT_EXTRACT_JS, MAX_SNAPSHOT_ELEMENTS)
             url = str(raw.get("url") or "")
@@ -761,6 +973,60 @@ class IsolatedBrowserManager:
             }
             if gate_reason:
                 result["takeover_reason"] = gate_reason
+
+            if want_screenshot:
+                skip_reason = decide_screenshot_skip_reason(
+                    takeover_active=self.takeover_active,
+                    gate_reason=gate_reason,
+                    url=url,
+                    title=title,
+                    text=sanitized_text,
+                    has_password_input=has_password_input,
+                    has_captcha_frame=has_captcha_frame,
+                    elements=sanitized_elements,
+                )
+                if skip_reason:
+                    result["screenshot_skipped_reason"] = skip_reason
+                else:
+                    try:
+                        img_bytes = await self._capture_masked_jpeg(page, quality)
+                        if len(img_bytes) > SCREENSHOT_MAX_BYTES:
+                            retry_q = compute_retry_screenshot_quality(quality)
+                            if retry_q is not None:
+                                img_bytes = await self._capture_masked_jpeg(page, retry_q)
+                        if len(img_bytes) > SCREENSHOT_MAX_BYTES:
+                            result["screenshot_skipped_reason"] = "too_large"
+                        else:
+                            shot: dict[str, Any] = {
+                                "mime": "image/jpeg",
+                                "data_b64": base64.b64encode(img_bytes).decode("ascii"),
+                                "bytes": len(img_bytes),
+                            }
+                            dims = extract_jpeg_dimensions(img_bytes)
+                            if dims is None:
+                                vp = getattr(page, "viewport_size", None)
+                                if isinstance(vp, dict):
+                                    vw, vh = vp.get("width"), vp.get("height")
+                                    if isinstance(vw, int) and isinstance(vh, int) and vw > 0 and vh > 0:
+                                        dims = (vw, vh)
+                            if dims is None:
+                                raw_vw = raw.get("viewport_width")
+                                raw_vh = raw.get("viewport_height")
+                                if (
+                                    isinstance(raw_vw, int)
+                                    and isinstance(raw_vh, int)
+                                    and raw_vw > 0
+                                    and raw_vh > 0
+                                ):
+                                    dims = (raw_vw, raw_vh)
+                            if dims is not None:
+                                shot["width"] = dims[0]
+                                shot["height"] = dims[1]
+                            result["screenshot"] = shot
+                    except Exception as exc:
+                        result["screenshot_skipped_reason"] = (
+                            f"capture_error: {sanitize_error_message(str(exc))[:160]}"
+                        )
             return result
 
     async def act(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1170,7 +1436,16 @@ async def handle_browser_status(cfg: CompanionConfig, params: dict[str, Any]) ->
 async def handle_browser_snapshot(cfg: CompanionConfig, params: dict[str, Any]) -> dict[str, Any]:
     if not cfg.allow_browser:
         raise PermissionError("PC Companion 未开启 --allow-browser 权限，已拒绝读取网页快照")
-    return await get_browser_manager(cfg).snapshot(max_chars=params.get("max_chars"))
+    include_screenshot = parse_include_screenshot(params.get("include_screenshot"), default=False)
+    screenshot_quality = clamp_screenshot_quality(
+        params.get("screenshot_quality"),
+        default=SCREENSHOT_DEFAULT_QUALITY,
+    )
+    return await get_browser_manager(cfg).snapshot(
+        max_chars=params.get("max_chars"),
+        include_screenshot=include_screenshot,
+        screenshot_quality=screenshot_quality,
+    )
 
 
 async def handle_browser_act(cfg: CompanionConfig, params: dict[str, Any]) -> dict[str, Any]:
@@ -1269,6 +1544,8 @@ async def dispatch_rpc(
 
 
 async def run_session(cfg: CompanionConfig, stop_event: asyncio.Event) -> None:
+    if websockets is None:
+        raise RuntimeError("缺少依赖 websockets，请安装 pc_companion 依赖（pip install -e pc_companion）")
     logger.info("Connecting to %s as '%s' (%s)...", cfg.server_url, cfg.device_name, cfg.os_label)
     async with websockets.connect(
         cfg.server_url,
@@ -1381,7 +1658,7 @@ async def run_forever(cfg: CompanionConfig) -> int:
             except ConnectionClosed as exc:
                 code = getattr(getattr(exc, "rcvd", None), "code", getattr(exc, "code", None))
                 if code == 4001:
-                    logger.error("Token 无效或已过期（WS 4001），请在 Mini-Muse 设置页重新生成 Token 后重试。")
+                    logger.error("Token 无效或已过期（WS 4001），请在 BangBoom 设置页重新生成 Token 后重试。")
                     return 2
                 logger.warning("WebSocket disconnected (code=%s), reconnecting in %.0fs...", code, backoff)
             except Exception as exc:
@@ -1403,12 +1680,12 @@ async def run_forever(cfg: CompanionConfig) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Mini-Muse PC Companion 个人电脑联动守护进程",
+        description="BangBoom PC Companion 个人电脑联动守护进程",
     )
     parser.add_argument(
         "--token",
         default=os.getenv("MUSE_BRIDGE_TOKEN", ""),
-        help="Mini-Muse 设置页生成的配对 Token（也可用环境变量 MUSE_BRIDGE_TOKEN）",
+        help="BangBoom 设置页生成的配对 Token（也可用环境变量 MUSE_BRIDGE_TOKEN）",
     )
     parser.add_argument(
         "--server",
@@ -1428,7 +1705,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--device-name",
         default=os.getenv("MUSE_DEVICE_NAME", socket.gethostname()),
-        help="显示在 Mini-Muse 设置页的设备名称",
+        help="显示在 BangBoom 设置页的设备名称",
     )
     parser.add_argument(
         "--browser-profile-dir",

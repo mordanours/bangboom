@@ -24,7 +24,7 @@ async def send_feishu_card(
     title: str,
     markdown_body: str,
     link_url: str | None = None,
-    link_label: str = "打开 Mini-Muse 查看",
+    link_label: str = "打开 BangBoom 查看",
     color: str = "blue",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
@@ -90,7 +90,7 @@ async def send_bark_push(
     payload: dict[str, Any] = {
         "title": title,
         "body": body[:500],
-        "group": "Mini-Muse",
+        "group": "BangBoom",
     }
     if link_url:
         payload["url"] = link_url

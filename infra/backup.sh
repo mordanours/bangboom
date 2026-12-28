@@ -2,7 +2,7 @@
 set -euo pipefail
 trap 'echo "[backup] ERROR at line $LINENO (exit $?)" >&2' ERR
 
-# Online-safe backup for Personal Mini-Muse (SQLite WAL + memory + files).
+# Online-safe backup for BangBoom (SQLite WAL + memory + files).
 # Uses Python's sqlite3.Connection.backup() instead of raw cp on a live WAL DB.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

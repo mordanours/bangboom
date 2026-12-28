@@ -210,7 +210,7 @@ def build_default_space_app_html(
         ],
     }
     safe_json = json.dumps(fallback_payload, ensure_ascii=False).replace("</", "<\\/")
-    page_title = str(space.get("name") or "Mini-Muse Space").replace("<", "&lt;").replace(">", "&gt;")
+    page_title = str(space.get("name") or "BangBoom Space").replace("<", "&lt;").replace(">", "&gt;")
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">

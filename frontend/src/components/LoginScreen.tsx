@@ -53,7 +53,7 @@ export function LoginScreen({ usingDefaultPassword, onSuccess }: Props) {
             </div>
 
             <h1 className="text-[28px] sm:text-[34px] leading-[1.28] tracking-[-0.41px] text-[#141413]">
-              <span className="font-sans-ui font-semibold">Mini-Muse. </span>
+              <span className="font-sans-ui font-semibold">BangBoom. </span>
               <span className="font-serif-editorial font-normal">
                 常驻云端的个人数字管家，以主对话为日常入口，按需派生专注空间。
               </span>

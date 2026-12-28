@@ -2,7 +2,9 @@
 backend/data/
 backend/.venv/
 backend/.env
-data/
+data/*
+!data/skills/
+!data/skills/*.md
 .env
 .env.production
 __pycache__/

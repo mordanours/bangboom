@@ -1,6 +1,6 @@
 {
-  "name": "Personal Mini-Muse",
-  "short_name": "Mini-Muse",
+  "name": "BangBoom",
+  "short_name": "BangBoom",
   "description": "个人 24 小时云端数字管家：主对话优先、按需派生空间、定时提醒与 BYOK 三协议",
   "start_url": "/",
   "display": "standalone",

@@ -382,7 +382,7 @@ def _build_job_messages(job: dict[str, Any], now_dt: datetime) -> list[dict[str,
         )
 
     system_prompt = (
-        "你是 Personal Mini-Muse 的「24 小时自主定时值守引擎」。\n"
+        "你是 BangBoom 的「24 小时自主定时值守引擎」。\n"
         f"当前东八区时间：{now_dt.strftime('%Y-%m-%d %H:%M:%S')} (Asia/Shanghai)\n"
         f"当前任务：{job['name']}（Cron: `{job['cron_expr']}`）\n\n"
         "## 执行规范\n"

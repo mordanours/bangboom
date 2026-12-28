@@ -118,7 +118,7 @@ async def run_scheduler_tick(
         elif artifact_id:
             link_url = f"{config.APP_PUBLIC_URL}/?artifact={artifact_id}"
 
-        detail = rem.get("detail") or "请在 Mini-Muse 中查看详情。"
+        detail = rem.get("detail") or "请在 BangBoom 中查看详情。"
         channels = json.loads(rem.get("channels_json") or '["feishu","bark","web"]')
         if "bark" not in channels:
             channels.append("bark")
@@ -210,7 +210,7 @@ async def run_scheduler_tick(
 
 
 async def scheduler_loop(stop_event: asyncio.Event, interval_seconds: float = 15.0) -> None:
-    logger.info("Mini-Muse reminder scheduler started (interval=%.1fs, tz=Asia/Shanghai)", interval_seconds)
+    logger.info("BangBoom reminder scheduler started (interval=%.1fs, tz=Asia/Shanghai)", interval_seconds)
     while not stop_event.is_set():
         try:
             await run_scheduler_tick()

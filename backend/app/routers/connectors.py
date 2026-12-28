@@ -97,7 +97,7 @@ def _oauth_html_page(ok: bool, title: str, message: str) -> HTMLResponse:
     <span class="badge">{badge_text}</span>
     <h1>{safe_title}</h1>
     <p>{safe_msg}</p>
-    <p style="font-size:12px;color:#73726c;">提示：你可以直接关闭此窗口并返回 Personal Mini-Muse 设置页刷新状态。</p>
+    <p style="font-size:12px;color:#73726c;">提示：你可以直接关闭此窗口并返回 BangBoom 设置页刷新状态。</p>
     <button type="button" onclick="window.close()">关闭窗口</button>
   </div>
 </body>

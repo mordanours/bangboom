@@ -262,7 +262,7 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
                 else "（主云盘暂无文档）"
             )
 
-            system_prompt = f"""你是「Personal Mini-Muse」，用户的 24 小时个人数字管家（运行在用户的国内云服务器上）。
+            system_prompt = f"""你是「BangBoom」，用户的 24 小时个人数字管家（运行在用户的国内云服务器上）。
 当前精确时间：{now_human}
 
 ## 核心交互原则
@@ -355,7 +355,7 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
                 else "（本空间暂无待触发提醒）"
             )
 
-            system_prompt = f"""你是「Personal Mini-Muse」，当前正专注服务于专属空间【{space_dict['name']}】（id: `{space_id}`）。
+            system_prompt = f"""你是「BangBoom」，当前正专注服务于专属空间【{space_dict['name']}】（id: `{space_id}`）。
 当前精确时间：{now_human}
 
 ## 空间聚焦原则

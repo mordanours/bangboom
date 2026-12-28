@@ -45,9 +45,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Personal Mini-Muse API",
+    title="BangBoom API",
     version="0.2.0",
-    description="个人版 Mini-Muse Phase 1 & Phase 2 后端控制网关",
+    description="个人版 BangBoom Phase 1 & Phase 2 后端控制网关",
     lifespan=lifespan,
 )
 

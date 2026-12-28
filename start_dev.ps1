@@ -23,7 +23,7 @@ function Test-PortOpen {
 }
 
 Write-Host "========================================" -ForegroundColor DarkGray
-Write-Host "   Personal Mini-Muse Launcher" -ForegroundColor Cyan
+Write-Host "   BangBoom Launcher" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor DarkGray
 
 # 1. Start Backend if port 8000 is not already listening
@@ -34,7 +34,7 @@ if (Test-PortOpen -Port 8000) {
     Start-Process -FilePath "powershell.exe" -WindowStyle Minimized -ArgumentList @(
         "-NoExit",
         "-Command",
-        "`$Host.UI.RawUI.WindowTitle = 'Mini-Muse Backend (8000)'; Set-Location '$Root\backend'; .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload"
+        "`$Host.UI.RawUI.WindowTitle = 'BangBoom Backend (8000)'; Set-Location '$Root\backend'; .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload"
     )
 }
 
@@ -46,7 +46,7 @@ if (Test-PortOpen -Port 5173) {
     Start-Process -FilePath "powershell.exe" -WindowStyle Minimized -ArgumentList @(
         "-NoExit",
         "-Command",
-        "`$Host.UI.RawUI.WindowTitle = 'Mini-Muse Frontend (5173)'; Set-Location '$Root\frontend'; pnpm dev"
+        "`$Host.UI.RawUI.WindowTitle = 'BangBoom Frontend (5173)'; Set-Location '$Root\frontend'; pnpm dev"
     )
 }
 

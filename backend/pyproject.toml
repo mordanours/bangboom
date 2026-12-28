@@ -1,7 +1,7 @@
 [project]
 name = "mini-muse-backend"
 version = "0.1.0"
-description = "Personal Mini-Muse Phase 1 MVP Backend (FastAPI + SQLite WAL + BYOK 3-Protocol + Mini Sentinel)"
+description = "BangBoom Phase 1 MVP Backend (FastAPI + SQLite WAL + BYOK 3-Protocol + Mini Sentinel)"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
