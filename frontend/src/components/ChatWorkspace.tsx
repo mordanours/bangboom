@@ -692,7 +692,7 @@ export function ChatWorkspace({
                   <div className="flex items-center gap-2">
                     <span className="related-dots">···</span>
                     <span className="font-mono-label text-[11px] text-[#5e5d59]">
-                      MINI-MUSE · {formatShortTime(msg.created_at)}
+                      BANGBOOM · {formatShortTime(msg.created_at)}
                     </span>
                   </div>
                   {msg.model_used && <span className="code-chip">{msg.model_used}</span>}

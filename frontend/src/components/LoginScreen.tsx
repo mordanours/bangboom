@@ -33,7 +33,7 @@ export function LoginScreen({ usingDefaultPassword, onSuccess }: Props) {
       {/* Minimal editorial header */}
       <header className="shrink-0 h-16 px-6 md:px-12 flex items-center justify-between border-b border-[#dedcd1]">
         <span className="font-sans-ui text-sm font-bold tracking-[0.22em] text-[#141413]">
-          MINI-MUSE
+          BANGBOOM
         </span>
         <span className="font-mono-label text-[11px] text-[#87867f]">
           PRIVATE WORKSPACE · UTC+8
@@ -129,7 +129,7 @@ export function LoginScreen({ usingDefaultPassword, onSuccess }: Props) {
 
       {/* Near-black closing band per DESIGN.md */}
       <footer className="shrink-0 bg-[#141413] text-[#87867f] px-6 md:px-12 py-4 flex items-center justify-between text-[12px]">
-        <span className="font-mono-label text-[11px] text-[#faf9f5]">MINI-MUSE</span>
+        <span className="font-mono-label text-[11px] text-[#faf9f5]">BANGBOOM</span>
         <span className="font-mono-label text-[11px] text-[#87867f]">
           WARM IVORY · ZERO CHROME · SELF-HOSTED
         </span>
