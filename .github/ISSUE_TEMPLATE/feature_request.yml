@@ -1,0 +1,30 @@
+name: 功能建议 / 体验对比（Feature Request）
+description: 提出新想法，或分享相比 Muse 最希望改进的体验点
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你当时在做什么场景？卡在了哪一步？
+      placeholder: 例如：每天早上在手机飞书让它查新闻 / 在空间里改微应用 / 帮我逛网页比价...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望 BangBoom 怎么做得更好？
+    validations:
+      required: true
+  - type: textarea
+    id: muse_compare
+    attributes:
+      label: 相比 Muse（或其他产品）有什么差距或亮点？（可选）
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 对你的重要程度
+      options:
+        - 没有它就不想天天用（高频痛点）
+        - 有了会顺手很多（体验加分）
+        - 酷炫锦上添花

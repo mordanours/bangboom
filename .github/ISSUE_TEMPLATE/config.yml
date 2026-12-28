@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 5 分钟上手指南 & 实测避坑宝典
+    url: https://github.com/mordanours/dynamic-cognitive-loop/blob/main/docs/mini-muse/friend-quickstart.md
+    about: 部署失败、飞书收不到消息或证书问题请先查这里（含全部常见坑）
+  - name: 零 API 空间包规范（mini-muse-space-v1）
+    url: https://github.com/mordanours/dynamic-cognitive-loop/blob/main/docs/mini-muse/space-package-spec.md
+    about: 用豆包 / Kimi 免费额度生成并导入空间微应用
