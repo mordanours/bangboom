@@ -11,8 +11,16 @@ import httpx
 
 from app import config
 from app.db.database import get_conn, get_setting, new_id
-from app.services.context_builder import build_agent_messages, maybe_compress_history
-from app.services.llm_router import load_provider, stream_turn
+from app.services.context_builder import (
+    build_agent_messages,
+    compact_tool_result_payload,
+    compact_working_loop_messages,
+    compute_context_budget,
+    is_context_length_error,
+    maybe_compress_history,
+    prune_messages_for_budget,
+)
+from app.services.llm_router import estimate_messages_tokens, load_provider, stream_turn
 from app.services.progress_store import build_snapshot as build_progress_snapshot
 from app.services.sft_logger import record_sft_trajectory
 from app.services.space_app_store import get_space_app, save_space_app
@@ -429,7 +437,7 @@ async def _run_agent_task_scoped(
     effective_uid: str,
 ) -> dict[str, Any]:
     bus = get_or_create_bus(task_id, user_id=effective_uid)
-    max_steps = max(1, min(int(get_setting("max_tool_steps", "8", user_id=effective_uid) or 8), 20))
+    max_steps = max(1, min(int(get_setting("max_tool_steps", "12", user_id=effective_uid) or 12), 20))
     ctx = ToolExecContext(
         task_id=task_id,
         current_space_id=space_id,
@@ -450,13 +458,21 @@ async def _run_agent_task_scoped(
     saved_space_app_via_tool = False
     is_ollama_space = False
     lean_ollama_app_mode = False
+    active_prov: dict[str, Any] | None = None
+    ended_with_tool_calls = False
 
     try:
         try:
             active_prov = load_provider(provider_id, user_id=effective_uid)
             is_ollama_space = bool(space_id) and active_prov.get("protocol") == "ollama"
         except Exception:
+            active_prov = None
             is_ollama_space = False
+
+        ctx_budget = compute_context_budget(
+            active_prov,
+            active_prov.get("strong_model") if active_prov else None,
+        )
 
         user_prompt_text = _load_user_message_text(user_msg_id, user_id=effective_uid)
         if is_ollama_space and space_id and _is_space_app_generation_request(user_prompt_text):
@@ -469,7 +485,13 @@ async def _run_agent_task_scoped(
                 user_id=effective_uid,
             )
         else:
-            messages = build_agent_messages(space_id, user_id=effective_uid)
+            messages = build_agent_messages(
+                space_id,
+                user_id=effective_uid,
+                query_text=user_prompt_text,
+                provider=active_prov,
+                model=active_prov.get("strong_model") if active_prov else None,
+            )
             if attachment_ids:
                 messages.append(
                     {
@@ -498,6 +520,46 @@ async def _run_agent_task_scoped(
         bus.publish("progress_updated", build_progress_snapshot())
 
         for step_idx in range(1, turn_max_steps + 1):
+            # Proactive pre-step context guard: prune old tool outputs / history or compact working state before overflow.
+            est_tokens = estimate_messages_tokens(messages, turn_tools)
+            if est_tokens > ctx_budget.soft_limit:
+                messages, did_prune = prune_messages_for_budget(
+                    messages,
+                    ctx_budget,
+                    tools=turn_tools,
+                    keep_recent_tool_rounds=1,
+                )
+                est_after = estimate_messages_tokens(messages, turn_tools)
+                did_compact = False
+                if est_after > ctx_budget.hard_limit:
+                    messages, did_compact = await compact_working_loop_messages(
+                        messages,
+                        ctx_budget,
+                        tools=turn_tools,
+                        user_id=effective_uid,
+                        provider_id=provider_id,
+                        transport=transport,
+                    )
+                    est_after = estimate_messages_tokens(messages, turn_tools)
+                if did_prune or did_compact:
+                    logger.info(
+                        "Task %s step %d context compacted: %d -> %d tokens (limit=%d)",
+                        task_id,
+                        step_idx,
+                        est_tokens,
+                        est_after,
+                        ctx_budget.input_budget,
+                    )
+                    bus.publish(
+                        "context_compacted",
+                        {
+                            "step": step_idx,
+                            "before_tokens": est_tokens,
+                            "after_tokens": est_after,
+                            "mode": "checkpoint" if did_compact else "prune",
+                        },
+                    )
+
             turn_deltas: list[str] = []
             inline_reasoning_parts: list[str] = []
             splitter = ThinkTagSplitter()
@@ -547,17 +609,66 @@ async def _run_agent_task_scoped(
                     {"step": step_idx, "tool": tool_name, "bytes": byte_count},
                 )
 
-            resp = await stream_turn(
-                messages=messages,
-                tools=turn_tools,
-                tier="strong",
-                provider_id=provider_id,
-                on_delta=_on_delta,
-                on_reasoning=_on_reasoning,
-                on_tool_progress=_on_tool_progress,
-                tool_steps_delta=1 if step_idx > 1 else 0,
-                transport=transport,
-            )
+            try:
+                resp = await stream_turn(
+                    messages=messages,
+                    tools=turn_tools,
+                    tier="strong",
+                    provider_id=provider_id,
+                    on_delta=_on_delta,
+                    on_reasoning=_on_reasoning,
+                    on_tool_progress=_on_tool_progress,
+                    tool_steps_delta=1 if step_idx > 1 else 0,
+                    transport=transport,
+                )
+            except Exception as step_exc:
+                if not is_context_length_error(step_exc):
+                    raise
+                # Reactive recovery: aggressively compact messages and retry once instead of aborting.
+                before_tok = estimate_messages_tokens(messages, turn_tools)
+                messages, did_recover = await compact_working_loop_messages(
+                    messages,
+                    ctx_budget,
+                    tools=turn_tools,
+                    user_id=effective_uid,
+                    provider_id=provider_id,
+                    transport=transport,
+                    force=True,
+                )
+                if not did_recover:
+                    raise
+                after_tok = estimate_messages_tokens(messages, turn_tools)
+                logger.warning(
+                    "Task %s step %d hit context limit; emergency compacted %d -> %d tokens and retrying",
+                    task_id,
+                    step_idx,
+                    before_tok,
+                    after_tok,
+                )
+                bus.publish(
+                    "context_compacted",
+                    {
+                        "step": step_idx,
+                        "before_tokens": before_tok,
+                        "after_tokens": after_tok,
+                        "mode": "emergency_retry",
+                    },
+                )
+                turn_deltas.clear()
+                inline_reasoning_parts.clear()
+                splitter = ThinkTagSplitter()
+                stream_html_state = {"started": False, "start_idx": -1, "last_bytes": -1}
+                resp = await stream_turn(
+                    messages=messages,
+                    tools=turn_tools,
+                    tier="strong",
+                    provider_id=provider_id,
+                    on_delta=_on_delta,
+                    on_reasoning=_on_reasoning,
+                    on_tool_progress=_on_tool_progress,
+                    tool_steps_delta=1 if step_idx > 1 else 0,
+                    transport=transport,
+                )
             await _emit_split_items(splitter.flush())
 
             last_model = resp.model
@@ -572,9 +683,11 @@ async def _run_agent_task_scoped(
                 final_text_parts.append(clean_content)
 
             if not resp.tool_calls:
+                ended_with_tool_calls = False
                 final_turn_reasoning = merged_reasoning
                 break
 
+            ended_with_tool_calls = True
             assistant_turn: dict[str, Any] = {
                 "role": "assistant",
                 "content": clean_content,
@@ -628,13 +741,83 @@ async def _run_agent_task_scoped(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json.dumps(result, ensure_ascii=False),
+                        "content": compact_tool_result_payload(
+                            result,
+                            max_tokens=ctx_budget.tool_result_budget,
+                        ),
                     }
                 )
 
             # Separate assistant commentary across multi-tool turns cleanly.
-            if step_idx < max_steps and turn_deltas:
+            if step_idx < turn_max_steps and turn_deltas:
                 bus.publish("delta", {"text": "\n\n"})
+
+        # Graceful continuous-output wrap-up when tool steps are exhausted before a final text answer.
+        if ended_with_tool_calls and not lean_ollama_app_mode:
+            wrap_messages, _ = prune_messages_for_budget(
+                messages,
+                ctx_budget,
+                tools=None,
+                keep_recent_tool_rounds=1,
+            )
+            wrap_messages = [
+                *wrap_messages,
+                {
+                    "role": "system",
+                    "content": (
+                        "本轮连续工具调用已达步数上限。请基于目前已经获得的全部工具结果，"
+                        "直接向用户输出清晰、完整的阶段性汇总（包括已完成结果、关键数据/文档ID、尚未完成的步骤以及下一步建议），"
+                        "不要再调用工具。"
+                    ),
+                },
+            ]
+            wrap_deltas: list[str] = []
+            wrap_reasoning_parts: list[str] = []
+            wrap_splitter = ThinkTagSplitter()
+
+            async def _emit_wrap(items: list[tuple[str, str]]) -> None:
+                for kind, piece in items:
+                    if not piece:
+                        continue
+                    if kind == "reasoning":
+                        wrap_reasoning_parts.append(piece)
+                        bus.publish("reasoning", {"text": piece})
+                    else:
+                        wrap_deltas.append(piece)
+                        bus.publish("delta", {"text": piece})
+
+            async def _on_wrap_delta(chunk: str) -> None:
+                await _emit_wrap(wrap_splitter.feed(chunk))
+
+            async def _on_wrap_reasoning(chunk: str) -> None:
+                bus.publish("reasoning", {"text": chunk})
+
+            try:
+                if final_text_parts:
+                    bus.publish("delta", {"text": "\n\n"})
+                wrap_resp = await stream_turn(
+                    messages=wrap_messages,
+                    tools=None,
+                    tier="strong",
+                    provider_id=provider_id,
+                    on_delta=_on_wrap_delta,
+                    on_reasoning=_on_wrap_reasoning,
+                    tool_steps_delta=1,
+                    transport=transport,
+                )
+                await _emit_wrap(wrap_splitter.flush())
+                last_model = wrap_resp.model or last_model
+                last_provider_id = wrap_resp.provider_id or last_provider_id
+                total_input_tokens += wrap_resp.input_tokens
+                total_output_tokens += wrap_resp.output_tokens
+                wrap_text = ("".join(wrap_deltas) or wrap_resp.content or "").strip()
+                if wrap_text:
+                    if not wrap_deltas:
+                        bus.publish("delta", {"text": wrap_text})
+                    final_text_parts.append(wrap_text)
+                final_turn_reasoning = (wrap_resp.reasoning or "") + "".join(wrap_reasoning_parts)
+            except Exception as wrap_exc:
+                logger.warning("Final wrap-up synthesis turn skipped for task %s: %s", task_id, wrap_exc)
 
         final_content = "\n\n".join(p.strip() for p in final_text_parts if p.strip()).strip()
         if is_ollama_space and not saved_space_app_via_tool and space_id and final_content:
@@ -896,7 +1079,9 @@ async def _run_agent_task_scoped(
 
         # Best-effort rolling history compression in background.
         if transport is None:
-            asyncio.create_task(maybe_compress_history(space_id, user_id=effective_uid))
+            asyncio.create_task(
+                maybe_compress_history(space_id, user_id=effective_uid, provider=active_prov)
+            )
 
         return done_payload
 

@@ -1,5 +1,6 @@
 export type ProtocolType = "openai" | "anthropic" | "ollama";
 export type SearchProviderType = "auto" | "deepseek" | "zhipu" | "bocha" | "tavily" | "searxng";
+export type ShareModeType = "none" | "all" | "selected";
 
 export type AuthRole = "admin" | "user";
 
@@ -44,6 +45,63 @@ export interface ManagedUserItem {
   created_at: string;
   last_login_at: string | null;
   today_tokens: number;
+  quota_cny: number | null;
+  used_cny: number;
+  remaining_cny: number | null;
+  unlimited: boolean;
+  exceeded: boolean;
+  quota_reset_at: string | null;
+  total_calls: number;
+  total_tokens: number;
+  today_cost_cny: number;
+  lifetime_cost_cny: number;
+  has_own_api_key: boolean;
+}
+
+export interface UserQuotaStatus {
+  quota_cny: number | null;
+  used_cny: number;
+  remaining_cny: number | null;
+  unlimited: boolean;
+  exceeded: boolean;
+  quota_reset_at: string | null;
+  total_calls: number;
+  total_tokens: number;
+  lifetime_cost_cny: number;
+  today_cost_cny: number;
+}
+
+export interface SharedProviderPublicInfo {
+  available: boolean;
+  using_shared: boolean;
+  name: string | null;
+  protocol: ProtocolType | null;
+  fast_model: string | null;
+  strong_model: string | null;
+}
+
+export interface UsageLogItem {
+  id: string;
+  user_id: string;
+  provider_id: string;
+  is_shared: boolean;
+  model: string;
+  pricing_tier: string;
+  fallback_used: boolean;
+  is_peak: boolean;
+  prompt_tokens: number;
+  prompt_cache_hit_tokens: number;
+  completion_tokens: number;
+  tokens: number;
+  cost_usd: number;
+  cost_cny: number;
+  created_at: string;
+}
+
+export interface UserUsageLogsResponse {
+  user_id: string;
+  quota: UserQuotaStatus;
+  logs: UsageLogItem[];
 }
 
 export interface MessageAttachment {
@@ -233,6 +291,8 @@ export interface LLMProviderItem {
   strong_model: string;
   is_default: boolean;
   enabled: boolean;
+  share_mode?: ShareModeType;
+  shared_user_ids?: string[];
   has_api_key: boolean;
   api_key_masked: string;
   reachability_hint?: string | null;
@@ -241,8 +301,6 @@ export interface LLMProviderItem {
 }
 
 export interface SettingsResponse {
-  daily_token_cap: number;
-  max_tool_steps: number;
   search_provider: SearchProviderType;
   has_search_key: boolean;
   search_key_masked: string;
@@ -253,7 +311,7 @@ export interface SettingsResponse {
   has_bark_url: boolean;
   bark_url_masked: string;
   timezone: string;
-  today_usage: {
+  today_usage?: {
     date_cst: string;
     input_tokens: number;
     output_tokens: number;
@@ -261,6 +319,8 @@ export interface SettingsResponse {
     tool_steps: number;
     daily_token_cap: number;
   };
+  quota?: UserQuotaStatus;
+  shared_provider?: SharedProviderPublicInfo;
   sft_logging_enabled?: boolean;
   sft_redact_pii?: boolean;
   sft_stats?: {

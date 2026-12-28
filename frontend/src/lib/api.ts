@@ -23,9 +23,11 @@ import type {
   ReminderItem,
   ScheduledJobItem,
   SettingsResponse,
+  ShareModeType,
   SpaceAppResponse,
   SpaceAppSaveResponse,
   SpaceItem,
+  UserUsageLogsResponse,
   VaultCredentialItem,
 } from "./types";
 
@@ -118,11 +120,32 @@ export const api = {
       method: "DELETE",
     }),
   listUsers: () => request<{ users: ManagedUserItem[] }>("/api/auth/users"),
+  updateUser: (
+    id: string,
+    payload: {
+      enabled?: boolean;
+      quota_cny?: number;
+      unlimited_quota?: boolean;
+      reset_usage?: boolean;
+    }
+  ) =>
+    request<ManagedUserItem>(`/api/auth/users/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
   setUserEnabled: (id: string, enabled: boolean) =>
     request<ManagedUserItem>(`/api/auth/users/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify({ enabled }),
     }),
+  resetUserUsage: (id: string) =>
+    request<ManagedUserItem>(`/api/auth/users/${encodeURIComponent(id)}/reset-usage`, {
+      method: "POST",
+    }),
+  getUserUsage: (id: string, limit = 50) =>
+    request<UserUsageLogsResponse>(
+      `/api/auth/users/${encodeURIComponent(id)}/usage?limit=${encodeURIComponent(String(limit))}`
+    ),
 
   getMessages: (spaceId: string | null) =>
     request<{ messages: ChatMessage[] }>(
@@ -355,6 +378,8 @@ export const api = {
     fast_model: string;
     strong_model: string;
     is_default?: boolean;
+    share_mode?: ShareModeType;
+    shared_user_ids?: string[];
   }) =>
     request<LLMProviderItem>("/api/settings/providers", {
       method: "POST",

@@ -14,6 +14,12 @@ from app.services.agent_runner import (
     spawn_agent_task,
     subscribe_task_sse,
 )
+from app.services.llm_router import (
+    ProviderNotConfiguredError,
+    QuotaExceededError,
+    check_user_quota,
+    load_provider,
+)
 from app.services.security import require_auth
 
 router = APIRouter(prefix="/api", tags=["chat"], dependencies=[Depends(require_auth)])
@@ -80,6 +86,19 @@ async def send_chat_message(
     space_id = (body.space_id or "").strip() or None
     if space_id == "main":
         space_id = None
+
+    try:
+        resolved_provider = load_provider(body.provider_id, user_id=uid)
+    except ProviderNotConfiguredError:
+        resolved_provider = None
+    if resolved_provider and resolved_provider.get("is_shared"):
+        try:
+            check_user_quota(user_id=uid)
+        except QuotaExceededError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail=str(exc),
+            ) from exc
 
     with get_conn() as conn:
         if space_id:

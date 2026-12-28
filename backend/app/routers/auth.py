@@ -5,7 +5,7 @@ import secrets
 import sqlite3
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app import config
 from app.db.database import get_conn, new_id, provision_user_defaults
@@ -16,7 +16,9 @@ from app.models.schemas import (
     RegisterRequest,
     UserUpdateRequest,
 )
+from app.services.llm_router import get_user_quota_status
 from app.services.pc_bridge import disconnect_active_session
+from app.services.quota_pricing import DEFAULT_USER_QUOTA_CNY
 from app.services.security import (
     check_login_rate_limit,
     clear_login_failures,
@@ -71,16 +73,86 @@ def _serialize_invite(row: sqlite3.Row) -> dict:
 
 
 def _serialize_managed_user(row: sqlite3.Row) -> dict:
+    role = row["role"]
+    raw_quota = row["quota_cny"]
+    unlimited = role == "admin" or raw_quota is None
+    quota_cny = None if unlimited else round(float(raw_quota), 4)
+    used_cny = round(float(row["used_cny"] or 0.0), 6)
+    remaining_cny = None if unlimited else max(0.0, round(quota_cny - used_cny, 6))
+    exceeded = (not unlimited) and (used_cny >= quota_cny)
     return {
         "id": row["id"],
         "username": row["username"],
         "display_name": row["display_name"],
-        "role": row["role"],
+        "role": role,
         "enabled": bool(row["enabled"]),
         "created_at": row["created_at"],
         "last_login_at": row["last_login_at"],
         "today_tokens": int(row["today_tokens"] or 0),
+        "quota_cny": quota_cny,
+        "used_cny": used_cny,
+        "remaining_cny": remaining_cny,
+        "unlimited": unlimited,
+        "exceeded": exceeded,
+        "quota_reset_at": row["quota_reset_at"],
+        "total_calls": int(row["total_calls"] or 0),
+        "total_tokens": int(row["total_tokens"] or 0),
+        "today_cost_cny": round(float(row["today_cost_cny"] or 0.0), 6),
+        "lifetime_cost_cny": round(float(row["lifetime_cost_cny"] or 0.0), 6),
+        "has_own_api_key": bool(row["own_key_count"] or 0),
     }
+
+
+def _query_managed_users(
+    conn: sqlite3.Connection,
+    today: str,
+    target_user_id: str | None = None,
+) -> list[sqlite3.Row]:
+    where_clause = "WHERE u.id = ?" if target_user_id else ""
+    params: tuple = (today, today, target_user_id) if target_user_id else (today, today)
+    return conn.execute(
+        f"""
+        SELECT u.id, u.username, u.display_name, u.role, u.enabled,
+               u.quota_cny, u.used_cny, u.quota_reset_at,
+               u.created_at, u.last_login_at,
+               COALESCE(t.today_tokens, 0) AS today_tokens,
+               COALESCE(ul.total_calls, 0) AS total_calls,
+               COALESCE(ul.total_tokens, 0) AS total_tokens,
+               COALESCE(ul.lifetime_cost_cny, 0.0) AS lifetime_cost_cny,
+               COALESCE(ul_today.today_cost_cny, 0.0) AS today_cost_cny,
+               COALESCE(pk.own_key_count, 0) AS own_key_count
+        FROM users u
+        LEFT JOIN (
+            SELECT user_id, SUM(input_tokens + output_tokens) AS today_tokens
+            FROM token_usage_daily
+            WHERE date_cst = ?
+            GROUP BY user_id
+        ) t ON t.user_id = u.id
+        LEFT JOIN (
+            SELECT user_id,
+                   COUNT(*) AS total_calls,
+                   SUM(tokens) AS total_tokens,
+                   SUM(cost_cny) AS lifetime_cost_cny
+            FROM usage_log
+            GROUP BY user_id
+        ) ul ON ul.user_id = u.id
+        LEFT JOIN (
+            SELECT user_id, SUM(cost_cny) AS today_cost_cny
+            FROM usage_log
+            WHERE SUBSTR(created_at, 1, 10) = ?
+            GROUP BY user_id
+        ) ul_today ON ul_today.user_id = u.id
+        LEFT JOIN (
+            SELECT user_id, COUNT(*) AS own_key_count
+            FROM llm_providers
+            WHERE enabled = 1 AND api_key_enc != ''
+            GROUP BY user_id
+        ) pk ON pk.user_id = u.id
+        {where_clause}
+        ORDER BY u.created_at ASC
+        """,
+        params,
+    ).fetchall()
 
 
 def _touch_last_login(user_id: str) -> None:
@@ -257,10 +329,10 @@ async def register(body: RegisterRequest, request: Request) -> dict:
                 """
                 INSERT INTO users
                 (id, username, display_name, password_hash, role, enabled,
-                 created_at, updated_at, last_login_at)
-                VALUES (?, ?, ?, ?, 'user', 1, ?, ?, ?)
+                 quota_cny, used_cny, created_at, updated_at, last_login_at)
+                VALUES (?, ?, ?, ?, 'user', 1, ?, 0.0, ?, ?, ?)
                 """,
-                (uid, username, display_name, pw_hash, now_iso, now_iso, now_iso),
+                (uid, username, display_name, pw_hash, DEFAULT_USER_QUOTA_CNY, now_iso, now_iso, now_iso),
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(
@@ -409,22 +481,7 @@ async def delete_invite(
 async def list_users(_admin: dict = Depends(require_admin)) -> dict:
     today = config.now_cst().strftime("%Y-%m-%d")
     with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT u.id, u.username, u.display_name, u.role, u.enabled,
-                   u.created_at, u.last_login_at,
-                   COALESCE(t.today_tokens, 0) AS today_tokens
-            FROM users u
-            LEFT JOIN (
-                SELECT user_id, SUM(input_tokens + output_tokens) AS today_tokens
-                FROM token_usage_daily
-                WHERE date_cst = ?
-                GROUP BY user_id
-            ) t ON t.user_id = u.id
-            ORDER BY u.created_at ASC
-            """,
-            (today,),
-        ).fetchall()
+        rows = _query_managed_users(conn, today)
     return {"users": [_serialize_managed_user(row) for row in rows]}
 
 
@@ -441,7 +498,7 @@ async def update_user(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="用户不存在",
         ) from exc
-    if not body.enabled and (
+    if body.enabled is False and (
         uid == admin["user_id"] or uid == config.DEFAULT_ADMIN_USER_ID
     ):
         raise HTTPException(
@@ -450,32 +507,128 @@ async def update_user(
         )
 
     today = config.now_cst().strftime("%Y-%m-%d")
+    now_iso = config.now_cst_iso()
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT id, role, enabled, quota_cny, used_cny, quota_reset_at FROM users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="用户不存在",
+            )
+
+        next_enabled = int(existing["enabled"]) if body.enabled is None else (1 if body.enabled else 0)
+        next_quota = existing["quota_cny"]
+        if existing["role"] == "admin":
+            next_quota = None
+        elif body.unlimited_quota is True:
+            next_quota = None
+        elif body.quota_cny is not None:
+            next_quota = round(float(body.quota_cny), 4)
+        elif body.unlimited_quota is False and next_quota is None:
+            next_quota = DEFAULT_USER_QUOTA_CNY
+
+        next_used = 0.0 if body.reset_usage else float(existing["used_cny"] or 0.0)
+        next_reset_at = now_iso if body.reset_usage else existing["quota_reset_at"]
+
+        conn.execute(
+            """
+            UPDATE users
+            SET enabled = ?, quota_cny = ?, used_cny = ?, quota_reset_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (next_enabled, next_quota, next_used, next_reset_at, now_iso, uid),
+        )
+        rows = _query_managed_users(conn, today, target_user_id=uid)
+    if body.enabled is False:
+        await disconnect_active_session(user_id=uid)
+    return _serialize_managed_user(rows[0])
+
+
+@router.post("/users/{target_user_id}/reset-usage")
+async def reset_user_usage(
+    target_user_id: str,
+    _admin: dict = Depends(require_admin),
+) -> dict:
+    try:
+        uid = config.validate_user_id(target_user_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="用户不存在",
+        ) from exc
+
+    today = config.now_cst().strftime("%Y-%m-%d")
+    now_iso = config.now_cst_iso()
     with get_conn() as conn:
         cur = conn.execute(
-            "UPDATE users SET enabled = ?, updated_at = ? WHERE id = ?",
-            (1 if body.enabled else 0, config.now_cst_iso(), uid),
+            "UPDATE users SET used_cny = 0.0, quota_reset_at = ?, updated_at = ? WHERE id = ?",
+            (now_iso, now_iso, uid),
         )
         if cur.rowcount == 0:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="用户不存在",
             )
-        row = conn.execute(
+        rows = _query_managed_users(conn, today, target_user_id=uid)
+    return _serialize_managed_user(rows[0])
+
+
+@router.get("/users/{target_user_id}/usage")
+async def get_user_usage_logs(
+    target_user_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    _admin: dict = Depends(require_admin),
+) -> dict:
+    try:
+        uid = config.validate_user_id(target_user_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="用户不存在",
+        ) from exc
+    with get_conn() as conn:
+        user_exists = conn.execute("SELECT id FROM users WHERE id = ?", (uid,)).fetchone()
+        if not user_exists:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="用户不存在",
+            )
+        rows = conn.execute(
             """
-            SELECT u.id, u.username, u.display_name, u.role, u.enabled,
-                   u.created_at, u.last_login_at,
-                   COALESCE(t.today_tokens, 0) AS today_tokens
-            FROM users u
-            LEFT JOIN (
-                SELECT user_id, SUM(input_tokens + output_tokens) AS today_tokens
-                FROM token_usage_daily
-                WHERE date_cst = ?
-                GROUP BY user_id
-            ) t ON t.user_id = u.id
-            WHERE u.id = ?
+            SELECT id, user_id, provider_id, is_shared, model, pricing_tier, fallback_used,
+                   is_peak, prompt_tokens, prompt_cache_hit_tokens, completion_tokens,
+                   tokens, cost_usd, cost_cny, created_at
+            FROM usage_log
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
             """,
-            (today, uid),
-        ).fetchone()
-    if not body.enabled:
-        await disconnect_active_session(user_id=uid)
-    return _serialize_managed_user(row)
+            (uid, limit),
+        ).fetchall()
+    return {
+        "user_id": uid,
+        "quota": get_user_quota_status(user_id=uid),
+        "logs": [
+            {
+                "id": r["id"],
+                "user_id": r["user_id"],
+                "provider_id": r["provider_id"],
+                "is_shared": bool(r["is_shared"]),
+                "model": r["model"],
+                "pricing_tier": r["pricing_tier"],
+                "fallback_used": bool(r["fallback_used"]),
+                "is_peak": bool(r["is_peak"]),
+                "prompt_tokens": int(r["prompt_tokens"] or 0),
+                "prompt_cache_hit_tokens": int(r["prompt_cache_hit_tokens"] or 0),
+                "completion_tokens": int(r["completion_tokens"] or 0),
+                "tokens": int(r["tokens"] or 0),
+                "cost_usd": round(float(r["cost_usd"] or 0.0), 8),
+                "cost_cny": round(float(r["cost_cny"] or 0.0), 6),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ],
+    }

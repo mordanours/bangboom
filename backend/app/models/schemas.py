@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 ProtocolType = Literal["openai", "anthropic", "ollama"]
 SearchProviderType = Literal["auto", "deepseek", "zhipu", "bocha", "tavily", "searxng"]
+ShareModeType = Literal["none", "all", "selected"]
 
 
 class LoginRequest(BaseModel):
@@ -27,7 +28,10 @@ class InviteCreateRequest(BaseModel):
 
 
 class UserUpdateRequest(BaseModel):
-    enabled: bool
+    enabled: bool | None = None
+    quota_cny: float | None = Field(default=None, ge=0.0, le=100_000.0)
+    unlimited_quota: bool | None = None
+    reset_usage: bool = False
 
 
 class ChangePasswordRequest(BaseModel):
@@ -45,6 +49,8 @@ class ProviderCreateRequest(BaseModel):
     is_default: bool = False
     enabled: bool = True
     supports_vision: bool | None = None
+    share_mode: ShareModeType = "none"
+    shared_user_ids: list[str] = Field(default_factory=list)
 
 
 class ProviderUpdateRequest(BaseModel):
@@ -58,11 +64,11 @@ class ProviderUpdateRequest(BaseModel):
     is_default: bool | None = None
     enabled: bool | None = None
     supports_vision: bool | None = None
+    share_mode: ShareModeType | None = None
+    shared_user_ids: list[str] | None = None
 
 
 class SettingsUpdateRequest(BaseModel):
-    daily_token_cap: int | None = Field(default=None, ge=1000, le=50_000_000)
-    max_tool_steps: int | None = Field(default=None, ge=1, le=20)
     search_provider: SearchProviderType | None = None
     search_api_key: str | None = None
     clear_search_api_key: bool = False

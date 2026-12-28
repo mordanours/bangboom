@@ -1,6 +1,7 @@
-import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
+  Coins,
   Copy,
   Database,
   Download,
@@ -12,8 +13,10 @@ import {
   LogOut,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Send,
+  Share2,
   Shield,
   Ticket,
   Trash2,
@@ -37,6 +40,8 @@ import type {
   ProviderTestResult,
   SearchProviderType,
   SettingsResponse,
+  ShareModeType,
+  UsageLogItem,
   VaultCredentialItem,
 } from "../lib/types";
 
@@ -152,10 +157,14 @@ const MEMORY_DOC_TABS: {
 
 function ProviderCard({
   provider,
+  isAdmin,
+  shareableUsers,
   onSaved,
   onDeleted,
 }: {
   provider: LLMProviderItem;
+  isAdmin: boolean;
+  shareableUsers: ManagedUserItem[];
   onSaved: () => Promise<void>;
   onDeleted: () => Promise<void>;
 }) {
@@ -164,9 +173,22 @@ function ProviderCard({
   const [apiKey, setApiKey] = useState("");
   const [fastModel, setFastModel] = useState(provider.fast_model);
   const [strongModel, setStrongModel] = useState(provider.strong_model);
+  const [shareMode, setShareMode] = useState<ShareModeType>(provider.share_mode || "none");
+  const [sharedUserIds, setSharedUserIds] = useState<string[]>(provider.shared_user_ids || []);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testRes, setTestRes] = useState<ProviderTestResult | null>(null);
+
+  useEffect(() => {
+    setShareMode(provider.share_mode || "none");
+    setSharedUserIds(provider.shared_user_ids || []);
+  }, [provider.share_mode, provider.shared_user_ids]);
+
+  const toggleSharedUser = (uid: string) => {
+    setSharedUserIds((prev) =>
+      prev.includes(uid) ? prev.filter((item) => item !== uid) : [...prev, uid]
+    );
+  };
 
   const save = async (makeDefault?: boolean) => {
     setSaving(true);
@@ -178,6 +200,12 @@ function ProviderCard({
         fast_model: fastModel,
         strong_model: strongModel,
         ...(makeDefault ? { is_default: true } : {}),
+        ...(isAdmin
+          ? {
+              share_mode: shareMode,
+              shared_user_ids: shareMode === "selected" ? sharedUserIds : [],
+            }
+          : {}),
       });
       setApiKey("");
       await onSaved();
@@ -215,6 +243,16 @@ function ProviderCard({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           {provider.is_default && <span className="badge-new">DEFAULT</span>}
+          {isAdmin && shareMode !== "none" && (
+            <span className="inline-flex items-center gap-1 font-mono-label text-[10px] px-2 h-[20px] rounded-[4px] bg-[#141413] text-[#faf9f5]">
+              <Share2 className="w-2.5 h-2.5" />
+              <span>
+                {shareMode === "all"
+                  ? "SHARED · ALL"
+                  : `SHARED · ${sharedUserIds.length} USERS`}
+              </span>
+            </span>
+          )}
           <span className="text-[16px] font-bold text-[#141413] truncate">{provider.name}</span>
           <span className="code-chip">{PROTOCOL_LABEL[provider.protocol]}</span>
         </div>
@@ -272,6 +310,65 @@ function ProviderCard({
         />
       </div>
 
+      {isAdmin && (
+        <div className="rounded-[10px] bg-[#faf9f5] border border-[#dedcd1] px-3.5 py-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-mono-label text-[10.5px] text-[#5e5d59]">
+              <Share2 className="w-3 h-3 text-[#141413]" />
+              <span>API 共享设置（管理员）</span>
+            </span>
+            <select
+              value={shareMode}
+              onChange={(e) => setShareMode(e.target.value as ShareModeType)}
+              className="h-[30px] px-2.5 text-[12px] rounded-[6px] bg-[#f5f4ed] border border-[#dedcd1] text-[#141413]"
+            >
+              <option value="none">不共享（仅自己使用）</option>
+              <option value="all">共享给所有 / 新用户</option>
+              <option value="selected">共享给指定用户</option>
+            </select>
+          </div>
+          {shareMode === "selected" && (
+            <div className="pt-1">
+              {shareableUsers.length === 0 ? (
+                <div className="text-[12px] text-[#87867f]">
+                  暂无普通成员，生成邀请码让朋友注册后可在此勾选。
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {shareableUsers.map((u) => {
+                    const checked = sharedUserIds.includes(u.id);
+                    return (
+                      <label
+                        key={u.id}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] border cursor-pointer transition-colors ${
+                          checked
+                            ? "bg-[#141413] text-[#faf9f5] border-[#141413]"
+                            : "bg-[#f5f4ed] text-[#141413] border-[#dedcd1]"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleSharedUser(u.id)}
+                          className="sr-only"
+                        />
+                        <span>{u.display_name || u.username}</span>
+                        <span className={`font-mono text-[10.5px] ${checked ? "opacity-75" : "text-[#87867f]"}`}>
+                          @{u.username}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="text-[11.5px] text-[#87867f]">
+            被共享成员无自有配置时自动使用此 API 并受各自额度限制；密钥仅在服务端调用，绝不下发前端；成员自有配置优先。
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-2">
         <input
           type="password"
@@ -326,10 +423,6 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
   const isAdmin = currentUser?.role === "admin";
   const selfUserId = currentUser?.user_id || currentUser?.id || "";
 
-  const [dailyCap, setDailyCap] = useState(500000);
-  const [maxSteps, setMaxSteps] = useState(8);
-  const [savingBudget, setSavingBudget] = useState(false);
-  const [budgetError, setBudgetError] = useState<string | null>(null);
   const [sftSaving, setSftSaving] = useState(false);
   const [sftExporting, setSftExporting] = useState<"openai" | "sharegpt" | null>(null);
   const [sftOnlyTools, setSftOnlyTools] = useState(false);
@@ -434,6 +527,12 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
   const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
   const [busyInviteId, setBusyInviteId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [editingQuotaUserId, setEditingQuotaUserId] = useState<string | null>(null);
+  const [quotaDraftValue, setQuotaDraftValue] = useState("3.00");
+  const [quotaDraftUnlimited, setQuotaDraftUnlimited] = useState(false);
+  const [expandedUsageUserId, setExpandedUsageUserId] = useState<string | null>(null);
+  const [usageLogsByUser, setUsageLogsByUser] = useState<Record<string, UsageLogItem[]>>({});
+  const [loadingUsageUserId, setLoadingUsageUserId] = useState<string | null>(null);
 
   const loadAdminData = useCallback(async () => {
     if (!isAdmin) return;
@@ -515,8 +614,6 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
 
   useEffect(() => {
     if (!settings) return;
-    setDailyCap(settings.daily_token_cap);
-    setMaxSteps(settings.max_tool_steps);
     setSearchProvider(settings.search_provider);
     setSearxngUrl(settings.searxng_base_url);
     setFeishuWebhook(settings.feishu_webhook_url);
@@ -534,43 +631,6 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
       </div>
     );
   }
-
-  const pct = Math.min(
-    100,
-    Math.round((settings.today_usage.total_tokens / Math.max(1, settings.today_usage.daily_token_cap)) * 100)
-  );
-
-  const capReached =
-    settings.today_usage.total_tokens >= settings.today_usage.daily_token_cap;
-
-  const saveBudget = async (overrideCap?: number) => {
-    const nextCap = Math.round(overrideCap ?? dailyCap);
-    const nextSteps = Math.round(maxSteps);
-    if (!Number.isFinite(nextCap) || nextCap < 1000 || nextCap > 50_000_000) {
-      setBudgetError("每日 Token 上限需在 1,000 ~ 50,000,000 之间");
-      return;
-    }
-    if (!Number.isFinite(nextSteps) || nextSteps < 1 || nextSteps > 20) {
-      setBudgetError("单次最大工具步数需在 1 ~ 20 之间");
-      return;
-    }
-    setSavingBudget(true);
-    setBudgetError(null);
-    try {
-      await api.updateSettings({
-        daily_token_cap: nextCap,
-        max_tool_steps: nextSteps,
-      });
-      if (overrideCap !== undefined) setDailyCap(nextCap);
-      await onRefresh();
-      setStatusMsg(`每日预算已更新为 ${nextCap.toLocaleString()} Tokens`);
-      setTimeout(() => setStatusMsg(null), 2500);
-    } catch (err) {
-      setBudgetError(err instanceof Error ? err.message : "保存预算设置失败");
-    } finally {
-      setSavingBudget(false);
-    }
-  };
 
   const toggleSftSetting = async (patch: {
     sft_logging_enabled?: boolean;
@@ -616,8 +676,6 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
   const saveGeneral = async () => {
     try {
       await api.updateSettings({
-        daily_token_cap: dailyCap,
-        max_tool_steps: maxSteps,
         search_provider: searchProvider,
         ...(searchKey.trim() ? { search_api_key: searchKey.trim() } : {}),
         searxng_base_url: searxngUrl,
@@ -628,7 +686,6 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
       setSearchKey("");
       setFeishuSecret("");
       setBarkUrl("");
-      setBudgetError(null);
       await onRefresh();
       setStatusMsg("系统设置已保存");
       setTimeout(() => setStatusMsg(null), 2500);
@@ -752,6 +809,83 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
       setAdminError(err instanceof Error ? err.message : "更新用户状态失败");
     } finally {
       setBusyUserId(null);
+    }
+  };
+
+  const openQuotaEditor = (user: ManagedUserItem) => {
+    if (editingQuotaUserId === user.id) {
+      setEditingQuotaUserId(null);
+      return;
+    }
+    setEditingQuotaUserId(user.id);
+    setQuotaDraftUnlimited(user.unlimited);
+    setQuotaDraftValue(user.quota_cny !== null ? user.quota_cny.toFixed(2) : "3.00");
+  };
+
+  const handleSaveUserQuota = async (user: ManagedUserItem) => {
+    setBusyUserId(user.id);
+    setAdminError(null);
+    setAdminNotice(null);
+    try {
+      if (quotaDraftUnlimited) {
+        await api.updateUser(user.id, { unlimited_quota: true });
+      } else {
+        const parsed = Number(quotaDraftValue);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100000) {
+          setAdminError("请输入有效的额度金额（0 ~ 100000 元）");
+          return;
+        }
+        await api.updateUser(user.id, { quota_cny: parsed, unlimited_quota: false });
+      }
+      setEditingQuotaUserId(null);
+      await loadAdminData();
+      setAdminNotice(
+        quotaDraftUnlimited
+          ? `已将 ${user.username} 设为不限额`
+          : `已将 ${user.username} 额度调整为 ¥${Number(quotaDraftValue).toFixed(2)}`
+      );
+      setTimeout(() => setAdminNotice(null), 2500);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "调整用户额度失败");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleResetUserUsage = async (user: ManagedUserItem) => {
+    if (!confirm(`确认重置成员「${user.username}」的已用额度（当前已用 ¥${(user.used_cny || 0).toFixed(4)}）？历史用量日志仍会保留。`)) {
+      return;
+    }
+    setBusyUserId(user.id);
+    setAdminError(null);
+    setAdminNotice(null);
+    try {
+      await api.resetUserUsage(user.id);
+      await loadAdminData();
+      setAdminNotice(`已重置 ${user.username} 的已用额度`);
+      setTimeout(() => setAdminNotice(null), 2500);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "重置已用额度失败");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleToggleUserUsageLogs = async (user: ManagedUserItem) => {
+    if (expandedUsageUserId === user.id) {
+      setExpandedUsageUserId(null);
+      return;
+    }
+    setExpandedUsageUserId(user.id);
+    setLoadingUsageUserId(user.id);
+    setAdminError(null);
+    try {
+      const res = await api.getUserUsage(user.id, 30);
+      setUsageLogsByUser((prev) => ({ ...prev, [user.id]: res.logs || [] }));
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "加载用户用量明细失败");
+    } finally {
+      setLoadingUsageUserId(null);
     }
   };
 
@@ -1071,111 +1205,112 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
           </div>
         )}
 
-        {/* Daily Token Guardrail */}
-        <section className="rounded-[16px] bg-[#f5f4ed] border border-[#dedcd1] p-6 space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-mono-label text-[11px] text-[#141413]">
-              DAILY BUDGET · {settings.today_usage.date_cst}
-            </span>
-            <span className="font-mono text-[12px] text-[#5e5d59]">
-              {settings.today_usage.total_tokens.toLocaleString()} /{" "}
-              {settings.today_usage.daily_token_cap.toLocaleString()} TOKENS
-            </span>
-          </div>
-          <div className="h-[4px] bg-[#e8e6dc] overflow-hidden">
-            <div className="h-full bg-[#141413] transition-all" style={{ width: `${pct}%` }} />
-          </div>
-          {capReached && (
-            <div className="rounded-[8px] bg-[#e8e6dc] border border-[#c2c0b6] px-3.5 py-2 text-[12.5px] text-[#141413]">
-              今日已触及 Token 上限（{settings.today_usage.total_tokens.toLocaleString()} /{" "}
-              {settings.today_usage.daily_token_cap.toLocaleString()}），AI 生成已暂停。可将上限调高到{" "}
-              {settings.today_usage.total_tokens.toLocaleString()} 以上并点击「保存预算」。
+        {/* User API Quota & Shared Provider Status */}
+        {settings.quota && (
+          <section className="rounded-[16px] bg-[#f5f4ed] border border-[#dedcd1] p-6 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Coins className="w-3.5 h-3.5 text-[#141413]" />
+                <span className="font-mono-label text-[11px] text-[#141413]">
+                  API QUOTA · 共享额度与用量
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {settings.quota.unlimited ? (
+                  <span className="badge-new">UNLIMITED</span>
+                ) : settings.quota.exceeded ? (
+                  <span className="font-mono-label text-[10px] px-2 h-[20px] inline-flex items-center rounded-[4px] bg-[#141413] text-[#faf9f5]">
+                    QUOTA EXHAUSTED
+                  </span>
+                ) : (
+                  <span className="font-mono text-[12px] text-[#5e5d59]">
+                    剩余 ¥{(settings.quota.remaining_cny ?? 0).toFixed(4)} / ¥
+                    {(settings.quota.quota_cny ?? 0).toFixed(2)}
+                  </span>
+                )}
+              </div>
             </div>
-          )}
-          {budgetError && (
-            <div className="rounded-[8px] bg-[#e8e6dc] border border-[#c2c0b6] px-3.5 py-2 text-[12.5px] text-[#141413]">
-              {budgetError}
-            </div>
-          )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-            <div>
-              <label className="font-mono-label text-[10px] text-[#87867f] block mb-1">
-                DAILY TOKEN CAP（1,000 ~ 50,000,000）
-              </label>
-              <input
-                type="number"
-                min={1000}
-                max={50000000}
-                step={50000}
-                value={Number.isFinite(dailyCap) ? dailyCap : ""}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setDailyCap(val === "" ? 0 : Number(val));
-                  setBudgetError(null);
-                }}
-                className="w-full h-[34px] px-3 text-[13px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-              />
-            </div>
-            <div>
-              <label className="font-mono-label text-[10px] text-[#87867f] block mb-1">
-                MAX TOOL STEPS（1 ~ 20）
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                value={Number.isFinite(maxSteps) ? maxSteps : ""}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setMaxSteps(val === "" ? 1 : Number(val));
-                  setBudgetError(null);
-                }}
-                className="w-full h-[34px] px-3 text-[13px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-              />
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-mono-label text-[10px] text-[#87867f] mr-1">快捷档位</span>
-              {[
-                { label: "50 万", val: 500000 },
-                { label: "100 万", val: 1000000 },
-                { label: "200 万", val: 2000000 },
-                { label: "500 万", val: 5000000 },
-              ].map((preset) => (
-                <button
-                  key={preset.val}
-                  type="button"
-                  onClick={() => {
-                    setDailyCap(preset.val);
-                    setBudgetError(null);
-                  }}
-                  className={
-                    dailyCap === preset.val
-                      ? "nav-pill-active !h-[26px] !px-2.5 !text-[11px]"
-                      : "btn-small !h-[26px] !px-2.5 !text-[11px]"
-                  }
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              disabled={savingBudget}
-              onClick={() => saveBudget()}
-              className="btn-primary !h-[32px] !px-3.5 !text-[12.5px]"
-            >
-              {savingBudget ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Save className="w-3.5 h-3.5" />
-              )}
-              <span>保存预算</span>
-            </button>
-          </div>
-        </section>
 
+            {!settings.quota.unlimited && (
+              <>
+                <div className="h-[4px] bg-[#e8e6dc] overflow-hidden">
+                  <div
+                    className="h-full bg-[#141413] transition-all"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        settings.quota.quota_cny && settings.quota.quota_cny > 0
+                          ? (settings.quota.used_cny / settings.quota.quota_cny) * 100
+                          : settings.quota.exceeded
+                          ? 100
+                          : 0
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="rounded-[10px] bg-[#faf9f5] border border-[#dedcd1] px-3.5 py-2.5">
+                    <div className="font-mono-label text-[10px] text-[#87867f]">已用额度</div>
+                    <div className="font-mono text-[16px] font-bold text-[#141413] mt-0.5">
+                      ¥{settings.quota.used_cny.toFixed(4)}
+                    </div>
+                  </div>
+                  <div className="rounded-[10px] bg-[#faf9f5] border border-[#dedcd1] px-3.5 py-2.5">
+                    <div className="font-mono-label text-[10px] text-[#87867f]">剩余额度</div>
+                    <div className="font-mono text-[16px] font-bold text-[#141413] mt-0.5">
+                      ¥{(settings.quota.remaining_cny ?? 0).toFixed(4)}
+                    </div>
+                  </div>
+                  <div className="rounded-[10px] bg-[#faf9f5] border border-[#dedcd1] px-3.5 py-2.5">
+                    <div className="font-mono-label text-[10px] text-[#87867f]">总额度</div>
+                    <div className="font-mono text-[16px] font-bold text-[#141413] mt-0.5">
+                      ¥{(settings.quota.quota_cny ?? 0).toFixed(2)}
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#5e5d59]">
+              <span>
+                {settings.quota.unlimited
+                  ? "管理员 / 不限额账户 · 仅统计用量，不拦截调用。"
+                  : "按 DeepSeek 官方峰谷价（工作日 9-12 / 14-18 高峰，其余半价）折算人民币计费。"}
+              </span>
+              <span className="font-mono text-[11.5px] text-[#87867f]">
+                今日 ¥{settings.quota.today_cost_cny.toFixed(4)} · 累计{" "}
+                {settings.quota.total_calls} 次 / {settings.quota.total_tokens.toLocaleString()} tok
+              </span>
+            </div>
+
+            {settings.quota.exceeded && (
+              <div className="rounded-[8px] bg-[#e8e6dc] border border-[#c2c0b6] border-l-2 border-l-[#141413] px-3.5 py-2 text-[12.5px] text-[#141413]">
+                共享 API 额度已用完，请联系管理员调整额度或重置已用；你也可以在下方配置自己的 API Key（自有配置优先，不消耗共享额度）。
+              </div>
+            )}
+
+            {settings.shared_provider?.available && (
+              <div className="rounded-[10px] bg-[#faf9f5] border border-[#dedcd1] px-3.5 py-2.5 text-[12.5px] text-[#141413] flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="font-semibold">
+                    {settings.shared_provider.using_shared
+                      ? "当前正在使用管理员共享 API："
+                      : "管理员已共享 API（当前优先使用你的自有配置）："}
+                  </span>
+                  <span>{settings.shared_provider.name}</span>
+                  {settings.shared_provider.strong_model && (
+                    <span className="font-mono text-[11.5px] text-[#5e5d59] ml-1.5">
+                      ({settings.shared_provider.fast_model} / {settings.shared_provider.strong_model})
+                    </span>
+                  )}
+                </div>
+                <span className="font-mono-label text-[10px] px-2 h-[20px] inline-flex items-center rounded-[4px] bg-[#e8e6dc] border border-[#c2c0b6] text-[#5e5d59]">
+                  {settings.shared_provider.using_shared ? "SHARED ACTIVE" : "OWN KEY PRIORITY"}
+                </span>
+              </div>
+            )}
+          </section>
+        )}
         {/* BYOK Providers */}
         <section className="space-y-4">
           <div className="pb-2.5 border-b border-[#dedcd1] flex items-center justify-between">
@@ -1260,7 +1395,14 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
 
           <div className="space-y-4">
             {settings.providers.map((p) => (
-              <ProviderCard key={p.id} provider={p} onSaved={onRefresh} onDeleted={onRefresh} />
+              <ProviderCard
+                key={p.id}
+                provider={p}
+                isAdmin={isAdmin}
+                shareableUsers={managedUsers.filter((u) => u.role !== "admin")}
+                onSaved={onRefresh}
+                onDeleted={onRefresh}
+              />
             ))}
           </div>
         </section>
@@ -2609,78 +2751,267 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
               {/* Registered Users */}
               <div className="space-y-2.5 pt-3 border-t border-[#dedcd1]">
                 <div className="font-mono-label text-[11px] text-[#5e5d59]">
-                  {String(managedUsers.length).padStart(2, "0")} REGISTERED USERS
+                  {String(managedUsers.length).padStart(2, "0")} REGISTERED USERS · 用量与额度管理
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full border-collapse text-left">
                     <thead>
                       <tr className="border-b border-[#dedcd1]">
                         <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal">
-                          USERNAME
+                          USER
                         </th>
                         <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal">
-                          DISPLAY NAME
-                        </th>
-                        <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal">
-                          ROLE
+                          API
                         </th>
                         <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal text-right">
-                          TODAY TOKENS
+                          USAGE
+                        </th>
+                        <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal text-right">
+                          QUOTA (CNY)
                         </th>
                         <th className="py-2 text-right font-mono-label text-[10px] text-[#87867f] font-normal">
-                          STATUS
+                          ACTIONS
                         </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#dedcd1]">
                       {managedUsers.map((u) => {
                         const isProtected = u.id === "usr_admin" || u.id === selfUserId;
+                        const isEditingQuota = editingQuotaUserId === u.id;
+                        const isExpandedLogs = expandedUsageUserId === u.id;
+                        const userLogs = usageLogsByUser[u.id] || [];
                         return (
-                          <tr key={u.id} className="text-[13px] text-[#141413]">
-                            <td
-                              className="py-2.5 pr-3 font-mono text-[12.5px] whitespace-nowrap"
-                              title={
-                                u.last_login_at
-                                  ? `上次登录：${u.last_login_at.replace("T", " ").slice(0, 16)}`
-                                  : "尚未登录"
-                              }
-                            >
-                              {u.username}
-                            </td>
-                            <td className="py-2.5 pr-3 text-[#5e5d59] whitespace-nowrap">
-                              {u.display_name || "—"}
-                            </td>
-                            <td className="py-2.5 pr-3 whitespace-nowrap">
-                              <span
-                                className={
-                                  u.role === "admin"
-                                    ? "badge-new !h-[18px] !px-1.5 !text-[10px]"
-                                    : "font-mono-label text-[10px] px-1.5 h-[18px] inline-flex items-center rounded-[4px] bg-[#e8e6dc] border border-[#c2c0b6] text-[#5e5d59]"
+                          <Fragment key={u.id}>
+                            <tr className="text-[13px] text-[#141413]">
+                              <td
+                                className="py-2.5 pr-3 whitespace-nowrap"
+                                title={
+                                  u.last_login_at
+                                    ? `上次登录：${u.last_login_at.replace("T", " ").slice(0, 16)}`
+                                    : "尚未登录"
                                 }
                               >
-                                {u.role === "admin" ? "ADMIN" : "USER"}
-                              </span>
-                            </td>
-                            <td className="py-2.5 pr-3 font-mono text-[12px] text-[#5e5d59] text-right whitespace-nowrap">
-                              {(u.today_tokens || 0).toLocaleString()}
-                            </td>
-                            <td className="py-2.5 text-right whitespace-nowrap">
-                              <button
-                                type="button"
-                                disabled={isProtected || busyUserId === u.id}
-                                onClick={() => void handleToggleUserEnabled(u)}
-                                title={isProtected ? "无法停用当前管理员账户" : undefined}
-                                className={`${
-                                  u.enabled ? "btn-small" : "btn-small-dark"
-                                } !h-[26px] !px-2.5 !text-[11.5px] disabled:opacity-45 disabled:cursor-not-allowed`}
-                              >
-                                {busyUserId === u.id ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : null}
-                                <span>{u.enabled ? "启用中" : "已停用"}</span>
-                              </button>
-                            </td>
-                          </tr>
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono text-[12.5px] font-medium">
+                                    {u.username}
+                                  </span>
+                                  <span
+                                    className={
+                                      u.role === "admin"
+                                        ? "badge-new !h-[18px] !px-1.5 !text-[10px]"
+                                        : "font-mono-label text-[10px] px-1.5 h-[18px] inline-flex items-center rounded-[4px] bg-[#e8e6dc] border border-[#c2c0b6] text-[#5e5d59]"
+                                    }
+                                  >
+                                    {u.role === "admin" ? "ADMIN" : "USER"}
+                                  </span>
+                                </div>
+                                {u.display_name && u.display_name !== u.username && (
+                                  <div className="text-[11.5px] text-[#87867f]">
+                                    {u.display_name}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 pr-3 whitespace-nowrap">
+                                <span className="font-mono-label text-[10px] px-1.5 h-[18px] inline-flex items-center rounded-[4px] bg-[#faf9f5] border border-[#dedcd1] text-[#5e5d59]">
+                                  {u.has_own_api_key ? "自有 KEY" : "共享 / 未配"}
+                                </span>
+                              </td>
+                              <td className="py-2.5 pr-3 font-mono text-[11.5px] text-[#5e5d59] text-right whitespace-nowrap">
+                                <div>今日 {(u.today_tokens || 0).toLocaleString()} tok</div>
+                                <div className="text-[10.5px] text-[#87867f]">
+                                  累计 {u.total_calls || 0} 次 · {(u.total_tokens || 0).toLocaleString()} tok
+                                </div>
+                              </td>
+                              <td className="py-2.5 pr-3 font-mono text-[12px] text-right whitespace-nowrap">
+                                {u.unlimited ? (
+                                  <div>
+                                    <span className="text-[#141413]">不限额</span>
+                                    <div className="text-[10.5px] text-[#87867f]">
+                                      累计 ¥{(u.lifetime_cost_cny || 0).toFixed(4)}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <div className="text-[#141413]">
+                                      ¥{(u.used_cny || 0).toFixed(4)} / ¥
+                                      {(u.quota_cny ?? 0).toFixed(2)}
+                                    </div>
+                                    <div className="text-[10.5px] text-[#87867f]">
+                                      {u.exceeded ? (
+                                        <span className="text-[#141413] font-semibold">已用完</span>
+                                      ) : (
+                                        `剩余 ¥${(u.remaining_cny ?? 0).toFixed(4)}`
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  {u.role !== "admin" && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={busyUserId === u.id}
+                                        onClick={() => openQuotaEditor(u)}
+                                        className="btn-small !h-[26px] !px-2 !text-[11px]"
+                                      >
+                                        调额
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyUserId === u.id}
+                                        onClick={() => void handleResetUserUsage(u)}
+                                        title="将已用额度清零"
+                                        className="btn-small !h-[26px] !px-2 !text-[11px]"
+                                      >
+                                        <RotateCcw className="w-3 h-3" />
+                                        <span>重置</span>
+                                      </button>
+                                    </>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleToggleUserUsageLogs(u)}
+                                    className="btn-small !h-[26px] !px-2 !text-[11px]"
+                                  >
+                                    {isExpandedLogs ? "收起" : "明细"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isProtected || busyUserId === u.id}
+                                    onClick={() => void handleToggleUserEnabled(u)}
+                                    title={isProtected ? "无法停用当前管理员账户" : undefined}
+                                    className={`${
+                                      u.enabled ? "btn-small" : "btn-small-dark"
+                                    } !h-[26px] !px-2.5 !text-[11px] disabled:opacity-45 disabled:cursor-not-allowed`}
+                                  >
+                                    {busyUserId === u.id ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : null}
+                                    <span>{u.enabled ? "启用中" : "已停用"}</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                            {isEditingQuota && (
+                              <tr key={`${u.id}-quota-edit`} className="bg-[#faf9f5]">
+                                <td colSpan={5} className="px-3 py-2.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-mono-label text-[10.5px] text-[#5e5d59]">
+                                        调整 {u.username} 额度：
+                                      </span>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={100000}
+                                        step={0.5}
+                                        disabled={quotaDraftUnlimited}
+                                        value={quotaDraftValue}
+                                        onChange={(e) => setQuotaDraftValue(e.target.value)}
+                                        className="w-[96px] h-[30px] px-2 text-[12.5px] font-mono rounded-[6px] bg-[#f5f4ed] border border-[#dedcd1] disabled:opacity-45"
+                                      />
+                                      <span className="text-[12px] text-[#5e5d59]">元</span>
+                                      {[3, 5, 10, 20].map((preset) => (
+                                        <button
+                                          key={preset}
+                                          type="button"
+                                          onClick={() => {
+                                            setQuotaDraftUnlimited(false);
+                                            setQuotaDraftValue(preset.toFixed(2));
+                                          }}
+                                          className="btn-small !h-[24px] !px-2 !text-[11px]"
+                                        >
+                                          ¥{preset}
+                                        </button>
+                                      ))}
+                                      <label className="inline-flex items-center gap-1.5 text-[12px] text-[#141413] cursor-pointer ml-1">
+                                        <input
+                                          type="checkbox"
+                                          checked={quotaDraftUnlimited}
+                                          onChange={(e) => setQuotaDraftUnlimited(e.target.checked)}
+                                          className="accent-[#141413]"
+                                        />
+                                        <span>不限额</span>
+                                      </label>
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingQuotaUserId(null)}
+                                        className="btn-small !h-[28px] !px-2.5 !text-[11.5px]"
+                                      >
+                                        取消
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyUserId === u.id}
+                                        onClick={() => void handleSaveUserQuota(u)}
+                                        className="btn-primary !h-[28px] !px-3 !text-[11.5px] !rounded-[6px]"
+                                      >
+                                        保存额度
+                                      </button>
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                            {isExpandedLogs && (
+                              <tr key={`${u.id}-logs`} className="bg-[#faf9f5]">
+                                <td colSpan={5} className="px-3 py-2.5">
+                                  {loadingUsageUserId === u.id ? (
+                                    <div className="text-[12px] text-[#87867f] font-mono">
+                                      加载用量明细中...
+                                    </div>
+                                  ) : userLogs.length === 0 ? (
+                                    <div className="text-[12px] text-[#87867f]">
+                                      暂无调用计费记录。
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-1 max-h-[200px] overflow-y-auto">
+                                      <div className="font-mono-label text-[10px] text-[#87867f] mb-1">
+                                        RECENT USAGE LOGS（最近 {userLogs.length} 条）
+                                      </div>
+                                      {userLogs.map((log) => (
+                                        <div
+                                          key={log.id}
+                                          className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-mono text-[#5e5d59] py-1 border-b border-[#e8e6dc] last:border-b-0"
+                                        >
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="text-[#87867f]">
+                                              {log.created_at.replace("T", " ").slice(0, 19)}
+                                            </span>
+                                            <span className="text-[#141413]">{log.model}</span>
+                                            <span className="px-1 rounded bg-[#e8e6dc] text-[10px]">
+                                              {log.is_peak ? "高峰" : "低谷"}·{log.pricing_tier.toUpperCase()}
+                                            </span>
+                                            {log.is_shared && (
+                                              <span className="px-1 rounded bg-[#141413] text-[#faf9f5] text-[10px]">
+                                                共享
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div>
+                                            <span>
+                                              in:{log.prompt_tokens}
+                                              {log.prompt_cache_hit_tokens > 0
+                                                ? `(hit:${log.prompt_cache_hit_tokens})`
+                                                : ""}{" "}
+                                              out:{log.completion_tokens}
+                                            </span>
+                                            <span className="ml-2 text-[#141413] font-semibold">
+                                              ¥{log.cost_cny.toFixed(6)}
+                                            </span>
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
                         );
                       })}
                       {managedUsers.length === 0 && (
