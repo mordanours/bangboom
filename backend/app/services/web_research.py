@@ -11,6 +11,7 @@ from urllib.parse import urljoin, urlparse, urlunparse
 import httpx
 from bs4 import BeautifulSoup, Tag, UnicodeDammit
 
+from app import config
 from app.db.database import get_conn, get_setting
 from app.services.security import decrypt_secret
 
@@ -874,17 +875,23 @@ def _host_matches(base_url: str, domain: str) -> bool:
     return host == domain_l or host.endswith(f".{domain_l}")
 
 
-def _load_default_llm_provider() -> dict[str, Any] | None:
-    """Return the active default enabled LLM provider with its decrypted API key."""
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
+def _load_default_llm_provider(user_id: str | None = None) -> dict[str, Any] | None:
+    """Return the active user's default enabled LLM provider with its decrypted API key."""
+    uid = _resolve_uid(user_id)
     try:
         with get_conn() as conn:
             row = conn.execute(
                 """
                 SELECT id, name, protocol, base_url, api_key_enc
                 FROM llm_providers
-                WHERE is_default = 1 AND enabled = 1
+                WHERE is_default = 1 AND enabled = 1 AND user_id = ?
                 LIMIT 1
-                """
+                """,
+                (uid,),
             ).fetchone()
         if not row:
             return None
@@ -895,18 +902,23 @@ def _load_default_llm_provider() -> dict[str, Any] | None:
         return None
 
 
-def _load_provider_key_by_host(domain: str, preferred_id: str = "") -> str:
-    """Reuse an encrypted API key saved under BYOK providers matching a vendor host."""
+def _load_provider_key_by_host(
+    domain: str,
+    preferred_id: str = "",
+    user_id: str | None = None,
+) -> str:
+    """Reuse an encrypted API key saved under the active user's BYOK providers matching a vendor host."""
+    uid = _resolve_uid(user_id)
     try:
         with get_conn() as conn:
             rows = conn.execute(
                 """
                 SELECT id, base_url, api_key_enc, is_default
                 FROM llm_providers
-                WHERE api_key_enc != ''
+                WHERE api_key_enc != '' AND user_id = ?
                 ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, is_default DESC
                 """,
-                (preferred_id,),
+                (uid, preferred_id),
             ).fetchall()
         for row in rows:
             if row["id"] == preferred_id or _host_matches(row["base_url"] or "", domain):
@@ -916,17 +928,28 @@ def _load_provider_key_by_host(domain: str, preferred_id: str = "") -> str:
     return ""
 
 
-def _load_fallback_deepseek_key() -> str:
-    """Reuse the encrypted API key saved under BYOK provider `prov_deepseek` (or any api.deepseek.com provider)."""
-    return _load_provider_key_by_host("api.deepseek.com", preferred_id="prov_deepseek")
+def _load_fallback_deepseek_key(user_id: str | None = None) -> str:
+    """Reuse the encrypted API key saved under the active user's DeepSeek BYOK provider."""
+    return _load_provider_key_by_host("api.deepseek.com", preferred_id="prov_deepseek", user_id=user_id)
 
 
-def _load_fallback_zhipu_key() -> str:
-    """Reuse the encrypted API key saved under BYOK provider `prov_zhipu` (or any open.bigmodel.cn provider)."""
-    return _load_provider_key_by_host("open.bigmodel.cn", preferred_id="prov_zhipu")
+def _load_fallback_zhipu_key(user_id: str | None = None) -> str:
+    """Reuse the encrypted API key saved under the active user's Zhipu BYOK provider."""
+    return _load_provider_key_by_host("open.bigmodel.cn", preferred_id="prov_zhipu", user_id=user_id)
 
 
 async def web_search(
+    query: str,
+    max_results: int = 5,
+    transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
+    with config.user_scope(uid):
+        return await _web_search_scoped(query, max_results=max_results, transport=transport)
+
+
+async def _web_search_scoped(
     query: str,
     max_results: int = 5,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -1003,7 +1026,7 @@ async def web_search(
             }
 
     if provider == "deepseek":
-        # In auto mode strictly reuse the active provider's own key; in manual mode prefer BYOK prov_deepseek key.
+        # In auto mode strictly reuse the active provider's own key; in manual mode prefer this user's DeepSeek key.
         ds_key = auto_matched_key if auto_mode else (_load_fallback_deepseek_key() or api_key)
         if not ds_key:
             return {

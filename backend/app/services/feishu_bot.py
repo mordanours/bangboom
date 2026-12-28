@@ -48,17 +48,23 @@ def parse_allowed_open_ids(raw: str) -> list[str]:
     return out
 
 
-def _load_feishu_bot_secrets() -> dict[str, Any]:
-    ver_tok = decrypt_secret(get_setting(FEISHU_VERIFICATION_TOKEN_KEY, "")) or (
-        os.getenv("FEISHU_VERIFICATION_TOKEN", "").strip()
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
+def _load_feishu_bot_secrets(user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
+    is_admin = uid == config.DEFAULT_ADMIN_USER_ID
+    ver_tok = decrypt_secret(get_setting(FEISHU_VERIFICATION_TOKEN_KEY, "", user_id=uid)) or (
+        os.getenv("FEISHU_VERIFICATION_TOKEN", "").strip() if is_admin else ""
     )
-    enc_key = decrypt_secret(get_setting(FEISHU_ENCRYPT_KEY_KEY, "")) or (
-        os.getenv("FEISHU_ENCRYPT_KEY", "").strip()
+    enc_key = decrypt_secret(get_setting(FEISHU_ENCRYPT_KEY_KEY, "", user_id=uid)) or (
+        os.getenv("FEISHU_ENCRYPT_KEY", "").strip() if is_admin else ""
     )
-    raw_open_ids = get_setting(FEISHU_ALLOWED_OPEN_IDS_KEY, "") or (
-        os.getenv("FEISHU_ALLOWED_OPEN_IDS", "").strip()
+    raw_open_ids = get_setting(FEISHU_ALLOWED_OPEN_IDS_KEY, "", user_id=uid) or (
+        os.getenv("FEISHU_ALLOWED_OPEN_IDS", "").strip() if is_admin else ""
     )
-    connector_id = (get_setting(FEISHU_BOT_CONNECTOR_ID_KEY, "") or "").strip()
+    connector_id = (get_setting(FEISHU_BOT_CONNECTOR_ID_KEY, "", user_id=uid) or "").strip()
     return {
         "verification_token": ver_tok.strip(),
         "encrypt_key": enc_key.strip(),
@@ -67,11 +73,17 @@ def _load_feishu_bot_secrets() -> dict[str, Any]:
     }
 
 
-def get_feishu_bot_config_masked() -> dict[str, Any]:
-    cfg = _load_feishu_bot_secrets()
+def get_feishu_bot_config_masked(user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
+    cfg = _load_feishu_bot_secrets(user_id=uid)
     ver_tok = cfg["verification_token"]
     enc_key = cfg["encrypt_key"]
     callback_base = (config.APP_PUBLIC_URL or "https://mordanours.site").strip().rstrip("/")
+    callback_path = (
+        "/api/connectors/feishu/events"
+        if uid == config.DEFAULT_ADMIN_USER_ID
+        else f"/api/connectors/feishu/{uid}/events"
+    )
     return {
         "configured": bool(ver_tok) and bool(cfg["allowed_open_ids"]),
         "has_verification_token": bool(ver_tok),
@@ -80,7 +92,7 @@ def get_feishu_bot_config_masked() -> dict[str, Any]:
         "encrypt_key_masked": mask_secret(enc_key),
         "allowed_open_ids": cfg["allowed_open_ids"],
         "connector_id": cfg["connector_id"] or None,
-        "callback_url_hint": f"{callback_base}/api/connectors/feishu/events",
+        "callback_url_hint": f"{callback_base}{callback_path}",
     }
 
 
@@ -92,16 +104,18 @@ def update_feishu_bot_config(
     clear_encrypt_key: bool = False,
     allowed_open_ids: list[str] | str | None = None,
     connector_id: str | None = ...,  # type: ignore[assignment]
+    user_id: str | None = None,
 ) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     if clear_verification_token:
-        set_setting(FEISHU_VERIFICATION_TOKEN_KEY, "")
+        set_setting(FEISHU_VERIFICATION_TOKEN_KEY, "", user_id=uid)
     elif verification_token is not None and verification_token.strip():
-        set_setting(FEISHU_VERIFICATION_TOKEN_KEY, encrypt_secret(verification_token.strip()))
+        set_setting(FEISHU_VERIFICATION_TOKEN_KEY, encrypt_secret(verification_token.strip()), user_id=uid)
 
     if clear_encrypt_key:
-        set_setting(FEISHU_ENCRYPT_KEY_KEY, "")
+        set_setting(FEISHU_ENCRYPT_KEY_KEY, "", user_id=uid)
     elif encrypt_key is not None and encrypt_key.strip():
-        set_setting(FEISHU_ENCRYPT_KEY_KEY, encrypt_secret(encrypt_key.strip()))
+        set_setting(FEISHU_ENCRYPT_KEY_KEY, encrypt_secret(encrypt_key.strip()), user_id=uid)
 
     if allowed_open_ids is not None:
         if isinstance(allowed_open_ids, list):
@@ -111,21 +125,21 @@ def update_feishu_bot_config(
         for oid in clean_ids:
             if not re.fullmatch(r"[a-zA-Z0-9_-]{4,128}", oid):
                 raise ValueError(f"open_id 格式无效: {oid}")
-        set_setting(FEISHU_ALLOWED_OPEN_IDS_KEY, ",".join(clean_ids))
+        set_setting(FEISHU_ALLOWED_OPEN_IDS_KEY, ",".join(clean_ids), user_id=uid)
 
     if connector_id is not ...:
         clean_cid = (connector_id or "").strip()
         if clean_cid:
             with get_conn() as conn:
                 row = conn.execute(
-                    "SELECT id, provider FROM connectors WHERE id = ?",
-                    (clean_cid,),
+                    "SELECT id, provider FROM connectors WHERE id = ? AND user_id = ?",
+                    (clean_cid, uid),
                 ).fetchone()
             if not row or row["provider"] != "feishu":
                 raise LookupError(f"飞书连接器不存在: {clean_cid}")
-        set_setting(FEISHU_BOT_CONNECTOR_ID_KEY, clean_cid)
+        set_setting(FEISHU_BOT_CONNECTOR_ID_KEY, clean_cid, user_id=uid)
 
-    return get_feishu_bot_config_masked()
+    return get_feishu_bot_config_masked(user_id=uid)
 
 
 def compute_lark_signature(timestamp: str, nonce: str, encrypt_key: str, raw_body: bytes) -> str:
@@ -202,8 +216,15 @@ def verify_lark_token(payload: dict[str, Any], expected_token: str) -> bool:
     return hmac.compare_digest(incoming.encode("utf-8"), expected_token.encode("utf-8"))
 
 
-def record_feishu_event_if_new(event_id: str, event_type: str = "", sender_id: str = "") -> bool:
-    """Atomically record event_id for idempotent dedup. Returns True if newly seen, False if duplicate."""
+def record_feishu_event_if_new(
+    event_id: str,
+    event_type: str = "",
+    sender_id: str = "",
+    *,
+    user_id: str | None = None,
+) -> bool:
+    """Atomically record (user_id, event_id) for idempotent dedup. Returns True if newly seen."""
+    uid = _resolve_uid(user_id)
     clean_id = (event_id or "").strip()
     if not clean_id:
         return True
@@ -211,13 +232,16 @@ def record_feishu_event_if_new(event_id: str, event_type: str = "", sender_id: s
     now_iso = now_dt.isoformat(timespec="seconds")
     cutoff_iso = (now_dt - timedelta(days=_DEDUP_RETENTION_DAYS)).isoformat(timespec="seconds")
     with get_conn() as conn:
-        conn.execute("DELETE FROM feishu_event_dedup WHERE created_at < ?", (cutoff_iso,))
+        conn.execute(
+            "DELETE FROM feishu_event_dedup WHERE user_id = ? AND created_at < ?",
+            (uid, cutoff_iso),
+        )
         cur = conn.execute(
             """
-            INSERT OR IGNORE INTO feishu_event_dedup (event_id, event_type, sender_id, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT OR IGNORE INTO feishu_event_dedup (user_id, event_id, event_type, sender_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (clean_id[:160], event_type[:80], sender_id[:128], now_iso),
+            (uid, clean_id[:160], event_type[:80], sender_id[:128], now_iso),
         )
         return cur.rowcount == 1
 
@@ -265,22 +289,24 @@ def extract_feishu_text_message(event_body: dict[str, Any]) -> str:
     return _MENTION_PREFIX_RE.sub(" ", text).strip()
 
 
-def _resolve_reply_connector_id(preferred_id: str = "") -> str | None:
+def _resolve_reply_connector_id(preferred_id: str = "", *, user_id: str | None = None) -> str | None:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         if preferred_id:
             row = conn.execute(
-                "SELECT id FROM connectors WHERE id = ? AND provider = 'feishu' AND status != 'revoked'",
-                (preferred_id,),
+                "SELECT id FROM connectors WHERE id = ? AND user_id = ? AND provider = 'feishu' AND status != 'revoked'",
+                (preferred_id, uid),
             ).fetchone()
             if row:
                 return str(row["id"])
         row = conn.execute(
             """
             SELECT id FROM connectors
-            WHERE provider = 'feishu' AND status != 'revoked'
+            WHERE user_id = ? AND provider = 'feishu' AND status != 'revoked'
             ORDER BY CASE WHEN status = 'connected' THEN 0 ELSE 1 END, updated_at DESC
             LIMIT 1
-            """
+            """,
+            (uid,),
         ).fetchone()
         return str(row["id"]) if row else None
 
@@ -330,82 +356,87 @@ async def process_feishu_dm_turn(
     feishu_msg_id: str = "",
     connector_id: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Run main agent_runner for an authorized owner DM and reply back via Feishu bot."""
-    reply_conn_id = _resolve_reply_connector_id(connector_id or "")
-    if not user_text:
+    uid = _resolve_uid(user_id)
+    with config.user_scope(uid):
+        reply_conn_id = _resolve_reply_connector_id(connector_id or "", user_id=uid)
+        if not user_text:
+            if reply_conn_id:
+                await execute_connector_action(
+                    reply_conn_id,
+                    "send_message",
+                    {
+                        "receive_id": sender_open_id,
+                        "receive_id_type": "open_id",
+                        "msg_type": "text",
+                        "text": "目前仅支持文本消息指令，请直接发送文字告诉我你需要做什么。",
+                    },
+                    transport=transport,
+                    user_id=uid,
+                )
+            return {"ok": True, "skipped": "empty_or_unsupported_type"}
+
+        now = config.now_cst_iso()
+        user_msg_id = new_id("msg")
+        task_id = new_id("tsk")
+        dm_meta = [{"card_type": "feishu_dm_in", "open_id": sender_open_id, "message_id": feishu_msg_id}]
+
+        with get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO messages
+                (id, user_id, space_id, task_id, role, content, attachments_json, created_at)
+                VALUES (?, ?, NULL, ?, 'user', ?, ?, ?)
+                """,
+                (user_msg_id, uid, task_id, user_text, json.dumps(dm_meta, ensure_ascii=False), now),
+            )
+            conn.execute(
+                """
+                INSERT INTO tasks (id, user_id, space_id, title, kind, status, steps_json, created_at)
+                VALUES (?, ?, NULL, ?, 'chat_agent', 'running', '[]', ?)
+                """,
+                (task_id, uid, f"[飞书私聊] {user_text[:48]}", now),
+            )
+
+        get_or_create_bus(task_id)
+        done_payload = await run_agent_task(
+            task_id=task_id,
+            space_id=None,
+            user_msg_id=user_msg_id,
+            attachment_ids=[],
+            provider_id=None,
+            transport=transport,
+        )
+
+        reply_text = _format_feishu_reply_text(done_payload)
+        send_res: dict[str, Any] | None = None
         if reply_conn_id:
-            await execute_connector_action(
+            send_res = await execute_connector_action(
                 reply_conn_id,
                 "send_message",
                 {
                     "receive_id": sender_open_id,
                     "receive_id_type": "open_id",
                     "msg_type": "text",
-                    "text": "目前仅支持文本消息指令，请直接发送文字告诉我你需要做什么。",
+                    "text": reply_text,
                 },
                 transport=transport,
+                user_id=uid,
             )
-        return {"ok": True, "skipped": "empty_or_unsupported_type"}
+            if not send_res.get("ok"):
+                logger.warning("Failed to send Feishu DM reply for task %s: %s", task_id, send_res.get("error"))
+        else:
+            logger.warning("No connected Feishu connector available to send reply for task %s", task_id)
 
-    now = config.now_cst_iso()
-    user_msg_id = new_id("msg")
-    task_id = new_id("tsk")
-    dm_meta = [{"card_type": "feishu_dm_in", "open_id": sender_open_id, "message_id": feishu_msg_id}]
-
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO messages
-            (id, space_id, task_id, role, content, attachments_json, created_at)
-            VALUES (?, NULL, ?, 'user', ?, ?, ?)
-            """,
-            (user_msg_id, task_id, user_text, json.dumps(dm_meta, ensure_ascii=False), now),
-        )
-        conn.execute(
-            """
-            INSERT INTO tasks (id, space_id, title, kind, status, steps_json, created_at)
-            VALUES (?, NULL, ?, 'chat_agent', 'running', '[]', ?)
-            """,
-            (task_id, f"[飞书私聊] {user_text[:48]}", now),
-        )
-
-    get_or_create_bus(task_id)
-    done_payload = await run_agent_task(
-        task_id=task_id,
-        space_id=None,
-        user_msg_id=user_msg_id,
-        attachment_ids=[],
-        provider_id=None,
-        transport=transport,
-    )
-
-    reply_text = _format_feishu_reply_text(done_payload)
-    send_res: dict[str, Any] | None = None
-    if reply_conn_id:
-        send_res = await execute_connector_action(
-            reply_conn_id,
-            "send_message",
-            {
-                "receive_id": sender_open_id,
-                "receive_id_type": "open_id",
-                "msg_type": "text",
-                "text": reply_text,
-            },
-            transport=transport,
-        )
-        if not send_res.get("ok"):
-            logger.warning("Failed to send Feishu DM reply for task %s: %s", task_id, send_res.get("error"))
-    else:
-        logger.warning("No connected Feishu connector available to send reply for task %s", task_id)
-
-    return {
-        "ok": True,
-        "task_id": task_id,
-        "connector_id": reply_conn_id,
-        "reply_sent": bool(send_res and send_res.get("ok")),
-        "done_status": done_payload.get("status"),
-    }
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "connector_id": reply_conn_id,
+            "reply_sent": bool(send_res and send_res.get("ok")),
+            "done_status": done_payload.get("status"),
+        }
 
 
 def _spawn_feishu_dm_task(**kwargs: Any) -> asyncio.Task:
@@ -422,123 +453,128 @@ async def handle_feishu_event_request(
     transport: httpx.AsyncBaseTransport | None = None,
     now_epoch: float | None = None,
     background: bool = True,
+    user_id: str | None = None,
 ) -> tuple[int, dict[str, Any], asyncio.Task | None]:
     """Authenticate, decrypt, deduplicate, whitelist-filter, and dispatch a Feishu event callback."""
-    cfg = _load_feishu_bot_secrets()
-    expected_token = cfg["verification_token"]
-    encrypt_key = cfg["encrypt_key"]
-    allowed_open_ids = set(cfg["allowed_open_ids"])
+    uid = _resolve_uid(user_id)
+    with config.user_scope(uid):
+        cfg = _load_feishu_bot_secrets(user_id=uid)
+        expected_token = cfg["verification_token"]
+        encrypt_key = cfg["encrypt_key"]
+        allowed_open_ids = set(cfg["allowed_open_ids"])
 
-    if not expected_token and not encrypt_key:
-        return 401, {"ok": False, "error": "飞书机器人回调尚未配置 Verification Token"}, None
+        if not expected_token and not encrypt_key:
+            return 401, {"ok": False, "error": "飞书机器人回调尚未配置 Verification Token"}, None
 
-    try:
-        envelope = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return 400, {"ok": False, "error": "Invalid JSON body"}, None
-    if not isinstance(envelope, dict):
-        return 400, {"ok": False, "error": "Payload must be a JSON object"}, None
-
-    norm_headers = {str(k).lower(): str(v) for k, v in headers.items()}
-    sig_header = norm_headers.get("x-lark-signature", "").strip()
-    ts_header = norm_headers.get("x-lark-request-timestamp", "").strip()
-    nonce_header = norm_headers.get("x-lark-request-nonce", "").strip()
-
-    is_encrypted = isinstance(envelope.get("encrypt"), str)
-    if is_encrypted:
-        if not encrypt_key:
-            return 401, {"ok": False, "error": "收到加密事件但未配置 Encrypt Key"}, None
-        if sig_header or encrypt_key:
-            if not verify_lark_signature(
-                timestamp=ts_header,
-                nonce=nonce_header,
-                encrypt_key=encrypt_key,
-                raw_body=raw_body,
-                signature=sig_header,
-                now_epoch=now_epoch,
-            ):
-                return 401, {"ok": False, "error": "Invalid X-Lark-Signature"}, None
         try:
-            payload = decrypt_lark_event(envelope["encrypt"], encrypt_key)
-        except Exception as exc:
-            logger.warning("Feishu event decrypt failed: %s", exc)
-            return 400, {"ok": False, "error": "Failed to decrypt Feishu event"}, None
-    else:
-        payload = envelope
-        if sig_header and encrypt_key:
-            if not verify_lark_signature(
-                timestamp=ts_header,
-                nonce=nonce_header,
-                encrypt_key=encrypt_key,
-                raw_body=raw_body,
-                signature=sig_header,
-                now_epoch=now_epoch,
-            ):
-                return 401, {"ok": False, "error": "Invalid X-Lark-Signature"}, None
+            envelope = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return 400, {"ok": False, "error": "Invalid JSON body"}, None
+        if not isinstance(envelope, dict):
+            return 400, {"ok": False, "error": "Payload must be a JSON object"}, None
 
-    if expected_token:
-        if not verify_lark_token(payload, expected_token):
-            return 401, {"ok": False, "error": "Invalid verification token"}, None
-    elif not is_encrypted:
-        # Without verification_token, plaintext callbacks cannot be trusted.
-        return 401, {"ok": False, "error": "Verification token required"}, None
+        norm_headers = {str(k).lower(): str(v) for k, v in headers.items()}
+        sig_header = norm_headers.get("x-lark-signature", "").strip()
+        ts_header = norm_headers.get("x-lark-request-timestamp", "").strip()
+        nonce_header = norm_headers.get("x-lark-request-nonce", "").strip()
 
-    # 1. Lark URL Verification handshake
-    if str(payload.get("type") or "").strip().lower() == "url_verification":
-        challenge = str(payload.get("challenge") or "")
-        return 200, {"challenge": challenge}, None
+        is_encrypted = isinstance(envelope.get("encrypt"), str)
+        if is_encrypted:
+            if not encrypt_key:
+                return 401, {"ok": False, "error": "收到加密事件但未配置 Encrypt Key"}, None
+            if sig_header or encrypt_key:
+                if not verify_lark_signature(
+                    timestamp=ts_header,
+                    nonce=nonce_header,
+                    encrypt_key=encrypt_key,
+                    raw_body=raw_body,
+                    signature=sig_header,
+                    now_epoch=now_epoch,
+                ):
+                    return 401, {"ok": False, "error": "Invalid X-Lark-Signature"}, None
+            try:
+                payload = decrypt_lark_event(envelope["encrypt"], encrypt_key)
+            except Exception as exc:
+                logger.warning("Feishu event decrypt failed: %s", exc)
+                return 400, {"ok": False, "error": "Failed to decrypt Feishu event"}, None
+        else:
+            payload = envelope
+            if sig_header and encrypt_key:
+                if not verify_lark_signature(
+                    timestamp=ts_header,
+                    nonce=nonce_header,
+                    encrypt_key=encrypt_key,
+                    raw_body=raw_body,
+                    signature=sig_header,
+                    now_epoch=now_epoch,
+                ):
+                    return 401, {"ok": False, "error": "Invalid X-Lark-Signature"}, None
 
-    # 2. Extract event metadata (Schema 2.0 preferred, with clean 1.0 compatibility)
-    header = payload.get("header") if isinstance(payload.get("header"), dict) else {}
-    event_body = payload.get("event") if isinstance(payload.get("event"), dict) else {}
-    event_type = str(header.get("event_type") or event_body.get("type") or payload.get("type") or "").strip()
-    event_id = str(header.get("event_id") or payload.get("uuid") or "").strip()
+        if expected_token:
+            if not verify_lark_token(payload, expected_token):
+                return 401, {"ok": False, "error": "Invalid verification token"}, None
+        elif not is_encrypted:
+            # Without verification_token, plaintext callbacks cannot be trusted.
+            return 401, {"ok": False, "error": "Verification token required"}, None
 
-    msg_obj = event_body.get("message") if isinstance(event_body.get("message"), dict) else {}
-    msg_id = str(msg_obj.get("message_id") or "").strip()
-    if not event_id and msg_id:
-        event_id = f"msg:{msg_id}"
+        # 1. Lark URL Verification handshake
+        if str(payload.get("type") or "").strip().lower() == "url_verification":
+            challenge = str(payload.get("challenge") or "")
+            return 200, {"challenge": challenge}, None
 
-    sender = event_body.get("sender") if isinstance(event_body.get("sender"), dict) else {}
-    sender_type = str(sender.get("sender_type") or "").strip().lower()
-    sender_id_obj = sender.get("sender_id") if isinstance(sender.get("sender_id"), dict) else {}
-    sender_open_id = str(sender_id_obj.get("open_id") or "").strip()
+        # 2. Extract event metadata (Schema 2.0 preferred, with clean 1.0 compatibility)
+        header = payload.get("header") if isinstance(payload.get("header"), dict) else {}
+        event_body = payload.get("event") if isinstance(payload.get("event"), dict) else {}
+        event_type = str(header.get("event_type") or event_body.get("type") or payload.get("type") or "").strip()
+        event_id = str(header.get("event_id") or payload.get("uuid") or "").strip()
 
-    if event_type != "im.message.receive_v1":
-        return 200, {"code": 0, "ignored": f"unsupported_event:{event_type or 'unknown'}"}, None
+        msg_obj = event_body.get("message") if isinstance(event_body.get("message"), dict) else {}
+        msg_id = str(msg_obj.get("message_id") or "").strip()
+        if not event_id and msg_id:
+            event_id = f"msg:{msg_id}"
 
-    if sender_type and sender_type != "user":
-        return 200, {"code": 0, "ignored": "non_user_sender"}, None
+        sender = event_body.get("sender") if isinstance(event_body.get("sender"), dict) else {}
+        sender_type = str(sender.get("sender_type") or "").strip().lower()
+        sender_id_obj = sender.get("sender_id") if isinstance(sender.get("sender_id"), dict) else {}
+        sender_open_id = str(sender_id_obj.get("open_id") or "").strip()
 
-    chat_type = str(msg_obj.get("chat_type") or "").strip().lower()
-    if chat_type != "p2p":
-        return 200, {"code": 0, "ignored": f"non_p2p_chat:{chat_type or 'unknown'}"}, None
+        if event_type != "im.message.receive_v1":
+            return 200, {"code": 0, "ignored": f"unsupported_event:{event_type or 'unknown'}"}, None
 
-    # 3. Strict single-owner open_id whitelist BEFORE writing dedup DB (prevents unauthorized flood bloat)
-    if not allowed_open_ids or not sender_open_id or sender_open_id not in allowed_open_ids:
-        logger.warning("Rejected Feishu DM from non-whitelisted open_id=%s", sender_open_id or "<empty>")
-        return 200, {"code": 0, "ignored": "sender_not_whitelisted"}, None
+        if sender_type and sender_type != "user":
+            return 200, {"code": 0, "ignored": "non_user_sender"}, None
 
-    # 4. Event deduplication (returns immediate 200 ACK on retries)
-    if not record_feishu_event_if_new(event_id, event_type=event_type, sender_id=sender_open_id):
-        return 200, {"code": 0, "deduplicated": True}, None
+        chat_type = str(msg_obj.get("chat_type") or "").strip().lower()
+        if chat_type != "p2p":
+            return 200, {"code": 0, "ignored": f"non_p2p_chat:{chat_type or 'unknown'}"}, None
 
-    user_text = extract_feishu_text_message(event_body)
-    if background:
-        bg_task = _spawn_feishu_dm_task(
+        # 3. Strict per-user open_id whitelist BEFORE writing dedup DB (prevents unauthorized flood bloat)
+        if not allowed_open_ids or not sender_open_id or sender_open_id not in allowed_open_ids:
+            logger.warning("Rejected Feishu DM from non-whitelisted open_id=%s", sender_open_id or "<empty>")
+            return 200, {"code": 0, "ignored": "sender_not_whitelisted"}, None
+
+        # 4. Event deduplication (returns immediate 200 ACK on retries)
+        if not record_feishu_event_if_new(event_id, event_type=event_type, sender_id=sender_open_id, user_id=uid):
+            return 200, {"code": 0, "deduplicated": True}, None
+
+        user_text = extract_feishu_text_message(event_body)
+        if background:
+            bg_task = _spawn_feishu_dm_task(
+                sender_open_id=sender_open_id,
+                user_text=user_text,
+                feishu_msg_id=msg_id,
+                connector_id=cfg["connector_id"] or None,
+                transport=transport,
+                user_id=uid,
+            )
+            return 200, {"code": 0, "accepted": True}, bg_task
+
+        await process_feishu_dm_turn(
             sender_open_id=sender_open_id,
             user_text=user_text,
             feishu_msg_id=msg_id,
             connector_id=cfg["connector_id"] or None,
             transport=transport,
+            user_id=uid,
         )
-        return 200, {"code": 0, "accepted": True}, bg_task
-
-    await process_feishu_dm_turn(
-        sender_open_id=sender_open_id,
-        user_text=user_text,
-        feishu_msg_id=msg_id,
-        connector_id=cfg["connector_id"] or None,
-        transport=transport,
-    )
-    return 200, {"code": 0, "accepted": True}, None
+        return 200, {"code": 0, "accepted": True}, None

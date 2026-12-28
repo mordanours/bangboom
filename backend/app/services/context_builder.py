@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from app import config
-from app.db.database import get_conn
+from app.db.database import get_conn, get_scope_key
 from app.services.llm_router import stream_turn
 
 logger = logging.getLogger("mini-muse.context")
@@ -15,6 +15,10 @@ logger = logging.getLogger("mini-muse.context")
 _RECENT_WINDOW = 20
 _COMPRESS_THRESHOLD = 30
 _COMPRESS_BATCH = 15
+
+
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
 
 
 def _read_text_limited(path, limit: int = 1500) -> str:
@@ -26,8 +30,15 @@ def _read_text_limited(path, limit: int = 1500) -> str:
     return text
 
 
-def get_space_memory_path(slug: str):
-    return config.SPACES_FILES_DIR / slug / "memory.md"
+def get_space_memory_path(slug: str, user_id: str | None = None):
+    uid = _resolve_uid(user_id)
+    cleaned = (slug or "").strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise ValueError(f"非法空间标识: {slug}")
+    root = config.get_user_paths(uid)["spaces_files_dir"].resolve()
+    candidate = (root / cleaned / "memory.md").resolve()
+    candidate.relative_to(root)
+    return candidate
 
 
 def _build_runtime_capabilities_section() -> str:
@@ -59,8 +70,9 @@ def _build_runtime_capabilities_section() -> str:
     return f"## 外部连接器与个人电脑状态\n{bridge_line}\n{conn_block}"
 
 
-def _build_sentinel_receipts_section(conn, space_id: str | None) -> str:
+def _build_sentinel_receipts_section(conn, space_id: str | None, user_id: str | None = None) -> str:
     """Summarize recent Mini Sentinel L2 approvals & real execution results (zero secrets) for LLM awareness."""
+    uid = _resolve_uid(user_id)
     try:
         from app.services.tools import scrub_sensitive_data, scrub_sensitive_text
     except Exception:
@@ -72,9 +84,11 @@ def _build_sentinel_receipts_section(conn, space_id: str | None) -> str:
             """
             SELECT id, space_id, action_type, risk_reason, payload_json, status, created_at, resolved_at
             FROM approvals
+            WHERE user_id = ?
             ORDER BY COALESCE(resolved_at, created_at) DESC, created_at DESC
             LIMIT 20
-            """
+            """,
+            (uid,),
         ).fetchall()
     except Exception as exc:
         logger.debug("Sentinel receipts load skipped: %s", exc)
@@ -182,17 +196,18 @@ def _build_sentinel_receipts_section(conn, space_id: str | None) -> str:
     return "\n".join(lines)
 
 
-def _load_summary(conn, scope_key: str) -> str:
+def _load_summary(conn, scope_key: str, user_id: str | None = None) -> str:
+    uid = _resolve_uid(user_id)
     row = conn.execute(
-        "SELECT summary_text FROM conversation_summaries WHERE scope_key = ?",
-        (scope_key,),
+        "SELECT summary_text FROM conversation_summaries WHERE scope_key = ? AND user_id = ?",
+        (scope_key, uid),
     ).fetchone()
     return row["summary_text"] if row else ""
 
 
-def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
-    config.ensure_data_dirs()
-    paths = config.get_runtime_paths()
+def build_agent_messages(space_id: str | None = None, user_id: str | None = None) -> list[dict[str, Any]]:
+    uid = _resolve_uid(user_id)
+    paths = config.ensure_user_dirs(uid)
     persona_text = _read_text_limited(paths["persona_path"], 1200)
     profile_text = _read_text_limited(paths["profile_path"], 1500)
     global_memory_text = _read_text_limited(paths["global_memory_path"], 1500)
@@ -201,22 +216,24 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
         "遇 JS 空壳/登录墙/验证码/PDF 报错必须如实说明，严禁编造或声称已绕过。"
     )
     now_human = config.now_cst_human()
-    scope_key = f"space:{space_id}" if space_id else "main"
-    runtime_caps_section = _build_runtime_capabilities_section()
+    scope_key = get_scope_key(space_id, user_id=uid)
+    with config.user_scope(uid):
+        runtime_caps_section = _build_runtime_capabilities_section()
 
     with get_conn() as conn:
-        summary_text = _load_summary(conn, scope_key)
-        sentinel_section = _build_sentinel_receipts_section(conn, space_id)
+        summary_text = _load_summary(conn, scope_key, user_id=uid)
+        sentinel_section = _build_sentinel_receipts_section(conn, space_id, user_id=uid)
 
         if space_id is None:
             space_rows = conn.execute(
                 """
                 SELECT id, name, description, board_json
                 FROM spaces
-                WHERE status = 'active'
+                WHERE status = 'active' AND user_id = ?
                 ORDER BY updated_at DESC
                 LIMIT 20
-                """
+                """,
+                (uid,),
             ).fetchall()
             spaces_lines = []
             for s in space_rows:
@@ -232,10 +249,11 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
                 """
                 SELECT id, title, trigger_at, space_id
                 FROM reminders
-                WHERE status = 'pending'
+                WHERE status = 'pending' AND user_id = ?
                 ORDER BY trigger_at ASC
                 LIMIT 10
-                """
+                """,
+                (uid,),
             ).fetchall()
             rems_section = (
                 "\n".join(
@@ -251,10 +269,11 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
                 """
                 SELECT id, title, summary
                 FROM artifacts
-                WHERE space_id IS NULL
+                WHERE space_id IS NULL AND user_id = ?
                 ORDER BY updated_at DESC
                 LIMIT 10
-                """
+                """,
+                (uid,),
             ).fetchall()
             arts_section = (
                 "\n".join(f"- [{a['id']}] {a['title']}：{a['summary'][:60]}" for a in art_rows)
@@ -308,30 +327,33 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
                 """
                 SELECT role, content
                 FROM messages
-                WHERE space_id IS NULL AND role IN ('user', 'assistant')
+                WHERE space_id IS NULL AND user_id = ? AND role IN ('user', 'assistant')
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (_RECENT_WINDOW,),
+                (uid, _RECENT_WINDOW),
             ).fetchall()
         else:
-            space = conn.execute("SELECT * FROM spaces WHERE id = ?", (space_id,)).fetchone()
+            space = conn.execute(
+                "SELECT * FROM spaces WHERE id = ? AND user_id = ?",
+                (space_id, uid),
+            ).fetchone()
             if not space:
                 raise ValueError(f"空间不存在: {space_id}")
             space_dict = dict(space)
             board = json.loads(space_dict.get("board_json") or "{}")
-            mem_path = get_space_memory_path(space_dict["slug"])
+            mem_path = get_space_memory_path(space_dict["slug"], user_id=uid)
             space_memory = _read_text_limited(mem_path, 2500)
 
             art_rows = conn.execute(
                 """
                 SELECT id, title, summary
                 FROM artifacts
-                WHERE space_id = ?
+                WHERE space_id = ? AND user_id = ?
                 ORDER BY updated_at DESC
                 LIMIT 20
                 """,
-                (space_id,),
+                (space_id, uid),
             ).fetchall()
             arts_section = (
                 "\n".join(f"- [{a['id']}] {a['title']}：{a['summary'][:80]}" for a in art_rows)
@@ -343,11 +365,11 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
                 """
                 SELECT id, title, trigger_at
                 FROM reminders
-                WHERE space_id = ? AND status = 'pending'
+                WHERE space_id = ? AND user_id = ? AND status = 'pending'
                 ORDER BY trigger_at ASC
                 LIMIT 10
                 """,
-                (space_id,),
+                (space_id, uid),
             ).fetchall()
             rems_section = (
                 "\n".join(f"- [{r['id']}] {r['title']} | {r['trigger_at']}" for r in rem_rows)
@@ -399,11 +421,11 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
                 """
                 SELECT role, content
                 FROM messages
-                WHERE space_id = ? AND role IN ('user', 'assistant')
+                WHERE space_id = ? AND user_id = ? AND role IN ('user', 'assistant')
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (space_id, _RECENT_WINDOW),
+                (space_id, uid, _RECENT_WINDOW),
             ).fetchall()
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -422,92 +444,103 @@ def build_agent_messages(space_id: str | None = None) -> list[dict[str, Any]]:
 async def maybe_compress_history(
     space_id: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> bool:
-    scope_key = f"space:{space_id}" if space_id else "main"
-    with get_conn() as conn:
-        summary_row = conn.execute(
-            "SELECT * FROM conversation_summaries WHERE scope_key = ?",
-            (scope_key,),
-        ).fetchone()
-        last_id = summary_row["last_summarized_msg_id"] if summary_row else ""
-        prev_summary = summary_row["summary_text"] if summary_row else ""
-        prev_count = int(summary_row["message_count_covered"]) if summary_row else 0
+    uid = _resolve_uid(user_id)
+    scope_key = get_scope_key(space_id, user_id=uid)
+    with config.user_scope(uid):
+        with get_conn() as conn:
+            summary_row = conn.execute(
+                "SELECT * FROM conversation_summaries WHERE scope_key = ? AND user_id = ?",
+                (scope_key, uid),
+            ).fetchone()
+            last_id = summary_row["last_summarized_msg_id"] if summary_row else ""
+            prev_summary = summary_row["summary_text"] if summary_row else ""
+            prev_count = int(summary_row["message_count_covered"]) if summary_row else 0
 
-        if space_id is None:
-            all_rows = conn.execute(
-                """
-                SELECT id, role, content, created_at
-                FROM messages
-                WHERE space_id IS NULL AND role IN ('user', 'assistant')
-                ORDER BY created_at ASC
-                """
-            ).fetchall()
+            if space_id is None:
+                all_rows = conn.execute(
+                    """
+                    SELECT id, role, content, created_at
+                    FROM messages
+                    WHERE space_id IS NULL AND user_id = ? AND role IN ('user', 'assistant')
+                    ORDER BY created_at ASC
+                    """,
+                    (uid,),
+                ).fetchall()
+            else:
+                all_rows = conn.execute(
+                    """
+                    SELECT id, role, content, created_at
+                    FROM messages
+                    WHERE space_id = ? AND user_id = ? AND role IN ('user', 'assistant')
+                    ORDER BY created_at ASC
+                    """,
+                    (space_id, uid),
+                ).fetchall()
+
+        rows = [dict(r) for r in all_rows]
+        if last_id:
+            idx = next((i for i, r in enumerate(rows) if r["id"] == last_id), -1)
+            unsummarized = rows[idx + 1 :] if idx >= 0 else rows
         else:
-            all_rows = conn.execute(
-                """
-                SELECT id, role, content, created_at
-                FROM messages
-                WHERE space_id = ? AND role IN ('user', 'assistant')
-                ORDER BY created_at ASC
-                """,
-                (space_id,),
-            ).fetchall()
+            unsummarized = rows
 
-    rows = [dict(r) for r in all_rows]
-    if last_id:
-        idx = next((i for i, r in enumerate(rows) if r["id"] == last_id), -1)
-        unsummarized = rows[idx + 1 :] if idx >= 0 else rows
-    else:
-        unsummarized = rows
-
-    if len(unsummarized) <= _COMPRESS_THRESHOLD:
-        return False
-
-    batch = unsummarized[:_COMPRESS_BATCH]
-    transcript = "\n".join(
-        f"[{m['role']}] {m['content'][:400]}" for m in batch
-    )
-    prompt = [
-        {
-            "role": "system",
-            "content": "你是对话压缩助手。请把已有摘要和新增对话合并为一份精炼中文摘要（保留关键事实、决定、待办与实体ID，控制在 500 字以内）。",
-        },
-        {
-            "role": "user",
-            "content": f"已有摘要：\n{prev_summary or '（无）'}\n\n新增对话：\n{transcript}",
-        },
-    ]
-    try:
-        resp = await stream_turn(messages=prompt, tier="fast", temperature=0.2, transport=transport)
-        merged = (resp.content or "").strip()
-        if not merged:
+        if len(unsummarized) <= _COMPRESS_THRESHOLD:
             return False
-    except Exception as exc:
-        logger.warning("Rolling summary compression skipped: %s", exc)
-        return False
 
-    now = config.now_cst_iso()
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO conversation_summaries
-            (scope_key, summary_text, last_summarized_msg_id, message_count_covered, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(scope_key) DO UPDATE SET
-                summary_text = excluded.summary_text,
-                last_summarized_msg_id = excluded.last_summarized_msg_id,
-                message_count_covered = excluded.message_count_covered,
-                updated_at = excluded.updated_at
-            """,
-            (scope_key, merged, batch[-1]["id"], prev_count + len(batch), now),
+        batch = unsummarized[:_COMPRESS_BATCH]
+        transcript = "\n".join(
+            f"[{m['role']}] {m['content'][:400]}" for m in batch
         )
+        prompt = [
+            {
+                "role": "system",
+                "content": "你是对话压缩助手。请把已有摘要和新增对话合并为一份精炼中文摘要（保留关键事实、决定、待办与实体ID，控制在 500 字以内）。",
+            },
+            {
+                "role": "user",
+                "content": f"已有摘要：\n{prev_summary or '（无）'}\n\n新增对话：\n{transcript}",
+            },
+        ]
+        try:
+            resp = await stream_turn(
+                messages=prompt,
+                tier="fast",
+                temperature=0.2,
+                transport=transport,
+                user_id=uid,
+            )
+            merged = (resp.content or "").strip()
+            if not merged:
+                return False
+        except Exception as exc:
+            logger.warning("Rolling summary compression skipped: %s", exc)
+            return False
 
-    # Best-effort automatic durable memory distillation from the newly compressed batch.
-    try:
-        from app.services.memory_engine import distill_memory_from_batch
+        now = config.now_cst_iso()
+        with get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO conversation_summaries
+                (scope_key, user_id, summary_text, last_summarized_msg_id, message_count_covered, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                    summary_text = excluded.summary_text,
+                    last_summarized_msg_id = excluded.last_summarized_msg_id,
+                    message_count_covered = excluded.message_count_covered,
+                    updated_at = excluded.updated_at
+                WHERE conversation_summaries.user_id = excluded.user_id
+                """,
+                (scope_key, uid, merged, batch[-1]["id"], prev_count + len(batch), now),
+            )
 
-        await distill_memory_from_batch(batch, space_id=space_id, transport=transport)
-    except Exception as exc:
-        logger.debug("Post-compression memory distillation skipped: %s", exc)
+        # Best-effort automatic durable memory distillation from the newly compressed batch.
+        try:
+            from app.services.memory_engine import distill_memory_from_batch
 
-    return True
+            await distill_memory_from_batch(batch, space_id=space_id, transport=transport, user_id=uid)
+        except Exception as exc:
+            logger.debug("Post-compression memory distillation skipped: %s", exc)
+
+        return True

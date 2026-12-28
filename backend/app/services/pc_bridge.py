@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from fastapi import WebSocket
 
 from app import config
-from app.db.database import get_setting, new_id, set_setting
+from app.db.database import get_all_user_settings_for_key, get_setting, new_id, set_setting
 from app.services.security import decrypt_secret, encrypt_secret, mask_secret
 
 PC_BRIDGE_TOKEN_KEY = "pc_bridge_token_enc"
@@ -61,40 +61,63 @@ def get_ws_url_hint() -> str:
     return f"{scheme}://{host}{path_prefix}/api/bridge/ws"
 
 
-def rotate_bridge_token() -> str:
-    """Generate a new PC Companion pairing token and persist it encrypted in system_settings."""
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
+def rotate_bridge_token(user_id: str | None = None) -> str:
+    """Generate a new PC Companion pairing token and persist it encrypted for the target user."""
+    uid = _resolve_uid(user_id)
     token = f"muse_pc_{secrets.token_urlsafe(24)}"
-    set_setting(PC_BRIDGE_TOKEN_KEY, encrypt_secret(token))
+    set_setting(PC_BRIDGE_TOKEN_KEY, encrypt_secret(token), user_id=uid)
     return token
 
 
-def _load_plain_bridge_token() -> str:
-    enc = get_setting(PC_BRIDGE_TOKEN_KEY, "")
+def _load_plain_bridge_token(user_id: str | None = None) -> str:
+    uid = _resolve_uid(user_id)
+    enc = get_setting(PC_BRIDGE_TOKEN_KEY, "", user_id=uid)
     return decrypt_secret(enc) if enc else ""
+
+
+def resolve_bridge_token(token: str | None) -> str | None:
+    """Constant-time lookup across all enabled users, returning the owning user_id or None."""
+    candidate = (token or "").strip()
+    if not candidate:
+        return None
+    cand_bytes = candidate.encode("utf-8")
+    matched_uid: str | None = None
+    for uid, enc in get_all_user_settings_for_key(PC_BRIDGE_TOKEN_KEY):
+        if not enc:
+            continue
+        expected = decrypt_secret(enc)
+        if expected and hmac.compare_digest(cand_bytes, expected.encode("utf-8")):
+            matched_uid = uid
+    return matched_uid
 
 
 def verify_bridge_token(token: str | None) -> bool:
     """Constant-time verification of a PC Companion pairing token."""
-    candidate = (token or "").strip()
-    if not candidate:
-        return False
-    expected = _load_plain_bridge_token()
-    if not expected:
-        return False
-    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+    return bool(resolve_bridge_token(token))
 
 
 class PCBridgeManager:
-    """Single-user WebSocket hub & JSON-RPC session registry for PC Companion."""
+    """Multi-tenant WebSocket hub & JSON-RPC session registry for PC Companion."""
 
     def __init__(self) -> None:
-        self._session: BridgeSession | None = None
-        self._send_lock = asyncio.Lock()
-        self._takeover_active: bool = False
+        self._sessions: dict[str, BridgeSession] = {}
+        self._send_locks: dict[str, asyncio.Lock] = {}
+        self._takeover_states: dict[str, bool] = {}
+
+    def _get_send_lock(self, uid: str) -> asyncio.Lock:
+        lock = self._send_locks.get(uid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._send_locks[uid] = lock
+        return lock
 
     @property
     def active_session(self) -> BridgeSession | None:
-        return self._session
+        return self._sessions.get(config.get_current_user_id())
 
     async def register_connection(
         self,
@@ -103,7 +126,9 @@ class PCBridgeManager:
         device_name: str = "PC Companion",
         os_name: str = "unknown",
         capabilities: Any = None,
+        user_id: str | None = None,
     ) -> BridgeSession:
+        uid = _resolve_uid(user_id)
         now = config.now_cst_iso()
         session = BridgeSession(
             session_id=new_id("pcb"),
@@ -114,9 +139,9 @@ class PCBridgeManager:
             connected_at=now,
             last_heartbeat_at=now,
         )
-        old = self._session
-        self._session = session
-        self._takeover_active = False
+        old = self._sessions.get(uid)
+        self._sessions[uid] = session
+        self._takeover_states[uid] = False
         if old is not None:
             self._fail_pending(old, BridgeOfflineError("PC Companion 连接已被新会话接管"))
             try:
@@ -132,8 +157,10 @@ class PCBridgeManager:
         device_name: str | None = None,
         os_name: str | None = None,
         capabilities: Any = None,
+        user_id: str | None = None,
     ) -> None:
-        session = self._session
+        uid = _resolve_uid(user_id)
+        session = self._sessions.get(uid)
         if session is None or session.session_id != session_id:
             return
         if device_name:
@@ -144,22 +171,25 @@ class PCBridgeManager:
             session.capabilities = _normalize_capabilities(capabilities)
         session.last_heartbeat_at = config.now_cst_iso()
 
-    def touch_heartbeat(self, session_id: str) -> None:
-        session = self._session
+    def touch_heartbeat(self, session_id: str, user_id: str | None = None) -> None:
+        uid = _resolve_uid(user_id)
+        session = self._sessions.get(uid)
         if session is not None and session.session_id == session_id:
             session.last_heartbeat_at = config.now_cst_iso()
 
-    async def unregister_connection(self, session_id: str) -> None:
-        session = self._session
+    async def unregister_connection(self, session_id: str, user_id: str | None = None) -> None:
+        uid = _resolve_uid(user_id)
+        session = self._sessions.get(uid)
         if session is None or session.session_id != session_id:
             return
-        self._session = None
-        self._takeover_active = False
+        self._sessions.pop(uid, None)
+        self._takeover_states.pop(uid, None)
         self._fail_pending(session, BridgeOfflineError("PC Companion 连接已断开"))
 
-    async def disconnect_active_session(self) -> dict[str, Any]:
-        session = self._session
-        self._takeover_active = False
+    async def disconnect_active_session(self, user_id: str | None = None) -> dict[str, Any]:
+        uid = _resolve_uid(user_id)
+        session = self._sessions.pop(uid, None)
+        self._takeover_states.pop(uid, None)
         if session is None:
             return {
                 "ok": True,
@@ -169,7 +199,6 @@ class PCBridgeManager:
                 "device_name": None,
                 "message": "当前无在线 PC Companion 会话",
             }
-        self._session = None
         session_id = session.session_id
         device_name = session.device_name
         self._fail_pending(session, BridgeOfflineError("PC Companion 连接已被手动断开"))
@@ -186,11 +215,12 @@ class PCBridgeManager:
             "message": f"已断开 PC Companion「{device_name}」",
         }
 
-    def set_takeover_active(self, active: bool) -> None:
-        if self._session is not None:
-            self._takeover_active = bool(active)
+    def set_takeover_active(self, active: bool, user_id: str | None = None) -> None:
+        uid = _resolve_uid(user_id)
+        if uid in self._sessions:
+            self._takeover_states[uid] = bool(active)
         else:
-            self._takeover_active = False
+            self._takeover_states[uid] = False
 
     @staticmethod
     def _fail_pending(session: BridgeSession, exc: Exception) -> None:
@@ -204,8 +234,10 @@ class PCBridgeManager:
         self,
         session_id: str,
         payload: dict[str, Any],
+        user_id: str | None = None,
     ) -> dict[str, Any] | None:
-        session = self._session
+        uid = _resolve_uid(user_id)
+        session = self._sessions.get(uid)
         if session is None or session.session_id != session_id:
             return None
 
@@ -223,6 +255,7 @@ class PCBridgeManager:
                 device_name=payload.get("device_name"),
                 os_name=payload.get("os"),
                 capabilities=payload.get("capabilities"),
+                user_id=uid,
             )
             return None
 
@@ -264,8 +297,10 @@ class PCBridgeManager:
         params: dict[str, Any] | None = None,
         timeout: float = 30.0,
         on_stream: StreamCallback | None = None,
+        user_id: str | None = None,
     ) -> Any:
-        session = self._session
+        uid = _resolve_uid(user_id)
+        session = self._sessions.get(uid)
         if session is None:
             raise BridgeOfflineError(
                 "PC Companion 个人电脑节点未连接或当前离线，请先在电脑端启动 companion.py。"
@@ -285,7 +320,7 @@ class PCBridgeManager:
             "params": params or {},
         }
         try:
-            async with self._send_lock:
+            async with self._get_send_lock(uid):
                 await session.websocket.send_text(json.dumps(envelope, ensure_ascii=False))
         except Exception as exc:
             session.pending.pop(req_id, None)
@@ -295,12 +330,12 @@ class PCBridgeManager:
         try:
             result = await asyncio.wait_for(fut, timeout=timeout)
             if (
-                self._session is session
+                self._sessions.get(uid) is session
                 and isinstance(result, dict)
                 and isinstance(result.get("takeover_active"), bool)
                 and method in {"browser_status", "browser_snapshot", "browser_act", "browser_takeover"}
             ):
-                self._takeover_active = result["takeover_active"]
+                self._takeover_states[uid] = result["takeover_active"]
             return result
         except asyncio.TimeoutError as exc:
             raise BridgeRPCError(f"PC Companion 执行「{method}」超时（>{timeout:g}s）") from exc
@@ -308,9 +343,10 @@ class PCBridgeManager:
             session.pending.pop(req_id, None)
             session.stream_callbacks.pop(req_id, None)
 
-    def get_bridge_status(self) -> dict[str, Any]:
-        plain_token = _load_plain_bridge_token()
-        session = self._session
+    def get_bridge_status(self, user_id: str | None = None) -> dict[str, Any]:
+        uid = _resolve_uid(user_id)
+        plain_token = _load_plain_bridge_token(user_id=uid)
+        session = self._sessions.get(uid)
         caps = list(session.capabilities) if session else []
         browser_caps = {"browser_isolated", "browser_snapshot", "browser_act", "browser_takeover"}
         browser_ready = bool(session is not None and any(c in browser_caps for c in caps))
@@ -320,7 +356,7 @@ class PCBridgeManager:
             "os": session.os if session else None,
             "capabilities": caps,
             "browser_ready": browser_ready,
-            "takeover_active": bool(self._takeover_active) if session is not None else False,
+            "takeover_active": bool(self._takeover_states.get(uid, False)) if session is not None else False,
             "connected_at": session.connected_at if session else None,
             "last_heartbeat_at": session.last_heartbeat_at if session else None,
             "has_token": bool(plain_token),
@@ -329,26 +365,27 @@ class PCBridgeManager:
         }
 
     def reset_state(self) -> None:
-        """Clear in-memory session state (primarily for tests)."""
-        self._takeover_active = False
-        if self._session is not None:
-            self._fail_pending(self._session, BridgeOfflineError("Bridge state reset"))
-            self._session = None
+        """Clear all in-memory session state (primarily for tests)."""
+        self._takeover_states.clear()
+        for session in list(self._sessions.values()):
+            self._fail_pending(session, BridgeOfflineError("Bridge state reset"))
+        self._sessions.clear()
+        self._send_locks.clear()
 
 
 bridge_manager = PCBridgeManager()
 
 
-def get_bridge_status() -> dict[str, Any]:
-    return bridge_manager.get_bridge_status()
+def get_bridge_status(user_id: str | None = None) -> dict[str, Any]:
+    return bridge_manager.get_bridge_status(user_id=user_id)
 
 
-def set_takeover_active(active: bool) -> None:
-    bridge_manager.set_takeover_active(active)
+def set_takeover_active(active: bool, user_id: str | None = None) -> None:
+    bridge_manager.set_takeover_active(active, user_id=user_id)
 
 
-async def disconnect_active_session() -> dict[str, Any]:
-    return await bridge_manager.disconnect_active_session()
+async def disconnect_active_session(user_id: str | None = None) -> dict[str, Any]:
+    return await bridge_manager.disconnect_active_session(user_id=user_id)
 
 
 async def call_pc_rpc(
@@ -356,10 +393,12 @@ async def call_pc_rpc(
     params: dict[str, Any] | None = None,
     timeout: float = 30.0,
     on_stream: StreamCallback | None = None,
+    user_id: str | None = None,
 ) -> Any:
     return await bridge_manager.call_pc_rpc(
         method,
         params=params,
         timeout=timeout,
         on_stream=on_stream,
+        user_id=user_id,
     )

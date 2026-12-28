@@ -11,6 +11,10 @@ from app.services.space_app_verifier import verify_space_app_html
 _MAX_APP_HTML_BYTES = 1_000_000
 
 
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
 def _safe_slug(slug: str) -> str:
     cleaned = (slug or "").strip()
     if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
@@ -18,27 +22,33 @@ def _safe_slug(slug: str) -> str:
     return cleaned
 
 
-def get_space_app_path(slug: str) -> Path:
-    """Return the path to data/files/spaces/<slug>/app.html."""
+def get_space_app_path(slug: str, user_id: str | None = None) -> Path:
+    """Return the path to the current user's spaces/<slug>/app.html."""
+    uid = _resolve_uid(user_id)
     safe = _safe_slug(slug)
-    root = config.SPACES_FILES_DIR.resolve()
+    root = config.get_user_paths(uid)["spaces_files_dir"].resolve()
     candidate = (root / safe / "app.html").resolve()
     candidate.relative_to(root)
     return candidate
 
 
-def _load_space_row(space_id: str) -> dict[str, Any]:
+def _load_space_row(space_id: str, user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM spaces WHERE id = ?", (space_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM spaces WHERE id = ? AND user_id = ?",
+            (space_id, uid),
+        ).fetchone()
     if not row:
         raise FileNotFoundError(f"空间不存在: {space_id}")
     return dict(row)
 
 
-def get_space_app(space_id: str) -> dict[str, Any]:
+def get_space_app(space_id: str, user_id: str | None = None) -> dict[str, Any]:
     """Load the saved micro-app HTML for a Space."""
-    space = _load_space_row(space_id)
-    app_path = get_space_app_path(space["slug"])
+    uid = _resolve_uid(user_id)
+    space = _load_space_row(space_id, user_id=uid)
+    app_path = get_space_app_path(space["slug"], user_id=uid)
     if not app_path.exists():
         return {"space_id": space_id, "has_app": False, "html": ""}
     html = app_path.read_text(encoding="utf-8")
@@ -49,23 +59,31 @@ def get_space_app(space_id: str) -> dict[str, Any]:
     }
 
 
-def save_space_app(space_id: str, html: str, *, verify: bool = False) -> dict[str, Any]:
-    """Persist custom micro-app HTML to data/files/spaces/<slug>/app.html.
+def save_space_app(
+    space_id: str,
+    html: str,
+    *,
+    verify: bool = False,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist custom micro-app HTML to the current user's spaces/<slug>/app.html.
 
     When verify=True (used by LLM tool calls), refuses to overwrite the existing file
     if sandboxed pre-save verification reports errors.
     """
-    space = _load_space_row(space_id)
+    uid = _resolve_uid(user_id)
+    space = _load_space_row(space_id, user_id=uid)
     content = html if isinstance(html, str) else str(html)
     if len(content.encode("utf-8")) > _MAX_APP_HTML_BYTES:
         raise ValueError("微应用 HTML 体积超过 1MB 上限")
 
+    app_path = get_space_app_path(space["slug"], user_id=uid)
     verification = verify_space_app_html(content)
     if verify and not verification["ok"]:
         return {
             "ok": False,
             "space_id": space_id,
-            "has_app": get_space_app_path(space["slug"]).exists(),
+            "has_app": app_path.exists(),
             "verification_failed": True,
             "verification": verification,
             "errors": verification["errors"],
@@ -73,13 +91,15 @@ def save_space_app(space_id: str, html: str, *, verify: bool = False) -> dict[st
             "hint": "落盘前沙箱试运行未通过，原 app.html 未被覆盖。请根据 errors 精准修复（大文件优先使用 patch_space_app 局部替换，避免整页重写引入新 Bug）。",
         }
 
-    app_path = get_space_app_path(space["slug"])
     app_path.parent.mkdir(parents=True, exist_ok=True)
     app_path.write_text(content, encoding="utf-8")
 
     now = config.now_cst_iso()
     with get_conn() as conn:
-        conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
+        conn.execute(
+            "UPDATE spaces SET updated_at = ? WHERE id = ? AND user_id = ?",
+            (now, space_id, uid),
+        )
 
     result: dict[str, Any] = {
         "ok": True,
@@ -96,10 +116,12 @@ def patch_space_app(
     edits: list[dict[str, str]],
     *,
     verify: bool = True,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Apply exact targeted search/replace patches to an existing Space app.html atomically."""
-    space = _load_space_row(space_id)
-    app_path = get_space_app_path(space["slug"])
+    uid = _resolve_uid(user_id)
+    space = _load_space_row(space_id, user_id=uid)
+    app_path = get_space_app_path(space["slug"], user_id=uid)
     if not app_path.exists():
         raise FileNotFoundError("当前空间尚无 app.html，请先调用 save_space_app 创建基础页面")
     if not isinstance(edits, list) or len(edits) == 0:
@@ -141,7 +163,10 @@ def patch_space_app(
     app_path.write_text(updated, encoding="utf-8")
     now = config.now_cst_iso()
     with get_conn() as conn:
-        conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
+        conn.execute(
+            "UPDATE spaces SET updated_at = ? WHERE id = ? AND user_id = ?",
+            (now, space_id, uid),
+        )
 
     return {
         "ok": True,

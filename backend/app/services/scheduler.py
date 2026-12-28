@@ -29,6 +29,7 @@ def _next_cron_iso(cron_expr: str, base_dt: datetime) -> str:
 def _insert_system_card(
     conn,
     *,
+    user_id: str,
     space_id: str | None,
     content: str,
     card_payload: dict[str, Any],
@@ -36,10 +37,10 @@ def _insert_system_card(
 ) -> None:
     conn.execute(
         """
-        INSERT INTO messages (id, space_id, task_id, role, content, attachments_json, created_at)
-        VALUES (?, ?, NULL, 'system_card', ?, ?, ?)
+        INSERT INTO messages (id, user_id, space_id, task_id, role, content, attachments_json, created_at)
+        VALUES (?, ?, ?, NULL, 'system_card', ?, ?, ?)
         """,
-        (new_id("msg"), space_id, content, json.dumps([card_payload], ensure_ascii=False), now_iso),
+        (new_id("msg"), user_id, space_id, content, json.dumps([card_payload], ensure_ascii=False), now_iso),
     )
 
 
@@ -53,9 +54,10 @@ async def run_scheduler_tick(
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT * FROM reminders
-            WHERE status = 'pending'
-            ORDER BY trigger_at ASC
+            SELECT r.* FROM reminders r
+            JOIN users u ON u.id = r.user_id
+            WHERE r.status = 'pending' AND u.enabled = 1
+            ORDER BY r.trigger_at ASC
             """
         ).fetchall()
 
@@ -71,127 +73,137 @@ async def run_scheduler_tick(
     stats = {"sent": 0, "expired": 0, "retried": 0, "failed": 0}
 
     for rem, trig_dt in due_rows:
+        try:
+            owner_uid = config.validate_user_id(str(rem.get("user_id") or config.DEFAULT_ADMIN_USER_ID))
+        except ValueError:
+            logger.warning("Skipping reminder %s with invalid user_id=%r", rem.get("id"), rem.get("user_id"))
+            stats["failed"] += 1
+            continue
+
         age = current - trig_dt
         rem_id = rem["id"]
         space_id = rem.get("space_id")
         artifact_id = rem.get("artifact_id")
 
-        if age > _MISFIRE_LIMIT:
+        with config.user_scope(owner_uid):
+            if age > _MISFIRE_LIMIT:
+                with get_conn() as conn:
+                    if rem["kind"] == "cron" and rem.get("cron_expr"):
+                        try:
+                            next_iso = _next_cron_iso(rem["cron_expr"], current)
+                            conn.execute(
+                                "UPDATE reminders SET trigger_at = ?, last_error = ? WHERE id = ? AND user_id = ?",
+                                (next_iso, "停机超过 12 小时，已跳过过期周期", rem_id, owner_uid),
+                            )
+                        except Exception as exc:
+                            conn.execute(
+                                "UPDATE reminders SET status = 'failed', last_error = ? WHERE id = ? AND user_id = ?",
+                                (str(exc), rem_id, owner_uid),
+                            )
+                    else:
+                        conn.execute(
+                            "UPDATE reminders SET status = 'expired', last_error = ? WHERE id = ? AND user_id = ?",
+                            ("错过提醒时间超过 12 小时，已自动标为过期（避免扰民）", rem_id, owner_uid),
+                        )
+                        _insert_system_card(
+                            conn,
+                            user_id=owner_uid,
+                            space_id=space_id,
+                            content=f"提醒已过期未补发：{rem['title']}",
+                            card_payload={
+                                "card_type": "reminder_expired",
+                                "reminder_id": rem_id,
+                                "title": rem["title"],
+                                "trigger_at": rem["trigger_at"],
+                            },
+                            now_iso=now_iso,
+                        )
+                stats["expired"] += 1
+                continue
+
+            late_prefix = "[延迟补发] " if age > _LATE_BADGE_THRESHOLD else ""
+            title = f"{late_prefix}⏰ {rem['title']}"
+            link_url = config.APP_PUBLIC_URL
+            if space_id:
+                link_url = f"{config.APP_PUBLIC_URL}/?space={space_id}"
+            elif artifact_id:
+                link_url = f"{config.APP_PUBLIC_URL}/?artifact={artifact_id}"
+
+            detail = rem.get("detail") or "请在 BangBoom 中查看详情。"
+            channels = json.loads(rem.get("channels_json") or '["feishu","bark","web"]')
+            if "bark" not in channels:
+                channels.append("bark")
+
+            dispatch_res = await dispatch_notification(
+                title=title,
+                markdown_body=f"**提醒时间**：{rem['trigger_at']}\n\n{detail}",
+                plain_body=f"{detail} ({rem['trigger_at']})",
+                channels=channels,
+                link_url=link_url,
+                color="orange" if late_prefix else "blue",
+                transport=transport,
+            )
+
             with get_conn() as conn:
-                if rem["kind"] == "cron" and rem.get("cron_expr"):
-                    try:
+                if dispatch_res["all_external_failed"]:
+                    err_msg = "; ".join(dispatch_res["errors"])[:400]
+                    retry_count = int(rem.get("retry_count") or 0) + 1
+                    if retry_count < 3:
+                        retry_at = (current + timedelta(minutes=2)).isoformat(timespec="seconds")
+                        conn.execute(
+                            """
+                            UPDATE reminders SET retry_count = ?, trigger_at = ?, last_error = ?
+                            WHERE id = ? AND user_id = ?
+                            """,
+                            (retry_count, retry_at, err_msg, rem_id, owner_uid),
+                        )
+                        stats["retried"] += 1
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE reminders SET status = 'failed', retry_count = ?, last_error = ?
+                            WHERE id = ? AND user_id = ?
+                            """,
+                            (retry_count, err_msg, rem_id, owner_uid),
+                        )
+                        stats["failed"] += 1
+                else:
+                    if rem["kind"] == "cron" and rem.get("cron_expr"):
                         next_iso = _next_cron_iso(rem["cron_expr"], current)
                         conn.execute(
-                            "UPDATE reminders SET trigger_at = ?, last_error = ? WHERE id = ?",
-                            (next_iso, "停机超过 12 小时，已跳过过期周期", rem_id),
+                            """
+                            UPDATE reminders
+                            SET trigger_at = ?, last_triggered_at = ?, retry_count = 0, last_error = NULL
+                            WHERE id = ? AND user_id = ?
+                            """,
+                            (next_iso, now_iso, rem_id, owner_uid),
                         )
-                    except Exception as exc:
+                    else:
                         conn.execute(
-                            "UPDATE reminders SET status = 'failed', last_error = ? WHERE id = ?",
-                            (str(exc), rem_id),
+                            """
+                            UPDATE reminders
+                            SET status = 'sent', last_triggered_at = ?, retry_count = 0, last_error = NULL
+                            WHERE id = ? AND user_id = ?
+                            """,
+                            (now_iso, rem_id, owner_uid),
                         )
-                else:
-                    conn.execute(
-                        "UPDATE reminders SET status = 'expired', last_error = ? WHERE id = ?",
-                        ("错过提醒时间超过 12 小时，已自动标为过期（避免扰民）", rem_id),
-                    )
                     _insert_system_card(
                         conn,
+                        user_id=owner_uid,
                         space_id=space_id,
-                        content=f"提醒已过期未补发：{rem['title']}",
+                        content=f"{title}\n{detail}".strip(),
                         card_payload={
-                            "card_type": "reminder_expired",
+                            "card_type": "reminder_fired",
                             "reminder_id": rem_id,
-                            "title": rem["title"],
-                            "trigger_at": rem["trigger_at"],
+                            "title": title,
+                            "detail": detail,
+                            "artifact_id": artifact_id,
+                            "space_id": space_id,
+                            "fired_at": now_iso,
                         },
                         now_iso=now_iso,
                     )
-            stats["expired"] += 1
-            continue
-
-        late_prefix = "[延迟补发] " if age > _LATE_BADGE_THRESHOLD else ""
-        title = f"{late_prefix}⏰ {rem['title']}"
-        link_url = config.APP_PUBLIC_URL
-        if space_id:
-            link_url = f"{config.APP_PUBLIC_URL}/?space={space_id}"
-        elif artifact_id:
-            link_url = f"{config.APP_PUBLIC_URL}/?artifact={artifact_id}"
-
-        detail = rem.get("detail") or "请在 BangBoom 中查看详情。"
-        channels = json.loads(rem.get("channels_json") or '["feishu","bark","web"]')
-        if "bark" not in channels:
-            channels.append("bark")
-
-        dispatch_res = await dispatch_notification(
-            title=title,
-            markdown_body=f"**提醒时间**：{rem['trigger_at']}\n\n{detail}",
-            plain_body=f"{detail} ({rem['trigger_at']})",
-            channels=channels,
-            link_url=link_url,
-            color="orange" if late_prefix else "blue",
-            transport=transport,
-        )
-
-        with get_conn() as conn:
-            if dispatch_res["all_external_failed"]:
-                err_msg = "; ".join(dispatch_res["errors"])[:400]
-                retry_count = int(rem.get("retry_count") or 0) + 1
-                if retry_count < 3:
-                    retry_at = (current + timedelta(minutes=2)).isoformat(timespec="seconds")
-                    conn.execute(
-                        """
-                        UPDATE reminders SET retry_count = ?, trigger_at = ?, last_error = ?
-                        WHERE id = ?
-                        """,
-                        (retry_count, retry_at, err_msg, rem_id),
-                    )
-                    stats["retried"] += 1
-                else:
-                    conn.execute(
-                        """
-                        UPDATE reminders SET status = 'failed', retry_count = ?, last_error = ?
-                        WHERE id = ?
-                        """,
-                        (retry_count, err_msg, rem_id),
-                    )
-                    stats["failed"] += 1
-            else:
-                if rem["kind"] == "cron" and rem.get("cron_expr"):
-                    next_iso = _next_cron_iso(rem["cron_expr"], current)
-                    conn.execute(
-                        """
-                        UPDATE reminders
-                        SET trigger_at = ?, last_triggered_at = ?, retry_count = 0, last_error = NULL
-                        WHERE id = ?
-                        """,
-                        (next_iso, now_iso, rem_id),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE reminders
-                        SET status = 'sent', last_triggered_at = ?, retry_count = 0, last_error = NULL
-                        WHERE id = ?
-                        """,
-                        (now_iso, rem_id),
-                    )
-                _insert_system_card(
-                    conn,
-                    space_id=space_id,
-                    content=f"{title}\n{detail}".strip(),
-                    card_payload={
-                        "card_type": "reminder_fired",
-                        "reminder_id": rem_id,
-                        "title": title,
-                        "detail": detail,
-                        "artifact_id": artifact_id,
-                        "space_id": space_id,
-                        "fired_at": now_iso,
-                    },
-                    now_iso=now_iso,
-                )
-                stats["sent"] += 1
+                    stats["sent"] += 1
 
     # Also execute any due 24h autonomous scheduled jobs (Phase C1).
     try:

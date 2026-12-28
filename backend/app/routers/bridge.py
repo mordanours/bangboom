@@ -11,8 +11,8 @@ from app.services.pc_bridge import (
     disconnect_active_session,
     get_bridge_status,
     get_ws_url_hint,
+    resolve_bridge_token,
     rotate_bridge_token,
-    verify_bridge_token,
 )
 from app.services.security import mask_secret, require_auth
 
@@ -20,13 +20,13 @@ router = APIRouter(prefix="/api/bridge", tags=["bridge"])
 
 
 @router.get("/status")
-async def bridge_status(_user: dict = Depends(require_auth)) -> dict:
-    return get_bridge_status()
+async def bridge_status(user: dict = Depends(require_auth)) -> dict:
+    return get_bridge_status(user_id=user["user_id"])
 
 
 @router.post("/token")
-async def bridge_rotate_token(_user: dict = Depends(require_auth)) -> dict:
-    token = rotate_bridge_token()
+async def bridge_rotate_token(user: dict = Depends(require_auth)) -> dict:
+    token = rotate_bridge_token(user_id=user["user_id"])
     return {
         "token": token,
         "token_masked": mask_secret(token),
@@ -35,8 +35,8 @@ async def bridge_rotate_token(_user: dict = Depends(require_auth)) -> dict:
 
 
 @router.post("/disconnect")
-async def bridge_disconnect(_user: dict = Depends(require_auth)) -> dict:
-    return await disconnect_active_session()
+async def bridge_disconnect(user: dict = Depends(require_auth)) -> dict:
+    return await disconnect_active_session(user_id=user["user_id"])
 
 
 def _extract_ws_token(websocket: WebSocket) -> str:
@@ -77,7 +77,8 @@ async def bridge_websocket(websocket: WebSocket) -> None:
             await websocket.close(code=4001, reason="Unauthorized")
             return
 
-    if not verify_bridge_token(token):
+    owner_uid = resolve_bridge_token(token)
+    if not owner_uid:
         try:
             await websocket.send_json({"type": "error", "detail": "Invalid bridge token"})
         except Exception:
@@ -85,33 +86,39 @@ async def bridge_websocket(websocket: WebSocket) -> None:
         await websocket.close(code=4001, reason="Invalid bridge token")
         return
 
-    session = await bridge_manager.register_connection(
-        websocket,
-        device_name=device_name,
-        os_name=os_name,
-        capabilities=capabilities,
-    )
-
-    try:
-        await websocket.send_json(
-            {
-                "type": "auth_ok",
-                "session_id": session.session_id,
-                "ts": config.now_cst_iso(),
-            }
+    with config.user_scope(owner_uid):
+        session = await bridge_manager.register_connection(
+            websocket,
+            device_name=device_name,
+            os_name=os_name,
+            capabilities=capabilities,
+            user_id=owner_uid,
         )
-        while True:
-            raw_text = await websocket.receive_text()
-            try:
-                payload = json.loads(raw_text)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            reply = await bridge_manager.handle_incoming_message(session.session_id, payload)
-            if reply is not None:
-                await websocket.send_json(reply)
-    except (WebSocketDisconnect, asyncio.CancelledError):
-        pass
-    finally:
-        await bridge_manager.unregister_connection(session.session_id)
+
+        try:
+            await websocket.send_json(
+                {
+                    "type": "auth_ok",
+                    "session_id": session.session_id,
+                    "ts": config.now_cst_iso(),
+                }
+            )
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    payload = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                reply = await bridge_manager.handle_incoming_message(
+                    session.session_id,
+                    payload,
+                    user_id=owner_uid,
+                )
+                if reply is not None:
+                    await websocket.send_json(reply)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        finally:
+            await bridge_manager.unregister_connection(session.session_id, user_id=owner_uid)

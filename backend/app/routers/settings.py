@@ -48,26 +48,28 @@ def _serialize_provider(row: dict) -> dict:
     }
 
 
-def _read_memory_doc(path) -> str:
-    config.ensure_data_dirs()
+def _read_memory_doc(path, user_id: str | None = None) -> str:
+    config.ensure_user_dirs(user_id)
     return path.read_text(encoding="utf-8")
 
 
-def _read_profile_md() -> str:
-    return _read_memory_doc(config.get_runtime_paths()["profile_path"])
+def _read_profile_md(user_id: str | None = None) -> str:
+    return _read_memory_doc(config.get_user_paths(user_id)["profile_path"], user_id=user_id)
 
 
 @router.get("")
-async def get_settings() -> dict:
-    raw = get_all_settings()
+async def get_settings(user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
+    raw = get_all_settings(user_id=uid)
     search_key = decrypt_secret(raw.get("search_api_key_enc", ""))
     feishu_secret = decrypt_secret(raw.get("feishu_secret_enc", ""))
     bark_url = decrypt_secret(raw.get("bark_url_enc", ""))
-    paths = config.get_runtime_paths()
+    paths = config.get_user_paths(uid)
 
     with get_conn() as conn:
         provider_rows = conn.execute(
-            "SELECT * FROM llm_providers ORDER BY is_default DESC, created_at ASC"
+            "SELECT * FROM llm_providers WHERE user_id = ? ORDER BY is_default DESC, created_at ASC",
+            (uid,),
         ).fetchall()
 
     return {
@@ -88,47 +90,51 @@ async def get_settings() -> dict:
         "sft_redact_pii": is_sft_redact_pii_enabled(),
         "sft_stats": get_sft_stats(),
         "providers": [_serialize_provider(dict(r)) for r in provider_rows],
-        "profile_md": _read_memory_doc(paths["profile_path"]),
-        "persona_md": _read_memory_doc(paths["persona_path"]),
-        "global_memory_md": _read_memory_doc(paths["global_memory_path"]),
+        "profile_md": _read_memory_doc(paths["profile_path"], user_id=uid),
+        "persona_md": _read_memory_doc(paths["persona_path"], user_id=uid),
+        "global_memory_md": _read_memory_doc(paths["global_memory_path"], user_id=uid),
         "memory_files_dir": str(paths["memory_dir"]),
     }
 
 
 @router.put("")
-async def update_settings(body: SettingsUpdateRequest) -> dict:
+async def update_settings(
+    body: SettingsUpdateRequest,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
     if body.daily_token_cap is not None:
-        set_setting("daily_token_cap", str(body.daily_token_cap))
+        set_setting("daily_token_cap", str(body.daily_token_cap), user_id=uid)
     if body.max_tool_steps is not None:
-        set_setting("max_tool_steps", str(body.max_tool_steps))
+        set_setting("max_tool_steps", str(body.max_tool_steps), user_id=uid)
     if body.search_provider is not None:
-        set_setting("search_provider", body.search_provider)
+        set_setting("search_provider", body.search_provider, user_id=uid)
     if body.searxng_base_url is not None:
-        set_setting("searxng_base_url", body.searxng_base_url.strip())
+        set_setting("searxng_base_url", body.searxng_base_url.strip(), user_id=uid)
     if body.feishu_webhook_url is not None:
-        set_setting("feishu_webhook_url", body.feishu_webhook_url.strip())
+        set_setting("feishu_webhook_url", body.feishu_webhook_url.strip(), user_id=uid)
 
     if body.clear_search_api_key:
-        set_setting("search_api_key_enc", "")
+        set_setting("search_api_key_enc", "", user_id=uid)
     elif body.search_api_key is not None and body.search_api_key.strip():
-        set_setting("search_api_key_enc", encrypt_secret(body.search_api_key.strip()))
+        set_setting("search_api_key_enc", encrypt_secret(body.search_api_key.strip()), user_id=uid)
 
     if body.clear_feishu_secret:
-        set_setting("feishu_secret_enc", "")
+        set_setting("feishu_secret_enc", "", user_id=uid)
     elif body.feishu_secret is not None and body.feishu_secret.strip():
-        set_setting("feishu_secret_enc", encrypt_secret(body.feishu_secret.strip()))
+        set_setting("feishu_secret_enc", encrypt_secret(body.feishu_secret.strip()), user_id=uid)
 
     if body.clear_bark_url:
-        set_setting("bark_url_enc", "")
+        set_setting("bark_url_enc", "", user_id=uid)
     elif body.bark_url is not None and body.bark_url.strip():
-        set_setting("bark_url_enc", encrypt_secret(body.bark_url.strip()))
+        set_setting("bark_url_enc", encrypt_secret(body.bark_url.strip()), user_id=uid)
 
     if body.sft_logging_enabled is not None:
-        set_setting("sft_logging_enabled", "true" if body.sft_logging_enabled else "false")
+        set_setting("sft_logging_enabled", "true" if body.sft_logging_enabled else "false", user_id=uid)
     if body.sft_redact_pii is not None:
-        set_setting("sft_redact_pii", "true" if body.sft_redact_pii else "false")
+        set_setting("sft_redact_pii", "true" if body.sft_redact_pii else "false", user_id=uid)
 
-    return await get_settings()
+    return await get_settings(user=user)
 
 
 @router.get("/sft-export")
@@ -162,9 +168,9 @@ async def export_sft_dataset_endpoint(
 
 
 @router.put("/profile")
-async def update_profile(body: ProfileUpdateRequest) -> dict:
-    config.ensure_data_dirs()
-    target_path = config.get_runtime_paths()["profile_path"]
+async def update_profile(body: ProfileUpdateRequest, user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
+    target_path = config.ensure_user_dirs(uid)["profile_path"]
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_text(body.content, encoding="utf-8")
     try:
@@ -177,18 +183,18 @@ async def update_profile(body: ProfileUpdateRequest) -> dict:
 
 
 @router.put("/persona")
-async def update_persona(body: ProfileUpdateRequest) -> dict:
-    config.ensure_data_dirs()
-    target_path = config.get_runtime_paths()["persona_path"]
+async def update_persona(body: ProfileUpdateRequest, user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
+    target_path = config.ensure_user_dirs(uid)["persona_path"]
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_text(body.content, encoding="utf-8")
     return {"ok": True, "persona_md": body.content}
 
 
 @router.put("/memory")
-async def update_global_memory(body: ProfileUpdateRequest) -> dict:
-    config.ensure_data_dirs()
-    target_path = config.get_runtime_paths()["global_memory_path"]
+async def update_global_memory(body: ProfileUpdateRequest, user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
+    target_path = config.ensure_user_dirs(uid)["global_memory_path"]
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_text(body.content, encoding="utf-8")
     try:
@@ -206,23 +212,25 @@ async def update_global_memory(body: ProfileUpdateRequest) -> dict:
 
 
 @router.post("/providers")
-async def create_provider(body: ProviderCreateRequest) -> dict:
+async def create_provider(body: ProviderCreateRequest, user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
     now = config.now_cst_iso()
     pid = new_id("prov")
     api_key_enc = encrypt_secret(body.api_key.strip()) if body.api_key.strip() else ""
     with get_conn() as conn:
         if body.is_default:
-            conn.execute("UPDATE llm_providers SET is_default = 0")
+            conn.execute("UPDATE llm_providers SET is_default = 0 WHERE user_id = ?", (uid,))
         supports_vision_db = None if body.supports_vision is None else (1 if body.supports_vision else 0)
         conn.execute(
             """
             INSERT INTO llm_providers
-            (id, name, protocol, base_url, api_key_enc, fast_model, strong_model,
+            (id, user_id, name, protocol, base_url, api_key_enc, fast_model, strong_model,
              is_default, enabled, supports_vision, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pid,
+                uid,
                 body.name.strip(),
                 body.protocol,
                 body.base_url.strip(),
@@ -236,15 +244,26 @@ async def create_provider(body: ProviderCreateRequest) -> dict:
                 now,
             ),
         )
-        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (pid,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM llm_providers WHERE id = ? AND user_id = ?",
+            (pid, uid),
+        ).fetchone()
     return _serialize_provider(dict(row))
 
 
 @router.put("/providers/{provider_id}")
-async def update_provider(provider_id: str, body: ProviderUpdateRequest) -> dict:
+async def update_provider(
+    provider_id: str,
+    body: ProviderUpdateRequest,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
     now = config.now_cst_iso()
     with get_conn() as conn:
-        existing = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        existing = conn.execute(
+            "SELECT * FROM llm_providers WHERE id = ? AND user_id = ?",
+            (provider_id, uid),
+        ).fetchone()
         if not existing:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="模型服务商不存在")
 
@@ -257,7 +276,7 @@ async def update_provider(provider_id: str, body: ProviderUpdateRequest) -> dict
 
         is_default = int(body.is_default) if body.is_default is not None else current["is_default"]
         if is_default:
-            conn.execute("UPDATE llm_providers SET is_default = 0")
+            conn.execute("UPDATE llm_providers SET is_default = 0 WHERE user_id = ?", (uid,))
 
         if "supports_vision" in body.model_fields_set:
             supports_vision_db = None if body.supports_vision is None else (1 if body.supports_vision else 0)
@@ -277,7 +296,7 @@ async def update_provider(provider_id: str, body: ProviderUpdateRequest) -> dict
                 enabled = ?,
                 supports_vision = ?,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 body.name.strip() if body.name is not None else current["name"],
@@ -291,28 +310,42 @@ async def update_provider(provider_id: str, body: ProviderUpdateRequest) -> dict
                 supports_vision_db,
                 now,
                 provider_id,
+                uid,
             ),
         )
-        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM llm_providers WHERE id = ? AND user_id = ?",
+            (provider_id, uid),
+        ).fetchone()
     return _serialize_provider(dict(row))
 
 
 @router.delete("/providers/{provider_id}")
-async def delete_provider(provider_id: str) -> dict:
+async def delete_provider(provider_id: str, user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
     with get_conn() as conn:
-        existing = conn.execute("SELECT id, is_default FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        existing = conn.execute(
+            "SELECT id, is_default FROM llm_providers WHERE id = ? AND user_id = ?",
+            (provider_id, uid),
+        ).fetchone()
         if not existing:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="模型服务商不存在")
-        count = conn.execute("SELECT COUNT(*) AS c FROM llm_providers").fetchone()["c"]
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM llm_providers WHERE user_id = ?",
+            (uid,),
+        ).fetchone()["c"]
         if count <= 1:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="至少保留一个模型服务商配置")
-        conn.execute("DELETE FROM llm_providers WHERE id = ?", (provider_id,))
+        conn.execute("DELETE FROM llm_providers WHERE id = ? AND user_id = ?", (provider_id, uid))
         if existing["is_default"]:
             conn.execute(
                 """
                 UPDATE llm_providers SET is_default = 1
-                WHERE id = (SELECT id FROM llm_providers ORDER BY created_at ASC LIMIT 1)
-                """
+                WHERE id = (
+                    SELECT id FROM llm_providers WHERE user_id = ? ORDER BY created_at ASC LIMIT 1
+                ) AND user_id = ?
+                """,
+                (uid, uid),
             )
     return {"ok": True}
 
@@ -321,7 +354,15 @@ from app.services.notifier import dispatch_notification
 
 
 @router.post("/providers/{provider_id}/test")
-async def test_provider(provider_id: str) -> dict:
+async def test_provider(provider_id: str, user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
+    with get_conn() as conn:
+        exists = conn.execute(
+            "SELECT id FROM llm_providers WHERE id = ? AND user_id = ?",
+            (provider_id, uid),
+        ).fetchone()
+    if not exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="模型服务商不存在")
     try:
         provider = load_provider(provider_id)
     except Exception as exc:

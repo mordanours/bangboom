@@ -13,6 +13,7 @@ import { ApiError, api, getToken, setToken } from "./lib/api";
 import type {
   ActivityResponse,
   ArtifactItem,
+  AuthUser,
   ChatMessage,
   ProgressSnapshot,
   SettingsResponse,
@@ -47,7 +48,9 @@ function useIsDesktop(): boolean {
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authed, setAuthed] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [usingDefaultPw, setUsingDefaultPw] = useState(false);
+  const [registrationMode, setRegistrationMode] = useState<"invite_only" | undefined>(undefined);
 
   const isDesktop = useIsDesktop();
   const [view, setView] = useState<ViewMode>("chat");
@@ -80,6 +83,26 @@ export default function App() {
     text: string;
   } | null>(null);
 
+  const clearTenantState = useCallback(() => {
+    setMessages([]);
+    setSpaces([]);
+    setArtifacts([]);
+    setActivity(null);
+    setSettings(null);
+    setProgress(null);
+    setOpenArtifact(null);
+    setActiveSpaceId(null);
+    setActiveSpaceDetail(null);
+    setQueuedPrompt(null);
+    setPromoteOpen(false);
+    setImportModal({ open: false, targetSpaceId: null, tab: "import" });
+    setSpaceCenterTab("app");
+    setMobileSpacePane("app");
+    setRightRailTab("context");
+    setMobileActivityTab("activity");
+    setView("chat");
+  }, []);
+
   useEffect(() => {
     const check = async () => {
       const token = getToken();
@@ -87,6 +110,7 @@ export default function App() {
         try {
           const st = await api.authStatus();
           setUsingDefaultPw(st.using_default_password);
+          setRegistrationMode(st.registration_mode);
         } catch {
           // ignore
         }
@@ -94,11 +118,18 @@ export default function App() {
         return;
       }
       try {
-        const me = await api.me();
-        setUsingDefaultPw(me.using_default_password);
+        const me = await api.getMe();
+        const isDef = Boolean(me.using_default_password);
+        setUsingDefaultPw(isDef);
+        setCurrentUser({
+          ...me,
+          user_id: me.user_id || me.id,
+          using_default_password: isDef,
+        });
         setAuthed(true);
       } catch {
         setToken(null);
+        setCurrentUser(null);
       } finally {
         setAuthReady(true);
       }
@@ -124,9 +155,11 @@ export default function App() {
       if (err instanceof ApiError && err.status === 401) {
         setToken(null);
         setAuthed(false);
+        setCurrentUser(null);
+        clearTenantState();
       }
     }
-  }, []);
+  }, [clearTenantState]);
 
   const refreshMessages = useCallback(async (spaceId: string | null) => {
     try {
@@ -176,12 +209,20 @@ export default function App() {
 
   useEffect(() => {
     if (!authed) return;
+    const handlePollError = (err: unknown) => {
+      if (err instanceof ApiError && err.status === 401) {
+        setToken(null);
+        setAuthed(false);
+        setCurrentUser(null);
+        clearTenantState();
+      }
+    };
     const timer = window.setInterval(() => {
-      api.getActivity().then(setActivity).catch(() => {});
-      api.getProgress().then(setProgress).catch(() => {});
+      api.getActivity().then(setActivity).catch(handlePollError);
+      api.getProgress().then(setProgress).catch(handlePollError);
     }, 20000);
     return () => window.clearInterval(timer);
-  }, [authed]);
+  }, [authed, clearTenantState]);
 
   const handleEnterSpace = (spaceId: string) => {
     setActiveSpaceId(spaceId);
@@ -244,8 +285,15 @@ export default function App() {
     return (
       <LoginScreen
         usingDefaultPassword={usingDefaultPw}
-        onSuccess={(isDef) => {
+        registrationMode={registrationMode}
+        onSuccess={(isDef, user) => {
+          clearTenantState();
           setUsingDefaultPw(isDef);
+          setCurrentUser({
+            ...user,
+            user_id: user.user_id || user.id,
+            using_default_password: isDef,
+          });
           setAuthed(true);
         }}
       />
@@ -260,8 +308,21 @@ export default function App() {
   const handleLogout = () => {
     setToken(null);
     setAuthed(false);
-    setMessages([]);
-    setOpenArtifact(null);
+    setCurrentUser(null);
+    clearTenantState();
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      let changed = false;
+      for (const key of ["space", "artifact", "tab"]) {
+        if (url.searchParams.has(key)) {
+          url.searchParams.delete(key);
+          changed = true;
+        }
+      }
+      if (changed) {
+        window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+      }
+    }
   };
 
   const renderMainContextRightRail = () => (
@@ -491,7 +552,14 @@ export default function App() {
       );
     }
     if (view === "settings") {
-      return <SettingsPanel settings={settings} onRefresh={refreshGlobal} onLogout={handleLogout} />;
+      return (
+        <SettingsPanel
+          settings={settings}
+          currentUser={currentUser}
+          onRefresh={refreshGlobal}
+          onLogout={handleLogout}
+        />
+      );
     }
 
     if (activeSpaceId && activeSpaceDetail) {

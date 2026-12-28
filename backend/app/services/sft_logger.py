@@ -54,19 +54,26 @@ def _parse_bool_setting(raw: str | None, fallback: bool) -> bool:
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def get_sft_logs_dir() -> Path:
-    return (config.DATA_DIR / "sft_logs").resolve()
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
 
 
-def is_sft_logging_enabled() -> bool:
-    raw = get_setting("sft_logging_enabled", "")
+def get_sft_logs_dir(user_id: str | None = None) -> Path:
+    uid = _resolve_uid(user_id)
+    return config.get_user_paths(uid)["sft_dir"].resolve()
+
+
+def is_sft_logging_enabled(user_id: str | None = None) -> bool:
+    uid = _resolve_uid(user_id)
+    raw = get_setting("sft_logging_enabled", "", user_id=uid)
     if raw.strip():
         return _parse_bool_setting(raw, config.SFT_LOGGING_ENABLED)
     return config.SFT_LOGGING_ENABLED
 
 
-def is_sft_redact_pii_enabled() -> bool:
-    raw = get_setting("sft_redact_pii", "")
+def is_sft_redact_pii_enabled(user_id: str | None = None) -> bool:
+    uid = _resolve_uid(user_id)
+    raw = get_setting("sft_redact_pii", "", user_id=uid)
     if raw.strip():
         return _parse_bool_setting(raw, config.SFT_REDACT_PII)
     return config.SFT_REDACT_PII
@@ -219,13 +226,15 @@ def record_sft_trajectory(
     output_tokens: int = 0,
     error_text: str | None = None,
     force: bool = False,
+    user_id: str | None = None,
 ) -> Path | None:
-    """Append one standard SFT trajectory record as a JSONL line if logging is enabled."""
-    if not force and not is_sft_logging_enabled():
+    """Append one standard SFT trajectory record under the active user's sft_dir."""
+    uid = _resolve_uid(user_id)
+    if not force and not is_sft_logging_enabled(user_id=uid):
         return None
 
     try:
-        redact_pii = is_sft_redact_pii_enabled()
+        redact_pii = is_sft_redact_pii_enabled(user_id=uid)
         norm_messages = serialize_messages_openai(messages, redact_pii=redact_pii)
         tool_names: list[str] = []
         tool_call_count = 0
@@ -238,13 +247,14 @@ def record_sft_trajectory(
 
         now_iso = config.now_cst_iso()
         day_str = config.now_cst().strftime("%Y-%m-%d")
-        logs_dir = get_sft_logs_dir()
+        logs_dir = get_sft_logs_dir(user_id=uid)
         logs_dir.mkdir(parents=True, exist_ok=True)
         out_path = logs_dir / f"{day_str}.jsonl"
 
         record: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "trajectory_id": new_id("trj"),
+            "user_id": uid,
             "task_id": task_id,
             "recorded_at": now_iso,
             "space_id": space_id,
@@ -275,8 +285,11 @@ def record_sft_trajectory(
         return None
 
 
-def iter_raw_trajectories(logs_dir: Path | None = None) -> Iterator[dict[str, Any]]:
-    target_dir = logs_dir or get_sft_logs_dir()
+def iter_raw_trajectories(
+    logs_dir: Path | None = None,
+    user_id: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    target_dir = logs_dir or get_sft_logs_dir(user_id=user_id)
     if not target_dir.exists() or not target_dir.is_dir():
         return
     for path in sorted(target_dir.glob("*.jsonl")):
@@ -296,8 +309,12 @@ def iter_raw_trajectories(logs_dir: Path | None = None) -> Iterator[dict[str, An
             continue
 
 
-def get_sft_stats(logs_dir: Path | None = None) -> dict[str, Any]:
-    target_dir = logs_dir or get_sft_logs_dir()
+def get_sft_stats(
+    logs_dir: Path | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
+    target_dir = logs_dir or get_sft_logs_dir(user_id=uid)
     files = sorted(target_dir.glob("*.jsonl")) if target_dir.exists() else []
     total_bytes = sum(p.stat().st_size for p in files if p.is_file())
     total_records = 0
@@ -318,8 +335,8 @@ def get_sft_stats(logs_dir: Path | None = None) -> dict[str, Any]:
             tool_counts[str(tn)] = tool_counts.get(str(tn), 0) + 1
 
     return {
-        "enabled": is_sft_logging_enabled(),
-        "redact_pii": is_sft_redact_pii_enabled(),
+        "enabled": is_sft_logging_enabled(user_id=uid),
+        "redact_pii": is_sft_redact_pii_enabled(user_id=uid),
         "log_dir": str(target_dir),
         "file_count": len(files),
         "total_records": total_records,
@@ -448,6 +465,7 @@ def export_sft_records(
     include_reasoning: bool = False,
     include_metadata: bool = False,
     dedup: bool = True,
+    user_id: str | None = None,
 ) -> list[dict[str, Any]]:
     norm_fmt = (fmt or "openai").strip().lower()
     if norm_fmt not in {"openai", "sharegpt"}:
@@ -456,7 +474,7 @@ def export_sft_records(
     seen: set[str] = set()
     exported: list[dict[str, Any]] = []
 
-    for rec in iter_raw_trajectories(logs_dir):
+    for rec in iter_raw_trajectories(logs_dir, user_id=user_id):
         if only_succeeded and rec.get("status") != "succeeded":
             continue
         tc_count = int(rec.get("tool_call_count") or 0)

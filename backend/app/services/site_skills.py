@@ -15,11 +15,23 @@ _DOMAIN_VALID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:
 
 
 def get_skills_dir() -> Path:
-    """Resolve site skills directory (overrideable via SITE_SKILLS_DIR env var)."""
+    """Resolve shared built-in read-only site skills directory (overrideable via SITE_SKILLS_DIR env var)."""
     raw = os.getenv("SITE_SKILLS_DIR", "").strip()
     if raw:
         return Path(raw).expanduser().resolve()
     return (config.PROJECT_ROOT / "data" / "skills").resolve()
+
+
+def get_user_skills_dir(user_id: str | None = None) -> Path | None:
+    """Resolve a non-admin user's isolated custom skills directory under get_user_paths(uid)."""
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    if uid == config.DEFAULT_ADMIN_USER_ID:
+        return None
+    user_dir = (config.get_user_paths(uid)["data_dir"] / "skills").resolve()
+    shared_dir = get_skills_dir()
+    if user_dir == shared_dir:
+        return None
+    return user_dir
 
 
 def _unquote_scalar(raw: str) -> str:
@@ -159,32 +171,47 @@ def _parse_skill_file(path: Path) -> dict[str, Any]:
     }
 
 
-def _load_all_skills() -> list[dict[str, Any]]:
-    skills_dir = get_skills_dir()
+def _load_skills_from_dir(skills_dir: Path, seen_names: set[str]) -> list[dict[str, Any]]:
     if not skills_dir.exists() or not skills_dir.is_dir():
         return []
-
+    base_dir = skills_dir.resolve()
     skills: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
     try:
-        candidates = sorted(skills_dir.glob("*.md"))
+        candidates = sorted(base_dir.glob("*.md"))
     except OSError as exc:
-        logger.warning("Failed to list site skills directory %s: %s", skills_dir, exc)
+        logger.warning("Failed to list site skills directory %s: %s", base_dir, exc)
         return []
 
     for md_path in candidates:
-        if not md_path.is_file():
+        try:
+            resolved = md_path.resolve()
+        except OSError as exc:
+            logger.warning("Skipping unresolvable site skill card %s: %s", md_path, exc)
+            continue
+        if not resolved.is_relative_to(base_dir):
+            logger.warning("Blocked path traversal / symlink escape in site skill card %s", md_path)
+            continue
+        if not resolved.is_file():
             continue
         try:
-            card = _parse_skill_file(md_path)
+            card = _parse_skill_file(resolved)
         except Exception as exc:
-            logger.warning("Skipping invalid site skill card %s: %s", md_path, exc)
+            logger.warning("Skipping invalid site skill card %s: %s", resolved, exc)
             continue
         if card["name"] in seen_names:
-            logger.warning("Skipping duplicate site skill name '%s' in %s", card["name"], md_path)
+            logger.warning("Skipping duplicate site skill name '%s' in %s", card["name"], resolved)
             continue
         seen_names.add(card["name"])
         skills.append(card)
+    return skills
+
+
+def _load_all_skills(user_id: str | None = None) -> list[dict[str, Any]]:
+    seen_names: set[str] = set()
+    skills = _load_skills_from_dir(get_skills_dir(), seen_names)
+    user_skills_dir = get_user_skills_dir(user_id)
+    if user_skills_dir is not None:
+        skills.extend(_load_skills_from_dir(user_skills_dir, seen_names))
     return skills
 
 
@@ -207,25 +234,25 @@ def _domain_matches(host: str, domain_suffix: str) -> bool:
     return host == domain_suffix or host.endswith(f".{domain_suffix}")
 
 
-def list_skills() -> list[dict[str, Any]]:
-    """Return metadata for all valid site skill cards (without full markdown bodies)."""
+def list_skills(*, user_id: str | None = None) -> list[dict[str, Any]]:
+    """Return metadata for all valid site skill cards visible to the user (without full markdown bodies)."""
     return [
         {
             "name": s["name"],
             "domains": list(s["domains"]),
             "description": s["description"],
         }
-        for s in _load_all_skills()
+        for s in _load_all_skills(user_id=user_id)
     ]
 
 
-def match_skills(url_or_domain: str) -> list[dict[str, Any]]:
+def match_skills(url_or_domain: str, *, user_id: str | None = None) -> list[dict[str, Any]]:
     """Match site skill cards against a URL or hostname by domain suffix."""
     host = _extract_hostname(url_or_domain)
     if not host:
         return []
     matched: list[dict[str, Any]] = []
-    for skill in _load_all_skills():
+    for skill in _load_all_skills(user_id=user_id):
         if any(_domain_matches(host, dom) for dom in skill["domains"]):
             matched.append(
                 {
@@ -237,12 +264,12 @@ def match_skills(url_or_domain: str) -> list[dict[str, Any]]:
     return matched
 
 
-def get_skill(name: str) -> dict[str, Any] | None:
+def get_skill(name: str, *, user_id: str | None = None) -> dict[str, Any] | None:
     """Return a single skill card including its markdown body, or None if not found."""
     target = str(name or "").strip()
     if not target:
         return None
-    for skill in _load_all_skills():
+    for skill in _load_all_skills(user_id=user_id):
         if skill["name"] == target:
             return {
                 "name": skill["name"],

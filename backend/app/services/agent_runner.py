@@ -52,9 +52,17 @@ def _is_space_app_generation_request(user_text: str) -> bool:
     return False
 
 
-def _load_user_message_text(user_msg_id: str) -> str:
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
+def _load_user_message_text(user_msg_id: str, user_id: str | None = None) -> str:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        row = conn.execute("SELECT content FROM messages WHERE id = ?", (user_msg_id,)).fetchone()
+        row = conn.execute(
+            "SELECT content FROM messages WHERE id = ? AND user_id = ?",
+            (user_msg_id, uid),
+        ).fetchone()
     return str(row["content"] or "") if row else ""
 
 
@@ -118,11 +126,14 @@ def _build_lean_ollama_app_messages(
     space_id: str,
     user_text: str,
     prefetched_pages: list[dict[str, Any]] | None = None,
+    user_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build a compact prompt without 20+ tool schemas so small local models get ~5K extra context."""
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT name, description, board_json FROM spaces WHERE id = ?", (space_id,)
+            "SELECT name, description, board_json FROM spaces WHERE id = ? AND user_id = ?",
+            (space_id, uid),
         ).fetchone()
     if not row:
         return [{"role": "user", "content": user_text}]
@@ -264,6 +275,7 @@ def _extract_standalone_html_block(text: str) -> str | None:
 
 @dataclass
 class TaskStreamBus:
+    user_id: str = config.DEFAULT_ADMIN_USER_ID
     history: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     subscribers: list[asyncio.Queue] = field(default_factory=list)
     finished: bool = False
@@ -283,24 +295,51 @@ _BUSES: dict[str, TaskStreamBus] = {}
 _BG_TASKS: set[asyncio.Task] = set()
 
 
-def get_or_create_bus(task_id: str) -> TaskStreamBus:
+def get_or_create_bus(task_id: str, user_id: str | None = None) -> TaskStreamBus:
+    uid = _resolve_uid(user_id)
     bus = _BUSES.get(task_id)
     if bus is None:
-        bus = TaskStreamBus()
+        bus = TaskStreamBus(user_id=uid)
         _BUSES[task_id] = bus
+    elif bus.user_id != uid:
+        raise PermissionError(f"任务 {task_id} 不属于当前用户")
     return bus
+
+
+def can_access_task(task_id: str, user_id: str) -> bool:
+    """Return True iff task_id is owned by user_id (checked against live bus or DB)."""
+    try:
+        uid = config.validate_user_id(user_id)
+    except ValueError:
+        return False
+    bus = _BUSES.get(task_id)
+    if bus is not None:
+        return bus.user_id == uid
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+    return bool(row and row["user_id"] == uid)
 
 
 def format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def subscribe_task_sse(task_id: str) -> AsyncIterator[str]:
+async def subscribe_task_sse(task_id: str, user_id: str | None = None) -> AsyncIterator[str]:
+    uid = _resolve_uid(user_id)
     bus = _BUSES.get(task_id)
+    if bus is not None and bus.user_id != uid:
+        yield format_sse("error", {"message": "任务不存在"})
+        return
     if bus is None:
         # Fallback to DB state if server restarted or task finished earlier.
         with get_conn() as conn:
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+                (task_id, uid),
+            ).fetchone()
         if not row:
             yield format_sse("error", {"message": "任务不存在"})
             return
@@ -335,17 +374,24 @@ async def subscribe_task_sse(task_id: str) -> AsyncIterator[str]:
             bus.subscribers.remove(q)
 
 
-def _update_task_steps(task_id: str, steps: list[dict[str, Any]], token_total: int, status: str | None = None) -> None:
+def _update_task_steps(
+    task_id: str,
+    steps: list[dict[str, Any]],
+    token_total: int,
+    status: str | None = None,
+    user_id: str | None = None,
+) -> None:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         if status:
             conn.execute(
-                "UPDATE tasks SET steps_json = ?, token_total = ?, status = ? WHERE id = ?",
-                (json.dumps(steps, ensure_ascii=False), token_total, status, task_id),
+                "UPDATE tasks SET steps_json = ?, token_total = ?, status = ? WHERE id = ? AND user_id = ?",
+                (json.dumps(steps, ensure_ascii=False), token_total, status, task_id, uid),
             )
         else:
             conn.execute(
-                "UPDATE tasks SET steps_json = ?, token_total = ? WHERE id = ?",
-                (json.dumps(steps, ensure_ascii=False), token_total, task_id),
+                "UPDATE tasks SET steps_json = ?, token_total = ? WHERE id = ? AND user_id = ?",
+                (json.dumps(steps, ensure_ascii=False), token_total, task_id, uid),
             )
 
 
@@ -357,9 +403,33 @@ async def run_agent_task(
     attachment_ids: list[str] | None = None,
     provider_id: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
-    bus = get_or_create_bus(task_id)
-    max_steps = max(1, min(int(get_setting("max_tool_steps", "8") or 8), 20))
+    effective_uid = _resolve_uid(user_id)
+    with config.user_scope(effective_uid):
+        return await _run_agent_task_scoped(
+            task_id=task_id,
+            space_id=space_id,
+            user_msg_id=user_msg_id,
+            attachment_ids=attachment_ids,
+            provider_id=provider_id,
+            transport=transport,
+            effective_uid=effective_uid,
+        )
+
+
+async def _run_agent_task_scoped(
+    *,
+    task_id: str,
+    space_id: str | None,
+    user_msg_id: str,
+    attachment_ids: list[str] | None = None,
+    provider_id: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    effective_uid: str,
+) -> dict[str, Any]:
+    bus = get_or_create_bus(task_id, user_id=effective_uid)
+    max_steps = max(1, min(int(get_setting("max_tool_steps", "8", user_id=effective_uid) or 8), 20))
     ctx = ToolExecContext(
         task_id=task_id,
         current_space_id=space_id,
@@ -383,12 +453,12 @@ async def run_agent_task(
 
     try:
         try:
-            active_prov = load_provider(provider_id)
+            active_prov = load_provider(provider_id, user_id=effective_uid)
             is_ollama_space = bool(space_id) and active_prov.get("protocol") == "ollama"
         except Exception:
             is_ollama_space = False
 
-        user_prompt_text = _load_user_message_text(user_msg_id)
+        user_prompt_text = _load_user_message_text(user_msg_id, user_id=effective_uid)
         if is_ollama_space and space_id and _is_space_app_generation_request(user_prompt_text):
             lean_ollama_app_mode = True
             prefetched_pages = await _prefetch_urls_for_lean_mode(user_prompt_text, transport=transport)
@@ -396,9 +466,10 @@ async def run_agent_task(
                 space_id,
                 user_prompt_text,
                 prefetched_pages=prefetched_pages,
+                user_id=effective_uid,
             )
         else:
-            messages = build_agent_messages(space_id)
+            messages = build_agent_messages(space_id, user_id=effective_uid)
             if attachment_ids:
                 messages.append(
                     {
@@ -530,8 +601,8 @@ async def run_agent_task(
                 }
                 steps_log.append(step_entry)
                 bus.publish("tool_start", step_entry)
-                _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens)
-                bus.publish("progress_updated", build_progress_snapshot())
+                _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
+                bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
 
                 try:
                     result = await execute_tool(tc.name, tc.arguments, ctx)
@@ -551,8 +622,8 @@ async def run_agent_task(
                     ev_name, ev_payload = ctx.events.pop(0)
                     bus.publish(ev_name, ev_payload)
 
-                _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens)
-                bus.publish("progress_updated", build_progress_snapshot())
+                _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
+                bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
                 messages.append(
                     {
                         "role": "tool",
@@ -584,8 +655,8 @@ async def run_agent_task(
                         }
                         steps_log.append(verify_fail_step)
                         bus.publish("tool_end", verify_fail_step)
-                        _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens)
-                        bus.publish("progress_updated", build_progress_snapshot())
+                        _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
+                        bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
 
                         # One bounded automatic self-repair turn feeding exact verifier errors back.
                         repair_note = (
@@ -719,11 +790,12 @@ async def run_agent_task(
             conn.execute(
                 """
                 INSERT INTO messages
-                (id, space_id, task_id, role, content, attachments_json, model_used, input_tokens, output_tokens, created_at)
-                VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?)
+                (id, user_id, space_id, task_id, role, content, attachments_json, model_used, input_tokens, output_tokens, created_at)
+                VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assistant_msg_id,
+                    effective_uid,
                     space_id,
                     task_id,
                     final_content,
@@ -738,7 +810,7 @@ async def run_agent_task(
                 """
                 UPDATE tasks
                 SET status = ?, steps_json = ?, token_total = ?, finished_at = ?
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
                 (
                     final_status,
@@ -746,18 +818,36 @@ async def run_agent_task(
                     total_input_tokens + total_output_tokens,
                     now if final_status == "succeeded" else None,
                     task_id,
+                    effective_uid,
                 ),
             )
             if space_id:
-                conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now, space_id))
+                conn.execute(
+                    "UPDATE spaces SET updated_at = ? WHERE id = ? AND user_id = ?",
+                    (now, space_id, effective_uid),
+                )
 
         # Best-effort real-time FTS5 memory indexing for user + assistant turn.
         try:
             from app.services.memory_engine import index_message_row
 
             if user_msg_id and user_prompt_text:
-                index_message_row(msg_id=user_msg_id, role="user", content=user_prompt_text, space_id=space_id, created_at=now)
-            index_message_row(msg_id=assistant_msg_id, role="assistant", content=final_content, space_id=space_id, created_at=now)
+                index_message_row(
+                    msg_id=user_msg_id,
+                    role="user",
+                    content=user_prompt_text,
+                    space_id=space_id,
+                    created_at=now,
+                    user_id=effective_uid,
+                )
+            index_message_row(
+                msg_id=assistant_msg_id,
+                role="assistant",
+                content=final_content,
+                space_id=space_id,
+                created_at=now,
+                user_id=effective_uid,
+            )
         except Exception:
             pass
 
@@ -779,7 +869,7 @@ async def run_agent_task(
             "steps": steps_log,
         }
         bus.publish("done", done_payload)
-        bus.publish("progress_updated", build_progress_snapshot())
+        bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
 
         # Best-effort SFT trajectory logging (no-op unless sft_logging_enabled is on).
         trajectory_messages = list(messages)
@@ -801,11 +891,12 @@ async def run_agent_task(
             tools=TOOL_SPECS,
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
+            user_id=effective_uid,
         )
 
         # Best-effort rolling history compression in background.
         if transport is None:
-            asyncio.create_task(maybe_compress_history(space_id))
+            asyncio.create_task(maybe_compress_history(space_id, user_id=effective_uid))
 
         return done_payload
 
@@ -825,13 +916,14 @@ async def run_agent_task(
                 input_tokens=total_input_tokens,
                 output_tokens=total_output_tokens,
                 error_text=err_text,
+                user_id=effective_uid,
             )
         with get_conn() as conn:
             conn.execute(
                 """
                 UPDATE tasks
                 SET status = 'failed', steps_json = ?, error_text = ?, token_total = ?, finished_at = ?
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
                 (
                     json.dumps(steps_log, ensure_ascii=False),
@@ -839,15 +931,19 @@ async def run_agent_task(
                     total_input_tokens + total_output_tokens,
                     now,
                     task_id,
+                    effective_uid,
                 ),
             )
         bus.publish("error", {"task_id": task_id, "message": err_text})
-        bus.publish("progress_updated", build_progress_snapshot())
+        bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
         return {"task_id": task_id, "status": "failed", "error": err_text}
 
 
-def spawn_agent_task(**kwargs) -> asyncio.Task:
-    task = asyncio.create_task(run_agent_task(**kwargs))
+def spawn_agent_task(*, user_id: str | None = None, **kwargs) -> asyncio.Task:
+    effective_uid = _resolve_uid(user_id)
+    if "task_id" in kwargs and kwargs["task_id"]:
+        get_or_create_bus(str(kwargs["task_id"]), user_id=effective_uid)
+    task = asyncio.create_task(run_agent_task(user_id=effective_uid, **kwargs))
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
     return task

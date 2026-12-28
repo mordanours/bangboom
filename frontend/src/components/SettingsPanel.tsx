@@ -15,19 +15,24 @@ import {
   Save,
   Send,
   Shield,
+  Ticket,
   Trash2,
   Unplug,
+  Users,
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
 import type {
+  AuthUser,
   BridgeStatusResponse,
   BridgeTokenResponse,
   ConnectorAuthKind,
   ConnectorCatalogItem,
   ConnectorRecord,
   FeishuBotConfigResponse,
+  InviteCodeItem,
   LLMProviderItem,
+  ManagedUserItem,
   ProtocolType,
   ProviderTestResult,
   SearchProviderType,
@@ -37,6 +42,7 @@ import type {
 
 interface Props {
   settings: SettingsResponse | null;
+  currentUser: AuthUser | null;
   onRefresh: () => Promise<void>;
   onLogout: () => void;
 }
@@ -316,7 +322,10 @@ function ProviderCard({
   );
 }
 
-export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
+export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Props) {
+  const isAdmin = currentUser?.role === "admin";
+  const selfUserId = currentUser?.user_id || currentUser?.id || "";
+
   const [dailyCap, setDailyCap] = useState(500000);
   const [maxSteps, setMaxSteps] = useState(8);
   const [savingBudget, setSavingBudget] = useState(false);
@@ -412,6 +421,35 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
   const [disconnectingBridge, setDisconnectingBridge] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
+  // Admin Invite Codes & Users state
+  const [invites, setInvites] = useState<InviteCodeItem[]>([]);
+  const [managedUsers, setManagedUsers] = useState<ManagedUserItem[]>([]);
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminError, setAdminError] = useState<string | null>(null);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  const [newInviteLabel, setNewInviteLabel] = useState("");
+  const [newInviteMaxUses, setNewInviteMaxUses] = useState(1);
+  const [newInviteExpiresDays, setNewInviteExpiresDays] = useState(7);
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
+  const [busyInviteId, setBusyInviteId] = useState<string | null>(null);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
+
+  const loadAdminData = useCallback(async () => {
+    if (!isAdmin) return;
+    setAdminLoading(true);
+    setAdminError(null);
+    try {
+      const [invRes, usrRes] = await Promise.all([api.listInvites(), api.listUsers()]);
+      setInvites(invRes.invites || []);
+      setManagedUsers(usrRes.users || []);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "加载邀请码与用户列表失败");
+    } finally {
+      setAdminLoading(false);
+    }
+  }, [isAdmin]);
+
   const loadVault = useCallback(async () => {
     setVaultLoading(true);
     setVaultError(null);
@@ -465,6 +503,15 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
     void loadConnectors();
     void loadBridge();
   }, [loadVault, loadConnectors, loadBridge]);
+
+  useEffect(() => {
+    if (isAdmin) {
+      void loadAdminData();
+    } else {
+      setInvites([]);
+      setManagedUsers([]);
+    }
+  }, [isAdmin, loadAdminData]);
 
   useEffect(() => {
     if (!settings) return;
@@ -626,10 +673,85 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
       await api.changePassword(curPw, newPw);
       setCurPw("");
       setNewPw("");
-      setStatusMsg("管理员口令已更新");
+      setStatusMsg("登录口令已更新");
       setTimeout(() => setStatusMsg(null), 2500);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "口令修改失败");
+    }
+  };
+
+  const handleCreateInvite = async (e: FormEvent) => {
+    e.preventDefault();
+    const maxUses = Math.max(1, Math.min(1000, Math.round(newInviteMaxUses || 1)));
+    const expiresDays = Math.max(1, Math.min(365, Math.round(newInviteExpiresDays || 7)));
+    setCreatingInvite(true);
+    setAdminError(null);
+    setAdminNotice(null);
+    try {
+      const created = await api.createInvite({
+        ...(newInviteLabel.trim() ? { label: newInviteLabel.trim() } : {}),
+        max_uses: maxUses,
+        expires_days: expiresDays,
+      });
+      setNewInviteLabel("");
+      setNewInviteMaxUses(1);
+      setNewInviteExpiresDays(7);
+      await loadAdminData();
+      setAdminNotice(`已生成邀请码 ${created.code}`);
+      setTimeout(() => setAdminNotice(null), 3500);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "生成邀请码失败");
+    } finally {
+      setCreatingInvite(false);
+    }
+  };
+
+  const handleCopyInviteLink = async (inv: InviteCodeItem) => {
+    const link = `${window.location.origin}/?invite=${encodeURIComponent(inv.code)}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopiedInviteId(inv.id);
+      setAdminError(null);
+      setTimeout(() => setCopiedInviteId((cur) => (cur === inv.id ? null : cur)), 2000);
+    } catch {
+      setAdminError(`剪贴板写入失败，请手动复制邀请链接：${link}`);
+    }
+  };
+
+  const handleRevokeInvite = async (inv: InviteCodeItem) => {
+    if (!confirm(`确认撤销邀请码「${inv.code}」？撤销后将不可用于注册。`)) return;
+    setBusyInviteId(inv.id);
+    setAdminError(null);
+    setAdminNotice(null);
+    try {
+      await api.deleteInvite(inv.id);
+      await loadAdminData();
+      setAdminNotice(`已撤销邀请码 ${inv.code}`);
+      setTimeout(() => setAdminNotice(null), 2500);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "撤销邀请码失败");
+    } finally {
+      setBusyInviteId(null);
+    }
+  };
+
+  const handleToggleUserEnabled = async (user: ManagedUserItem) => {
+    const nextEnabled = !user.enabled;
+    if (!nextEnabled && !confirm(`确认停用账户「${user.username}」？停用后该用户当前登录将立即失效。`)) {
+      return;
+    }
+    setBusyUserId(user.id);
+    setAdminError(null);
+    setAdminNotice(null);
+    try {
+      await api.setUserEnabled(user.id, nextEnabled);
+      await loadAdminData();
+      setAdminNotice(`${nextEnabled ? "已启用" : "已停用"}账户 ${user.username}`);
+      setTimeout(() => setAdminNotice(null), 2500);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "更新用户状态失败");
+    } finally {
+      setBusyUserId(null);
     }
   };
 
@@ -906,8 +1028,8 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
   return (
     <div className="h-full overflow-y-auto bg-[#faf9f5] px-5 sm:px-8 py-6 pb-12">
       <div className="max-w-[820px] mx-auto space-y-8">
-        <div className="pb-4 border-b border-[#dedcd1] flex items-end justify-between gap-3">
-          <div>
+        <div className="pb-4 border-b border-[#dedcd1] flex flex-wrap items-end justify-between gap-3">
+          <div className="min-w-0">
             <div className="font-mono-label text-[11px] text-[#87867f]">
               BYOK · SEARCH · NOTIFICATIONS · PROFILE
             </div>
@@ -916,10 +1038,31 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
               全部密钥经 Fernet 加密存储于 SQLite，接口读取一律脱敏掩码返回。
             </p>
           </div>
-          <button type="button" onClick={onLogout} className="btn-secondary">
-            <LogOut className="w-3.5 h-3.5" />
-            <span>退出登录</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {currentUser && (
+              <div
+                className="inline-flex items-center gap-2 h-[36px] px-3 rounded-full bg-[#f5f4ed] border border-[#dedcd1]"
+                title={`@${currentUser.username}`}
+              >
+                <span className="text-[13px] font-medium text-[#141413] max-w-[160px] truncate">
+                  {currentUser.display_name || currentUser.username}
+                </span>
+                <span
+                  className={
+                    currentUser.role === "admin"
+                      ? "badge-new !h-[18px] !px-1.5 !text-[10px]"
+                      : "font-mono-label text-[10px] px-1.5 h-[18px] inline-flex items-center rounded-[4px] bg-[#e8e6dc] border border-[#c2c0b6] text-[#5e5d59]"
+                  }
+                >
+                  {currentUser.role === "admin" ? "ADMIN" : "USER"}
+                </span>
+              </div>
+            )}
+            <button type="button" onClick={onLogout} className="btn-secondary">
+              <LogOut className="w-3.5 h-3.5" />
+              <span>退出登录</span>
+            </button>
+          </div>
         </div>
 
         {statusMsg && (
@@ -1700,7 +1843,7 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
                       </span>
                     )}
                     <span className="text-[12px] text-[#5e5d59]">
-                      飞书机器人私聊事件回调（单人 open_id 白名单）
+                      飞书机器人私聊事件回调（个人 open_id 白名单）
                     </span>
                   </div>
                   <span className="font-mono text-[11px] text-[#87867f]">
@@ -1716,8 +1859,7 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
                     <div className="text-[11.5px] text-[#5e5d59] font-mono break-all">
                       请求网址（Event Callback URL）：
                       <span className="text-[#141413] select-all ml-1">
-                        {feishuBotCfg?.callback_url_hint ||
-                          "https://mordanours.site/api/connectors/feishu/events"}
+                        {feishuBotCfg?.callback_url_hint || "正在加载当前账户回调地址..."}
                       </span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -2264,10 +2406,305 @@ export function SettingsPanel({ settings, onRefresh, onLogout }: Props) {
           />
         </section>
 
+        {/* Admin-Only Invite Codes & Users Management */}
+        {isAdmin && (
+          <section className="space-y-4">
+            <div className="pb-2.5 border-b border-[#dedcd1] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Users className="w-3.5 h-3.5 text-[#141413] shrink-0" />
+                <span className="font-mono-label text-[12px] text-[#141413] truncate">
+                  INVITE CODES & USERS · 邀请码与成员管理
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadAdminData()}
+                className="btn-icon shrink-0"
+                title="刷新邀请码与用户列表"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${adminLoading ? "animate-spin" : ""}`} />
+              </button>
+            </div>
+
+            <div className="rounded-[16px] bg-[#f5f4ed] border border-[#dedcd1] p-5 space-y-5">
+              {adminError && (
+                <div
+                  role="alert"
+                  className="text-[12.5px] bg-[#e8e6dc] border border-[#c2c0b6] border-l-2 border-l-[#141413] rounded-[8px] px-3.5 py-2 text-[#141413]"
+                >
+                  {adminError}
+                </div>
+              )}
+
+              {adminNotice && (
+                <div className="text-[12.5px] bg-[#141413] text-[#faf9f5] rounded-[8px] px-3.5 py-2">
+                  {adminNotice}
+                </div>
+              )}
+
+              {/* Invite Codes */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-mono-label text-[11px] text-[#5e5d59]">
+                    <Ticket className="w-3.5 h-3.5" />
+                    <span>{String(invites.length).padStart(2, "0")} INVITE CODES</span>
+                  </span>
+                </div>
+
+                <form
+                  onSubmit={handleCreateInvite}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end rounded-[10px] bg-[#faf9f5] border border-[#dedcd1] p-3"
+                >
+                  <div className="sm:col-span-5">
+                    <label
+                      htmlFor="invite-label"
+                      className="block font-mono-label text-[10px] text-[#87867f] mb-1"
+                    >
+                      LABEL
+                    </label>
+                    <input
+                      id="invite-label"
+                      type="text"
+                      value={newInviteLabel}
+                      onChange={(e) => setNewInviteLabel(e.target.value)}
+                      placeholder="备注标签（可选）"
+                      className="w-full h-[34px] px-3 text-[13px] rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1] focus:outline-none focus:border-[#141413]"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor="invite-max-uses"
+                      className="block font-mono-label text-[10px] text-[#87867f] mb-1"
+                    >
+                      MAX USES
+                    </label>
+                    <input
+                      id="invite-max-uses"
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={newInviteMaxUses}
+                      onChange={(e) => setNewInviteMaxUses(Number(e.target.value) || 1)}
+                      className="w-full h-[34px] px-2.5 text-[13px] font-mono rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1] focus:outline-none focus:border-[#141413]"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor="invite-days"
+                      className="block font-mono-label text-[10px] text-[#87867f] mb-1"
+                    >
+                      DAYS
+                    </label>
+                    <input
+                      id="invite-days"
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={newInviteExpiresDays}
+                      onChange={(e) => setNewInviteExpiresDays(Number(e.target.value) || 7)}
+                      className="w-full h-[34px] px-2.5 text-[13px] font-mono rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1] focus:outline-none focus:border-[#141413]"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <button
+                      type="submit"
+                      disabled={creatingInvite}
+                      className="btn-primary w-full !h-[34px] !px-3 !text-[12.5px] !rounded-[8px]"
+                    >
+                      {creatingInvite ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="w-3.5 h-3.5" />
+                      )}
+                      <span>生成邀请码</span>
+                    </button>
+                  </div>
+                </form>
+
+                {invites.length === 0 ? (
+                  <div className="text-[12.5px] text-[#87867f] py-2">
+                    {adminLoading ? "加载邀请码中..." : "暂无邀请码，点击上方按钮即可生成。"}
+                  </div>
+                ) : (
+                  <div className="border-t border-[#dedcd1] divide-y divide-[#dedcd1]">
+                    {invites.map((inv) => {
+                      const isExpired = Boolean(
+                        inv.expires_at && new Date(inv.expires_at).getTime() <= Date.now()
+                      );
+                      const isExhausted = inv.used_count >= inv.max_uses;
+                      const isActive = inv.enabled && !isExpired && !isExhausted;
+                      const statusLabel = !inv.enabled
+                        ? "REVOKED"
+                        : isExpired
+                        ? "EXPIRED"
+                        : isExhausted
+                        ? "EXHAUSTED"
+                        : "ACTIVE";
+
+                      return (
+                        <div
+                          key={inv.id}
+                          className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0 flex flex-wrap items-center gap-2">
+                            <span className="code-chip !text-[12px] select-all">{inv.code}</span>
+                            <span
+                              className={
+                                isActive
+                                  ? "badge-new !h-[18px] !px-1.5 !text-[10px]"
+                                  : "font-mono-label text-[10px] px-1.5 h-[18px] inline-flex items-center rounded-[4px] bg-[#e8e6dc] border border-[#c2c0b6] text-[#5e5d59]"
+                              }
+                            >
+                              {statusLabel}
+                            </span>
+                            {inv.label && (
+                              <span className="text-[12.5px] text-[#141413] truncate max-w-[180px]">
+                                {inv.label}
+                              </span>
+                            )}
+                            <span className="font-mono text-[11.5px] text-[#5e5d59]">
+                              {inv.used_count}/{inv.max_uses}
+                            </span>
+                            <span className="font-mono text-[11px] text-[#87867f]">
+                              {inv.expires_at ? `到期 ${inv.expires_at.slice(0, 10)}` : "长期有效"}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyInviteLink(inv)}
+                              className="btn-small"
+                              title="复制注册邀请链接"
+                            >
+                              {copiedInviteId === inv.id ? (
+                                <Check className="w-3 h-3" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              <span>{copiedInviteId === inv.id ? "已复制" : "复制链接"}</span>
+                            </button>
+                            {inv.enabled && (
+                              <button
+                                type="button"
+                                disabled={busyInviteId === inv.id}
+                                onClick={() => void handleRevokeInvite(inv)}
+                                className="btn-small"
+                              >
+                                {busyInviteId === inv.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3 h-3" />
+                                )}
+                                <span>撤销</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Registered Users */}
+              <div className="space-y-2.5 pt-3 border-t border-[#dedcd1]">
+                <div className="font-mono-label text-[11px] text-[#5e5d59]">
+                  {String(managedUsers.length).padStart(2, "0")} REGISTERED USERS
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left">
+                    <thead>
+                      <tr className="border-b border-[#dedcd1]">
+                        <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal">
+                          USERNAME
+                        </th>
+                        <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal">
+                          DISPLAY NAME
+                        </th>
+                        <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal">
+                          ROLE
+                        </th>
+                        <th className="py-2 pr-3 font-mono-label text-[10px] text-[#87867f] font-normal text-right">
+                          TODAY TOKENS
+                        </th>
+                        <th className="py-2 text-right font-mono-label text-[10px] text-[#87867f] font-normal">
+                          STATUS
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#dedcd1]">
+                      {managedUsers.map((u) => {
+                        const isProtected = u.id === "usr_admin" || u.id === selfUserId;
+                        return (
+                          <tr key={u.id} className="text-[13px] text-[#141413]">
+                            <td
+                              className="py-2.5 pr-3 font-mono text-[12.5px] whitespace-nowrap"
+                              title={
+                                u.last_login_at
+                                  ? `上次登录：${u.last_login_at.replace("T", " ").slice(0, 16)}`
+                                  : "尚未登录"
+                              }
+                            >
+                              {u.username}
+                            </td>
+                            <td className="py-2.5 pr-3 text-[#5e5d59] whitespace-nowrap">
+                              {u.display_name || "—"}
+                            </td>
+                            <td className="py-2.5 pr-3 whitespace-nowrap">
+                              <span
+                                className={
+                                  u.role === "admin"
+                                    ? "badge-new !h-[18px] !px-1.5 !text-[10px]"
+                                    : "font-mono-label text-[10px] px-1.5 h-[18px] inline-flex items-center rounded-[4px] bg-[#e8e6dc] border border-[#c2c0b6] text-[#5e5d59]"
+                                }
+                              >
+                                {u.role === "admin" ? "ADMIN" : "USER"}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-3 font-mono text-[12px] text-[#5e5d59] text-right whitespace-nowrap">
+                              {(u.today_tokens || 0).toLocaleString()}
+                            </td>
+                            <td className="py-2.5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                disabled={isProtected || busyUserId === u.id}
+                                onClick={() => void handleToggleUserEnabled(u)}
+                                title={isProtected ? "无法停用当前管理员账户" : undefined}
+                                className={`${
+                                  u.enabled ? "btn-small" : "btn-small-dark"
+                                } !h-[26px] !px-2.5 !text-[11.5px] disabled:opacity-45 disabled:cursor-not-allowed`}
+                              >
+                                {busyUserId === u.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : null}
+                                <span>{u.enabled ? "启用中" : "已停用"}</span>
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {managedUsers.length === 0 && (
+                        <tr>
+                          <td
+                            colSpan={5}
+                            className="py-3 text-[12.5px] text-[#87867f]"
+                          >
+                            {adminLoading ? "加载用户列表中..." : "暂无成员记录"}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* Password Change */}
         <form onSubmit={changePw} className="space-y-3">
           <div className="pb-2.5 border-b border-[#dedcd1] font-mono-label text-[12px] text-[#141413]">
-            ADMIN PASSCODE
+            {isAdmin ? "ADMIN PASSCODE" : "ACCOUNT PASSCODE"}
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <input

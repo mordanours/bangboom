@@ -10,6 +10,24 @@ SearchProviderType = Literal["auto", "deepseek", "zhipu", "bocha", "tavily", "se
 
 class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1)
+    username: str | None = Field(default=None, max_length=64)
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=32)
+    password: str = Field(..., min_length=6, max_length=128)
+    display_name: str = Field(default="", max_length=64)
+    invite_code: str = Field(..., min_length=1, max_length=64)
+
+
+class InviteCreateRequest(BaseModel):
+    label: str = Field(default="", max_length=80)
+    max_uses: int = Field(default=1, ge=1, le=100)
+    expires_days: int | None = Field(default=7, ge=1, le=365)
+
+
+class UserUpdateRequest(BaseModel):
+    enabled: bool
 
 
 class ChangePasswordRequest(BaseModel):

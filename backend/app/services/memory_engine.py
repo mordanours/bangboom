@@ -121,6 +121,23 @@ def _make_snippet(body: str, query: str, max_len: int = 240) -> str:
     return f"{prefix}{text[start:end]}{suffix}"
 
 
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
+def _safe_space_memory_path(spaces_files_dir: Path, slug: str) -> Path | None:
+    cleaned = (slug or "").strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        return None
+    root = spaces_files_dir.resolve()
+    candidate = (root / cleaned / "memory.md").resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
+
+
 def upsert_memory_entry(
     *,
     source_type: str,
@@ -130,9 +147,11 @@ def upsert_memory_entry(
     space_id: str | None = None,
     updated_at: str | None = None,
     conn=None,
+    user_id: str | None = None,
 ) -> None:
     if source_type not in VALID_SOURCE_TYPES:
         return
+    uid = _resolve_uid(user_id)
     clean_title = scrub_memory_text(title).strip()[:200]
     clean_body = scrub_memory_text(body).strip()[:MAX_INDEXED_BODY_CHARS]
     if not clean_title and not clean_body:
@@ -145,16 +164,16 @@ def upsert_memory_entry(
 
     def _write(c) -> None:
         c.execute(
-            "DELETE FROM memory_fts WHERE source_type = ? AND source_id = ?",
-            (source_type, source_id),
+            "DELETE FROM memory_fts WHERE user_id = ? AND source_type = ? AND source_id = ?",
+            (uid, source_type, source_id),
         )
         c.execute(
             """
             INSERT INTO memory_fts
-            (source_type, source_id, space_id, title, raw_body, updated_at, search_tokens)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (user_id, source_type, source_id, space_id, title, raw_body, updated_at, search_tokens)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (source_type, source_id, sp, clean_title, clean_body, ts, search_tokens),
+            (uid, source_type, source_id, sp, clean_title, clean_body, ts, search_tokens),
         )
 
     if conn is not None:
@@ -164,11 +183,19 @@ def upsert_memory_entry(
             _write(c)
 
 
-def delete_memory_entry(source_type: str, source_id: str, *, conn=None) -> None:
+def delete_memory_entry(
+    source_type: str,
+    source_id: str,
+    *,
+    conn=None,
+    user_id: str | None = None,
+) -> None:
+    uid = _resolve_uid(user_id)
+
     def _delete(c) -> None:
         c.execute(
-            "DELETE FROM memory_fts WHERE source_type = ? AND source_id = ?",
-            (source_type, source_id),
+            "DELETE FROM memory_fts WHERE user_id = ? AND source_type = ? AND source_id = ?",
+            (uid, source_type, source_id),
         )
 
     if conn is not None:
@@ -185,6 +212,7 @@ def index_message_row(
     content: str,
     space_id: str | None = None,
     created_at: str | None = None,
+    user_id: str | None = None,
 ) -> None:
     if role not in {"user", "assistant"}:
         return
@@ -200,6 +228,7 @@ def index_message_row(
             title=f"{label} ({msg_id})",
             body=text,
             updated_at=created_at,
+            user_id=user_id,
         )
     except Exception as exc:
         logger.debug("index_message_row skipped for %s: %s", msg_id, exc)
@@ -213,6 +242,7 @@ def index_artifact_row(
     body: str = "",
     space_id: str | None = None,
     updated_at: str | None = None,
+    user_id: str | None = None,
 ) -> None:
     combined = "\n".join(part for part in [summary.strip(), body.strip()] if part)
     try:
@@ -223,6 +253,7 @@ def index_artifact_row(
             title=title or artifact_id,
             body=combined,
             updated_at=updated_at,
+            user_id=user_id,
         )
     except Exception as exc:
         logger.debug("index_artifact_row skipped for %s: %s", artifact_id, exc)
@@ -235,14 +266,15 @@ def index_memory_doc(
     title: str,
     path: Path,
     space_id: str | None = None,
+    user_id: str | None = None,
 ) -> None:
     try:
         if not path.exists():
-            delete_memory_entry(source_type, source_id)
+            delete_memory_entry(source_type, source_id, user_id=user_id)
             return
         text = path.read_text(encoding="utf-8", errors="replace").strip()
         if not text:
-            delete_memory_entry(source_type, source_id)
+            delete_memory_entry(source_type, source_id, user_id=user_id)
             return
         upsert_memory_entry(
             source_type=source_type,
@@ -250,29 +282,32 @@ def index_memory_doc(
             space_id=space_id,
             title=title,
             body=text,
+            user_id=user_id,
         )
     except Exception as exc:
         logger.debug("index_memory_doc skipped for %s: %s", source_id, exc)
 
 
-def rebuild_memory_index() -> dict[str, int]:
-    """Full idempotent backfill of memory_fts from messages, artifacts, memory docs, and lessons."""
-    config.ensure_data_dirs()
-    paths = config.get_runtime_paths()
+def rebuild_memory_index(user_id: str | None = None) -> dict[str, int]:
+    """Full idempotent backfill of memory_fts from current user's messages, artifacts, docs, and lessons."""
+    uid = _resolve_uid(user_id)
+    paths = config.ensure_user_dirs(uid)
+    files_root = paths["files_dir"].resolve()
     counts = {k: 0 for k in VALID_SOURCE_TYPES}
 
     with get_conn() as conn:
-        conn.execute("DELETE FROM memory_fts")
+        conn.execute("DELETE FROM memory_fts WHERE user_id = ?", (uid,))
 
         # 1. Messages (user + assistant)
         msg_rows = conn.execute(
             """
             SELECT id, space_id, role, content, created_at
             FROM messages
-            WHERE role IN ('user', 'assistant')
+            WHERE user_id = ? AND role IN ('user', 'assistant')
             ORDER BY created_at DESC
             LIMIT 2000
-            """
+            """,
+            (uid,),
         ).fetchall()
         for r in msg_rows:
             body = (r["content"] or "").strip()
@@ -287,6 +322,7 @@ def rebuild_memory_index() -> dict[str, int]:
                 body=body,
                 updated_at=r["created_at"],
                 conn=conn,
+                user_id=uid,
             )
             counts["message"] += 1
 
@@ -295,16 +331,22 @@ def rebuild_memory_index() -> dict[str, int]:
             """
             SELECT id, space_id, title, rel_path, mime_type, summary, updated_at
             FROM artifacts
+            WHERE user_id = ?
             ORDER BY updated_at DESC
             LIMIT 1000
-            """
+            """,
+            (uid,),
         ).fetchall()
         for r in art_rows:
             body_parts = [str(r["summary"] or "").strip()]
             mime = str(r["mime_type"] or "")
             if mime.startswith("text/") or mime in {"application/json", "application/xml"}:
-                file_path = (config.FILES_DIR / r["rel_path"]).resolve()
-                if file_path.exists() and file_path.is_file():
+                try:
+                    file_path = (files_root / r["rel_path"]).resolve()
+                    file_path.relative_to(files_root)
+                except ValueError:
+                    file_path = None
+                if file_path is not None and file_path.exists() and file_path.is_file():
                     try:
                         body_parts.append(file_path.read_text(encoding="utf-8", errors="replace")[:MAX_INDEXED_BODY_CHARS])
                     except Exception:
@@ -317,6 +359,7 @@ def rebuild_memory_index() -> dict[str, int]:
                 body="\n".join(p for p in body_parts if p),
                 updated_at=r["updated_at"],
                 conn=conn,
+                user_id=uid,
             )
             counts["artifact"] += 1
 
@@ -335,14 +378,18 @@ def rebuild_memory_index() -> dict[str, int]:
                         title=title,
                         body=txt,
                         conn=conn,
+                        user_id=uid,
                     )
                     counts[stype] += 1
 
         # 4. Space memories
-        sp_rows = conn.execute("SELECT id, slug, name, updated_at FROM spaces WHERE status = 'active'").fetchall()
+        sp_rows = conn.execute(
+            "SELECT id, slug, name, updated_at FROM spaces WHERE status = 'active' AND user_id = ?",
+            (uid,),
+        ).fetchall()
         for r in sp_rows:
-            mem_path = config.SPACES_FILES_DIR / r["slug"] / "memory.md"
-            if mem_path.exists():
+            mem_path = _safe_space_memory_path(paths["spaces_files_dir"], r["slug"])
+            if mem_path is not None and mem_path.exists():
                 txt = mem_path.read_text(encoding="utf-8", errors="replace").strip()
                 if txt:
                     upsert_memory_entry(
@@ -353,6 +400,7 @@ def rebuild_memory_index() -> dict[str, int]:
                         body=txt,
                         updated_at=r["updated_at"],
                         conn=conn,
+                        user_id=uid,
                     )
                     counts["space_memory"] += 1
 
@@ -361,9 +409,11 @@ def rebuild_memory_index() -> dict[str, int]:
             """
             SELECT id, space_id, task_title, step_title, mistake, rule, scope, created_at
             FROM progress_lessons
+            WHERE user_id = ?
             ORDER BY created_at DESC
             LIMIT 500
-            """
+            """,
+            (uid,),
         ).fetchall()
         for r in les_rows:
             body = f"任务：{r['task_title']}\n步骤：{r['step_title']}\n踩坑：{r['mistake']}\n规则：{r['rule']}"
@@ -375,24 +425,29 @@ def rebuild_memory_index() -> dict[str, int]:
                 body=body,
                 updated_at=r["created_at"],
                 conn=conn,
+                user_id=uid,
             )
             counts["lesson"] += 1
 
     return counts
 
 
-def _ensure_index_populated() -> None:
+def _ensure_index_populated(user_id: str | None = None) -> None:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        fts_cnt = conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0]
+        fts_cnt = conn.execute("SELECT COUNT(*) FROM memory_fts WHERE user_id = ?", (uid,)).fetchone()[0]
         if fts_cnt > 0:
             return
-        msg_cnt = conn.execute("SELECT COUNT(*) FROM messages WHERE role IN ('user', 'assistant')").fetchone()[0]
-        art_cnt = conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
-        les_cnt = conn.execute("SELECT COUNT(*) FROM progress_lessons").fetchone()[0]
-    paths = config.get_runtime_paths()
+        msg_cnt = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE user_id = ? AND role IN ('user', 'assistant')",
+            (uid,),
+        ).fetchone()[0]
+        art_cnt = conn.execute("SELECT COUNT(*) FROM artifacts WHERE user_id = ?", (uid,)).fetchone()[0]
+        les_cnt = conn.execute("SELECT COUNT(*) FROM progress_lessons WHERE user_id = ?", (uid,)).fetchone()[0]
+    paths = config.get_user_paths(uid)
     has_docs = any(p.exists() and p.stat().st_size > 0 for p in (paths["profile_path"], paths["global_memory_path"]))
     if msg_cnt or art_cnt or les_cnt or has_docs:
-        rebuild_memory_index()
+        rebuild_memory_index(user_id=uid)
 
 
 def memory_search(
@@ -401,20 +456,22 @@ def memory_search(
     space_id: str | None = None,
     source_types: list[str] | None = None,
     limit: int = 8,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
-    """Search across messages, artifacts, memories, and lessons using SQLite FTS5 (+ LIKE fallback)."""
+    """Search across current user's messages, artifacts, memories, and lessons using SQLite FTS5 (+ LIKE fallback)."""
     q = (query or "").strip()
     if not q:
         return {"ok": False, "error": "query 不能为空", "results": []}
 
+    uid = _resolve_uid(user_id)
     cap = max(1, min(int(limit or 8), 20))
-    _ensure_index_populated()
+    _ensure_index_populated(user_id=uid)
 
     valid_types = [t for t in (source_types or []) if t in VALID_SOURCE_TYPES]
     match_expr = _build_fts_match_expr(q)
 
-    clauses: list[str] = []
-    params: list[Any] = []
+    clauses: list[str] = ["user_id = ?"]
+    params: list[Any] = [uid]
 
     if space_id == "main":
         clauses.append("space_id = ''")
@@ -581,13 +638,14 @@ async def distill_memory_from_batch(
     *,
     space_id: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> dict[str, list[str]]:
     """Extract at most 3 durable non-duplicate memory facts from a conversation batch."""
     if not batch:
         return {"profile": [], "global_memory": [], "space_memory": []}
 
-    config.ensure_data_dirs()
-    paths = config.get_runtime_paths()
+    uid = _resolve_uid(user_id)
+    paths = config.ensure_user_dirs(uid)
     profile_path = paths["profile_path"]
     global_path = paths["global_memory_path"]
 
@@ -596,11 +654,14 @@ async def distill_memory_from_batch(
     space_mem_path: Path | None = None
     if space_id:
         with get_conn() as conn:
-            row = conn.execute("SELECT slug, name FROM spaces WHERE id = ?", (space_id,)).fetchone()
+            row = conn.execute(
+                "SELECT slug, name FROM spaces WHERE id = ? AND user_id = ?",
+                (space_id, uid),
+            ).fetchone()
         if row:
             space_slug = str(row["slug"])
             space_name = str(row["name"])
-            space_mem_path = config.SPACES_FILES_DIR / space_slug / "memory.md"
+            space_mem_path = _safe_space_memory_path(paths["spaces_files_dir"], space_slug)
 
     existing_global = global_path.read_text(encoding="utf-8", errors="replace")[:1200] if global_path.exists() else ""
     existing_profile = profile_path.read_text(encoding="utf-8", errors="replace")[:1000] if profile_path.exists() else ""
@@ -641,7 +702,14 @@ async def distill_memory_from_batch(
     ]
 
     try:
-        resp = await stream_turn(messages=prompt, tier="fast", temperature=0.1, transport=transport)
+        with config.user_scope(uid):
+            resp = await stream_turn(
+                messages=prompt,
+                tier="fast",
+                temperature=0.1,
+                transport=transport,
+                user_id=uid,
+            )
         items = _parse_distilled_json(resp.content or "")
     except Exception as exc:
         logger.warning("Auto memory distillation skipped: %s", exc)
@@ -658,7 +726,13 @@ async def distill_memory_from_batch(
     if grouped["profile"]:
         written["profile"] = append_deduped_memory_bullets(profile_path, grouped["profile"])
         if written["profile"]:
-            index_memory_doc(source_type="profile", source_id="profile", title="用户画像 (profile.md)", path=profile_path)
+            index_memory_doc(
+                source_type="profile",
+                source_id="profile",
+                title="用户画像 (profile.md)",
+                path=profile_path,
+                user_id=uid,
+            )
     if grouped["global_memory"]:
         written["global_memory"] = append_deduped_memory_bullets(global_path, grouped["global_memory"])
         if written["global_memory"]:
@@ -667,6 +741,7 @@ async def distill_memory_from_batch(
                 source_id="global_memory",
                 title="全局长期记忆 (memory.md)",
                 path=global_path,
+                user_id=uid,
             )
     if grouped["space_memory"] and space_mem_path and space_id:
         written["space_memory"] = append_deduped_memory_bullets(space_mem_path, grouped["space_memory"])
@@ -677,6 +752,7 @@ async def distill_memory_from_batch(
                 title=f"空间记忆：{space_name or space_slug}",
                 path=space_mem_path,
                 space_id=space_id,
+                user_id=uid,
             )
 
     return written

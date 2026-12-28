@@ -277,17 +277,27 @@ def _serialize_masked(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _get_connector_row(connector_id: str) -> dict[str, Any] | None:
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
+def _get_connector_row(connector_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT * FROM connectors WHERE id = ?",
-            (connector_id,),
+            "SELECT * FROM connectors WHERE id = ? AND user_id = ?",
+            (connector_id, uid),
         ).fetchone()
     return dict(row) if row else None
 
 
-def list_connectors_masked(space_id: str | None = None) -> list[dict[str, Any]]:
-    """List connectors with all tokens and secrets strictly masked."""
+def list_connectors_masked(
+    space_id: str | None = None,
+    *,
+    user_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """List connectors scoped strictly to the owning user with all tokens and secrets masked."""
+    uid = _resolve_uid(user_id)
     clean_space = (space_id or "").strip() or None
     if clean_space == "main":
         clean_space = None
@@ -296,24 +306,26 @@ def list_connectors_masked(space_id: str | None = None) -> list[dict[str, Any]]:
             rows = conn.execute(
                 """
                 SELECT * FROM connectors
-                WHERE space_id = ?
+                WHERE user_id = ? AND space_id = ?
                 ORDER BY updated_at DESC, created_at DESC
                 """,
-                (clean_space,),
+                (uid, clean_space),
             ).fetchall()
         else:
             rows = conn.execute(
                 """
                 SELECT * FROM connectors
+                WHERE user_id = ?
                 ORDER BY updated_at DESC, created_at DESC
-                """
+                """,
+                (uid,),
             ).fetchall()
     return [_serialize_masked(dict(r)) for r in rows]
 
 
-def get_connector_masked(connector_id: str) -> dict[str, Any] | None:
-    """Return a single masked connector record, or None if not found."""
-    row = _get_connector_row(connector_id)
+def get_connector_masked(connector_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+    """Return a single masked connector record owned by the user, or None if not found."""
+    row = _get_connector_row(connector_id, user_id=user_id)
     return _serialize_masked(row) if row else None
 
 
@@ -349,6 +361,7 @@ def create_connector(
     scopes: list[str] | None = None,
     space_id: str | None = None,
     account_meta: dict[str, Any] | None = None,
+    user_id: str | None = None,
     _urls_validated: bool = False,
 ) -> dict[str, Any]:
     """Create a cloud connector with encrypted secrets and return only masked fields."""
@@ -416,11 +429,12 @@ def create_connector(
     access_token_enc = encrypt_secret(clean_api_token) if clean_api_token else ""
     client_secret_enc = encrypt_secret(clean_client_secret) if clean_client_secret else ""
 
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         if target_space is not None:
             exists = conn.execute(
-                "SELECT id FROM spaces WHERE id = ?",
-                (target_space,),
+                "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                (target_space, uid),
             ).fetchone()
             if not exists:
                 raise LookupError(f"目标空间不存在: {target_space}")
@@ -428,13 +442,14 @@ def create_connector(
         conn.execute(
             """
             INSERT INTO connectors
-            (id, provider, label, auth_kind, base_url, access_token_enc, refresh_token_enc,
+            (id, user_id, provider, label, auth_kind, base_url, access_token_enc, refresh_token_enc,
              client_id, client_secret_enc, token_expires_at, scopes_json, status,
              account_meta_json, space_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, NULL, ?, ?, ?, ?, ?, ?)
             """,
             (
                 connector_id,
+                uid,
                 clean_provider,
                 clean_label,
                 clean_auth_kind,
@@ -451,22 +466,23 @@ def create_connector(
             ),
         )
         row = conn.execute(
-            "SELECT * FROM connectors WHERE id = ?",
-            (connector_id,),
+            "SELECT * FROM connectors WHERE id = ? AND user_id = ?",
+            (connector_id, uid),
         ).fetchone()
     return _serialize_masked(dict(row))
 
 
-def delete_connector(connector_id: str) -> dict[str, Any] | None:
-    """Delete a connector (and cascade-delete its oauth_states), returning None if missing."""
+def delete_connector(connector_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+    """Delete a connector owned by the user (and cascade-delete its oauth_states), returning None if missing."""
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         existing = conn.execute(
-            "SELECT id FROM connectors WHERE id = ?",
-            (connector_id,),
+            "SELECT id FROM connectors WHERE id = ? AND user_id = ?",
+            (connector_id, uid),
         ).fetchone()
         if not existing:
             return None
-        conn.execute("DELETE FROM connectors WHERE id = ?", (connector_id,))
+        conn.execute("DELETE FROM connectors WHERE id = ? AND user_id = ?", (connector_id, uid))
     return {"ok": True, "deleted_id": connector_id}
 
 
@@ -486,9 +502,15 @@ def _generate_pkce_pair() -> tuple[str, str]:
     return code_verifier, code_challenge
 
 
-async def start_oauth_pkce(connector_id: str, redirect_uri: str | None = None) -> dict[str, Any]:
+async def start_oauth_pkce(
+    connector_id: str,
+    redirect_uri: str | None = None,
+    *,
+    user_id: str | None = None,
+) -> dict[str, Any]:
     """Start an RFC 7636 PKCE (S256) OAuth 2.1 authorization flow with single-use encrypted state."""
-    row = _get_connector_row(connector_id)
+    uid = _resolve_uid(user_id)
+    row = _get_connector_row(connector_id, user_id=uid)
     if not row:
         raise LookupError(f"连接器不存在: {connector_id}")
     if row["auth_kind"] != "oauth2_pkce":
@@ -521,11 +543,12 @@ async def start_oauth_pkce(connector_id: str, redirect_uri: str | None = None) -
         conn.execute(
             """
             INSERT INTO oauth_states
-            (state, connector_id, provider, code_verifier_enc, redirect_uri, created_at, expires_at, used)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            (state, user_id, connector_id, provider, code_verifier_enc, redirect_uri, created_at, expires_at, used)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 state,
+                uid,
                 connector_id,
                 provider,
                 encrypt_secret(code_verifier),
@@ -535,8 +558,8 @@ async def start_oauth_pkce(connector_id: str, redirect_uri: str | None = None) -
             ),
         )
         conn.execute(
-            "UPDATE connectors SET status = 'pending_oauth', updated_at = ? WHERE id = ?",
-            (created_at, connector_id),
+            "UPDATE connectors SET status = 'pending_oauth', updated_at = ? WHERE id = ? AND user_id = ?",
+            (created_at, connector_id, uid),
         )
 
     scopes = _parse_json_list(row.get("scopes_json"))
@@ -565,17 +588,24 @@ async def start_oauth_pkce(connector_id: str, redirect_uri: str | None = None) -
     }
 
 
-def consume_oauth_state(state: str) -> dict[str, Any]:
+def consume_oauth_state(state: str, *, user_id: str | None = None) -> dict[str, Any]:
     """Atomically mark an OAuth state as used (single-use CSRF/replay protection)."""
     clean_state = (state or "").strip()
     if not clean_state:
         return {"ok": False, "error": "缺少 OAuth state 参数"}
 
+    expected_uid = config.validate_user_id(user_id) if user_id else None
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM oauth_states WHERE state = ?",
-            (clean_state,),
-        ).fetchone()
+        if expected_uid:
+            row = conn.execute(
+                "SELECT * FROM oauth_states WHERE state = ? AND user_id = ?",
+                (clean_state, expected_uid),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM oauth_states WHERE state = ?",
+                (clean_state,),
+            ).fetchone()
         if not row:
             return {"ok": False, "error": "无效的 OAuth state（可能已失效或伪造）"}
         if int(row["used"] or 0) != 0:
@@ -589,11 +619,18 @@ def consume_oauth_state(state: str) -> dict[str, Any]:
         state_data = dict(row)
 
     try:
-        expires_dt = config.parse_cst_iso(state_data["expires_at"])
-    except Exception:
-        return {"ok": False, "error": "OAuth state 过期时间无效"}
-    if config.now_cst() > expires_dt:
-        return {"ok": False, "error": "OAuth 授权请求已过期（超过 10 分钟），请重新发起授权"}
+        owner_uid = config.validate_user_id(str(state_data.get("user_id") or config.DEFAULT_ADMIN_USER_ID))
+    except ValueError:
+        return {"ok": False, "error": "OAuth state 归属用户无效"}
+    state_data["user_id"] = owner_uid
+
+    with config.user_scope(owner_uid):
+        try:
+            expires_dt = config.parse_cst_iso(state_data["expires_at"])
+        except Exception:
+            return {"ok": False, "error": "OAuth state 过期时间无效"}
+        if config.now_cst() > expires_dt:
+            return {"ok": False, "error": "OAuth 授权请求已过期（超过 10 分钟），请重新发起授权"}
 
     return {"ok": True, "state_row": state_data}
 
@@ -677,8 +714,27 @@ async def complete_oauth_pkce(
         return {"ok": False, "error": "缺少 OAuth authorization code"}
 
     state_row = consumed["state_row"]
+    owner_uid = config.validate_user_id(str(state_row.get("user_id") or config.DEFAULT_ADMIN_USER_ID))
     connector_id = state_row["connector_id"]
-    conn_row = _get_connector_row(connector_id)
+    with config.user_scope(owner_uid):
+        return await _complete_oauth_pkce_scoped(
+            owner_uid=owner_uid,
+            connector_id=connector_id,
+            state_row=state_row,
+            clean_code=clean_code,
+            transport=transport,
+        )
+
+
+async def _complete_oauth_pkce_scoped(
+    *,
+    owner_uid: str,
+    connector_id: str,
+    state_row: dict[str, Any],
+    clean_code: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    conn_row = _get_connector_row(connector_id, user_id=owner_uid)
     if not conn_row:
         return {"ok": False, "error": "对应的连接器记录不存在"}
 
@@ -815,7 +871,7 @@ async def complete_oauth_pkce(
                 status = 'connected',
                 account_meta_json = ?,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 encrypt_secret(access_token),
@@ -825,11 +881,12 @@ async def complete_oauth_pkce(
                 json.dumps(merged_meta, ensure_ascii=False),
                 now_iso,
                 connector_id,
+                owner_uid,
             ),
         )
         updated_row = conn.execute(
-            "SELECT * FROM connectors WHERE id = ?",
-            (connector_id,),
+            "SELECT * FROM connectors WHERE id = ? AND user_id = ?",
+            (connector_id, owner_uid),
         ).fetchone()
 
     return {
@@ -893,14 +950,15 @@ async def _ensure_access_token(
         now_dt = config.now_cst()
         expire_seconds = int((payload or {}).get("expire") or 7200)
         expires_at = (now_dt + timedelta(seconds=max(60, expire_seconds))).isoformat(timespec="seconds")
+        owner_uid = conn_row.get("user_id") or config.get_current_user_id()
         with get_conn() as conn:
             conn.execute(
                 """
                 UPDATE connectors
                 SET access_token_enc = ?, token_expires_at = ?, status = 'connected', updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
-                (encrypt_secret(new_token), expires_at, now_dt.isoformat(timespec="seconds"), conn_row["id"]),
+                (encrypt_secret(new_token), expires_at, now_dt.isoformat(timespec="seconds"), conn_row["id"], owner_uid),
             )
         return new_token, secrets_to_hide, None
 
@@ -1067,11 +1125,12 @@ def _build_action_request(
     raise ValueError(f"不支持的连接器类型: {provider}")
 
 
-def _mark_connector_status(connector_id: str, status: str) -> None:
+def _mark_connector_status(connector_id: str, status: str, *, user_id: str | None = None) -> None:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         conn.execute(
-            "UPDATE connectors SET status = ?, updated_at = ? WHERE id = ?",
-            (status, config.now_cst_iso(), connector_id),
+            "UPDATE connectors SET status = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (status, config.now_cst_iso(), connector_id, uid),
         )
 
 
@@ -1153,9 +1212,12 @@ async def execute_connector_action(
     action: str,
     params: dict[str, Any] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    *,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute a connector API action with encrypted token lookup, SSRF guard, scrubbing, and truncation."""
-    conn_row = _get_connector_row(connector_id)
+    uid = _resolve_uid(user_id)
+    conn_row = _get_connector_row(connector_id, user_id=uid)
     if not conn_row:
         return {"ok": False, "connector_id": connector_id, "action": action, "error": "连接器不存在"}
 
@@ -1216,7 +1278,7 @@ async def execute_connector_action(
         }
 
     if resp.status_code == 401:
-        _mark_connector_status(connector_id, "expired")
+        _mark_connector_status(connector_id, "expired", user_id=uid)
         return {
             "ok": False,
             "connector_id": connector_id,
@@ -1289,9 +1351,12 @@ async def execute_connector_action(
 async def test_connector(
     connector_id: str,
     transport: httpx.AsyncBaseTransport | None = None,
+    *,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify connector credentials by calling its read-only whoami action."""
-    conn_row = _get_connector_row(connector_id)
+    uid = _resolve_uid(user_id)
+    conn_row = _get_connector_row(connector_id, user_id=uid)
     if not conn_row:
         return {
             "ok": False,
@@ -1302,7 +1367,7 @@ async def test_connector(
 
     provider = conn_row["provider"]
     existing_meta = _sanitize_meta(_parse_json_dict(conn_row.get("account_meta_json")))
-    res = await execute_connector_action(connector_id, "whoami", {}, transport=transport)
+    res = await execute_connector_action(connector_id, "whoami", {}, transport=transport, user_id=uid)
     if not res.get("ok"):
         new_status = "expired" if res.get("status_code") == 401 else conn_row["status"]
         return {
@@ -1335,9 +1400,9 @@ async def test_connector(
             """
             UPDATE connectors
             SET status = 'connected', account_meta_json = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
-            (json.dumps(merged_meta, ensure_ascii=False), config.now_cst_iso(), connector_id),
+            (json.dumps(merged_meta, ensure_ascii=False), config.now_cst_iso(), connector_id, uid),
         )
 
     return {
@@ -1348,9 +1413,9 @@ async def test_connector(
     }
 
 
-def build_connectors_prompt_summary() -> str:
-    """Build a compact prompt summary of connected connectors with zero secret leakage."""
-    connected = [item for item in list_connectors_masked() if item.get("status") == "connected"]
+def build_connectors_prompt_summary(*, user_id: str | None = None) -> str:
+    """Build a compact prompt summary of the current user's connected connectors with zero secret leakage."""
+    connected = [item for item in list_connectors_masked(user_id=user_id) if item.get("status") == "connected"]
     if not connected:
         return ""
     lines = ["已连接的云端连接器（只读动作可直接调用 `connector_call`；写动作必须经 Sentinel 审批）："]

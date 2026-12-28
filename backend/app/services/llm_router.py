@@ -469,7 +469,12 @@ def get_today_cst() -> str:
     return config.now_cst().strftime("%Y-%m-%d")
 
 
-def get_today_usage_summary() -> dict[str, int]:
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
+def get_today_usage_summary(user_id: str | None = None) -> dict[str, int]:
+    uid = _resolve_uid(user_id)
     today = get_today_cst()
     with get_conn() as conn:
         row = conn.execute(
@@ -479,14 +484,14 @@ def get_today_usage_summary() -> dict[str, int]:
                 COALESCE(SUM(output_tokens), 0) AS output_tokens,
                 COALESCE(SUM(tool_steps), 0) AS tool_steps
             FROM token_usage_daily
-            WHERE date_cst = ?
+            WHERE date_cst = ? AND user_id = ?
             """,
-            (today,),
+            (today, uid),
         ).fetchone()
     inp = int(row["input_tokens"]) if row else 0
     out = int(row["output_tokens"]) if row else 0
     steps = int(row["tool_steps"]) if row else 0
-    cap = int(get_setting("daily_token_cap", "500000") or 500000)
+    cap = int(get_setting("daily_token_cap", "500000", user_id=uid) or 500000)
     return {
         "date_cst": today,
         "input_tokens": inp,
@@ -497,8 +502,8 @@ def get_today_usage_summary() -> dict[str, int]:
     }
 
 
-def check_daily_budget() -> None:
-    usage = get_today_usage_summary()
+def check_daily_budget(user_id: str | None = None) -> None:
+    usage = get_today_usage_summary(user_id=user_id)
     if usage["total_tokens"] >= usage["daily_token_cap"]:
         raise BudgetExceededError(
             f"已触及今日 Token 防烧钱上限（{usage['total_tokens']} / {usage['daily_token_cap']}）。"
@@ -511,32 +516,36 @@ def record_token_usage(
     input_tokens: int,
     output_tokens: int,
     tool_steps: int = 0,
+    user_id: str | None = None,
 ) -> None:
+    uid = _resolve_uid(user_id)
     today = get_today_cst()
     with get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO token_usage_daily (date_cst, provider_id, input_tokens, output_tokens, tool_steps)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(date_cst, provider_id) DO UPDATE SET
+            INSERT INTO token_usage_daily (date_cst, user_id, provider_id, input_tokens, output_tokens, tool_steps)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date_cst, user_id, provider_id) DO UPDATE SET
                 input_tokens = input_tokens + excluded.input_tokens,
                 output_tokens = output_tokens + excluded.output_tokens,
                 tool_steps = tool_steps + excluded.tool_steps
             """,
-            (today, provider_id, max(0, input_tokens), max(0, output_tokens), max(0, tool_steps)),
+            (today, uid, provider_id, max(0, input_tokens), max(0, output_tokens), max(0, tool_steps)),
         )
 
 
-def load_provider(provider_id: str | None = None) -> dict[str, Any]:
+def load_provider(provider_id: str | None = None, user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         if provider_id:
             row = conn.execute(
-                "SELECT * FROM llm_providers WHERE id = ?",
-                (provider_id,),
+                "SELECT * FROM llm_providers WHERE id = ? AND user_id = ?",
+                (provider_id, uid),
             ).fetchone()
         else:
             row = conn.execute(
-                "SELECT * FROM llm_providers WHERE enabled = 1 ORDER BY is_default DESC, created_at ASC LIMIT 1"
+                "SELECT * FROM llm_providers WHERE enabled = 1 AND user_id = ? ORDER BY is_default DESC, created_at ASC LIMIT 1",
+                (uid,),
             ).fetchone()
     if not row:
         raise ProviderNotConfiguredError("未找到可用的模型服务商配置，请先在「系统设置」中添加。")
@@ -1335,49 +1344,53 @@ async def stream_turn(
     tool_steps_delta: int = 0,
     transport: httpx.AsyncBaseTransport | None = None,
     skip_budget_check: bool = False,
+    user_id: str | None = None,
 ) -> LLMResponse:
-    if not skip_budget_check:
-        check_daily_budget()
+    uid = _resolve_uid(user_id)
+    with config.user_scope(uid):
+        if not skip_budget_check:
+            check_daily_budget(user_id=uid)
 
-    provider = provider_override if provider_override is not None else load_provider(provider_id)
-    protocol = provider["protocol"]
-    if protocol not in ADAPTERS:
-        raise RuntimeError(f"不支持的模型协议: {protocol}")
-    if protocol in {"openai", "anthropic"} and not provider.get("api_key"):
-        raise ProviderNotConfiguredError(
-            f"模型服务商「{provider['name']}」尚未填写 API Key，请前往「系统设置」配置。"
-        )
-    if provider.get("api_key"):
-        try:
-            provider["api_key"].encode("ascii")
-        except UnicodeEncodeError as exc:
+        provider = provider_override if provider_override is not None else load_provider(provider_id, user_id=uid)
+        protocol = provider["protocol"]
+        if protocol not in ADAPTERS:
+            raise RuntimeError(f"不支持的模型协议: {protocol}")
+        if protocol in {"openai", "anthropic"} and not provider.get("api_key"):
             raise ProviderNotConfiguredError(
-                f"模型服务商「{provider['name']}」的 API Key 包含中文或非 ASCII 字符，请清空输入框后重新粘贴纯英文/数字密钥。"
-            ) from exc
+                f"模型服务商「{provider['name']}」尚未填写 API Key，请前往「系统设置」配置。"
+            )
+        if provider.get("api_key"):
+            try:
+                provider["api_key"].encode("ascii")
+            except UnicodeEncodeError as exc:
+                raise ProviderNotConfiguredError(
+                    f"模型服务商「{provider['name']}」的 API Key 包含中文或非 ASCII 字符，请清空输入框后重新粘贴纯英文/数字密钥。"
+                ) from exc
 
-    model = provider["fast_model"] if tier == "fast" else provider["strong_model"]
-    adapter = ADAPTERS[protocol]
-    adapter_kwargs: dict[str, Any] = {
-        "provider": provider,
-        "model": model,
-        "messages": messages,
-        "tools": tools,
-        "on_delta": on_delta,
-        "on_reasoning": on_reasoning,
-        "on_tool_progress": on_tool_progress,
-        "temperature": temperature,
-        "transport": transport,
-    }
-    if protocol == "ollama" and tier == "fast":
-        adapter_kwargs["think"] = False
-    response = await adapter.stream_turn(**adapter_kwargs)
-    record_token_usage(
-        provider["id"],
-        response.input_tokens,
-        response.output_tokens,
-        tool_steps=tool_steps_delta,
-    )
-    return response
+        model = provider["fast_model"] if tier == "fast" else provider["strong_model"]
+        adapter = ADAPTERS[protocol]
+        adapter_kwargs: dict[str, Any] = {
+            "provider": provider,
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "on_delta": on_delta,
+            "on_reasoning": on_reasoning,
+            "on_tool_progress": on_tool_progress,
+            "temperature": temperature,
+            "transport": transport,
+        }
+        if protocol == "ollama" and tier == "fast":
+            adapter_kwargs["think"] = False
+        response = await adapter.stream_turn(**adapter_kwargs)
+        record_token_usage(
+            provider["id"],
+            response.input_tokens,
+            response.output_tokens,
+            tool_steps=tool_steps_delta,
+            user_id=uid,
+        )
+        return response
 
 
 async def test_provider_connection(

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import os
+import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -54,6 +58,13 @@ SPACES_FILES_DIR = FILES_DIR / "spaces"
 
 APP_PUBLIC_URL = os.getenv("APP_PUBLIC_URL", "https://mordanours.site").rstrip("/")
 DEFAULT_DEV_PASSWORD = "muse123456"
+DEFAULT_ADMIN_USER_ID = "usr_admin"
+
+_USER_ID_RE = re.compile(r"^usr_[a-zA-Z0-9_-]{3,40}$")
+_current_user_id_var: ContextVar[str] = ContextVar(
+    "current_user_id",
+    default=DEFAULT_ADMIN_USER_ID,
+)
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434"
 OLLAMA_NUM_CTX = max(2048, int(os.getenv("OLLAMA_NUM_CTX", "8192") or 8192))
@@ -156,30 +167,94 @@ def parse_cst_iso(value: str) -> datetime:
     return dt.astimezone(CST)
 
 
-def ensure_data_dirs() -> None:
-    for directory in (DB_DIR, MEMORY_DIR, FILES_DIR, GENERAL_FILES_DIR, SPACES_FILES_DIR):
+def validate_user_id(user_id: str) -> str:
+    if not isinstance(user_id, str) or not _USER_ID_RE.fullmatch(user_id):
+        raise ValueError(f"Invalid user_id: {user_id!r}")
+    return user_id
+
+
+def get_current_user_id() -> str:
+    raw = _current_user_id_var.get()
+    if not raw:
+        return DEFAULT_ADMIN_USER_ID
+    return validate_user_id(raw)
+
+
+@contextmanager
+def user_scope(user_id: str | None) -> Iterator[str]:
+    uid = validate_user_id(user_id) if user_id else DEFAULT_ADMIN_USER_ID
+    token = _current_user_id_var.set(uid)
+    try:
+        yield uid
+    finally:
+        _current_user_id_var.reset(token)
+
+
+def get_user_paths(user_id: str | None = None) -> dict[str, Path]:
+    """Return isolated filesystem paths for a user while preserving usr_admin legacy layout."""
+    uid = validate_user_id(user_id) if user_id else get_current_user_id()
+    if uid == DEFAULT_ADMIN_USER_ID:
+        return {
+            "data_dir": DATA_DIR,
+            "db_dir": DB_DIR,
+            "db_path": DB_PATH,
+            "memory_dir": MEMORY_DIR,
+            "profile_path": PROFILE_PATH,
+            "persona_path": _resolve_persona_path(),
+            "global_memory_path": _resolve_global_memory_path(),
+            "files_dir": FILES_DIR,
+            "general_files_dir": GENERAL_FILES_DIR,
+            "spaces_files_dir": SPACES_FILES_DIR,
+            "sft_dir": DATA_DIR / "sft_logs",
+        }
+    user_root = DATA_DIR / "users" / uid
+    memory_dir = user_root / "memory"
+    files_dir = user_root / "files"
+    return {
+        "data_dir": user_root,
+        "db_dir": DB_DIR,
+        "db_path": DB_PATH,
+        "memory_dir": memory_dir,
+        "profile_path": memory_dir / "profile.md",
+        "persona_path": memory_dir / "persona.md",
+        "global_memory_path": memory_dir / "memory.md",
+        "files_dir": files_dir,
+        "general_files_dir": files_dir / "general",
+        "spaces_files_dir": files_dir / "spaces",
+        "sft_dir": user_root / "sft",
+    }
+
+
+def ensure_user_dirs(user_id: str | None = None) -> dict[str, Path]:
+    """Create directories and seed default markdown docs for the target user."""
+    uid = validate_user_id(user_id) if user_id else get_current_user_id()
+    paths = get_user_paths(uid)
+    dirs_to_create = [
+        DB_DIR,
+        paths["memory_dir"],
+        paths["files_dir"],
+        paths["general_files_dir"],
+        paths["spaces_files_dir"],
+    ]
+    if uid != DEFAULT_ADMIN_USER_ID:
+        dirs_to_create.append(paths["sft_dir"])
+    for directory in dirs_to_create:
         directory.mkdir(parents=True, exist_ok=True)
     for target_path, default_content in (
-        (PROFILE_PATH, DEFAULT_PROFILE_MD),
-        (_resolve_persona_path(), DEFAULT_PERSONA_MD),
-        (_resolve_global_memory_path(), DEFAULT_GLOBAL_MEMORY_MD),
+        (paths["profile_path"], DEFAULT_PROFILE_MD),
+        (paths["persona_path"], DEFAULT_PERSONA_MD),
+        (paths["global_memory_path"], DEFAULT_GLOBAL_MEMORY_MD),
     ):
         target_path.parent.mkdir(parents=True, exist_ok=True)
         if not target_path.exists():
             target_path.write_text(default_content, encoding="utf-8")
+    return paths
 
 
-def get_runtime_paths() -> dict[str, Path]:
+def ensure_data_dirs() -> None:
+    ensure_user_dirs(DEFAULT_ADMIN_USER_ID)
+
+
+def get_runtime_paths(user_id: str | None = None) -> dict[str, Path]:
     """Read current module-level paths so tests can monkeypatch config cleanly."""
-    return {
-        "data_dir": DATA_DIR,
-        "db_dir": DB_DIR,
-        "db_path": DB_PATH,
-        "memory_dir": MEMORY_DIR,
-        "profile_path": PROFILE_PATH,
-        "persona_path": _resolve_persona_path(),
-        "global_memory_path": _resolve_global_memory_path(),
-        "files_dir": FILES_DIR,
-        "general_files_dir": GENERAL_FILES_DIR,
-        "spaces_files_dir": SPACES_FILES_DIR,
-    }
+    return get_user_paths(user_id)

@@ -8,7 +8,12 @@ from fastapi.responses import StreamingResponse
 from app import config
 from app.db.database import get_conn, new_id
 from app.models.schemas import ChatSendRequest
-from app.services.agent_runner import get_or_create_bus, spawn_agent_task, subscribe_task_sse
+from app.services.agent_runner import (
+    can_access_task,
+    get_or_create_bus,
+    spawn_agent_task,
+    subscribe_task_sse,
+)
 from app.services.security import require_auth
 
 router = APIRouter(prefix="/api", tags=["chat"], dependencies=[Depends(require_auth)])
@@ -33,40 +38,55 @@ def _serialize_message(row: dict) -> dict:
 async def list_messages(
     space_id: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    user: dict = Depends(require_auth),
 ) -> dict:
+    uid = user["user_id"]
     with get_conn() as conn:
         if not space_id or space_id == "main":
             rows = conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE space_id IS NULL
+                WHERE user_id = ? AND space_id IS NULL
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (uid, limit),
             ).fetchall()
         else:
+            exists = conn.execute(
+                "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                (space_id, uid),
+            ).fetchone()
+            if not exists:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标空间不存在")
             rows = conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE space_id = ?
+                WHERE user_id = ? AND space_id = ?
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (space_id, limit),
+                (uid, space_id, limit),
             ).fetchall()
     return {"messages": [_serialize_message(dict(r)) for r in reversed(rows)]}
 
 
 @router.post("/chat/send")
-async def send_chat_message(body: ChatSendRequest) -> dict:
+async def send_chat_message(
+    body: ChatSendRequest,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
     space_id = (body.space_id or "").strip() or None
     if space_id == "main":
         space_id = None
 
     with get_conn() as conn:
         if space_id:
-            exists = conn.execute("SELECT id FROM spaces WHERE id = ?", (space_id,)).fetchone()
+            exists = conn.execute(
+                "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                (space_id, uid),
+            ).fetchone()
             if not exists:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标空间不存在")
 
@@ -81,19 +101,22 @@ async def send_chat_message(body: ChatSendRequest) -> dict:
         conn.execute(
             """
             INSERT INTO messages
-            (id, space_id, task_id, role, content, attachments_json, created_at)
-            VALUES (?, ?, ?, 'user', ?, ?, ?)
+            (id, user_id, space_id, task_id, role, content, attachments_json, created_at)
+            VALUES (?, ?, ?, ?, 'user', ?, ?, ?)
             """,
-            (user_msg_id, space_id, task_id, body.content.strip(), json.dumps(user_attachments, ensure_ascii=False), now),
+            (user_msg_id, uid, space_id, task_id, body.content.strip(), json.dumps(user_attachments, ensure_ascii=False), now),
         )
         conn.execute(
             """
-            INSERT INTO tasks (id, space_id, title, kind, status, steps_json, created_at)
-            VALUES (?, ?, ?, 'chat_agent', 'running', '[]', ?)
+            INSERT INTO tasks (id, user_id, space_id, title, kind, status, steps_json, created_at)
+            VALUES (?, ?, ?, ?, 'chat_agent', 'running', '[]', ?)
             """,
-            (task_id, space_id, body.content.strip()[:60], now),
+            (task_id, uid, space_id, body.content.strip()[:60], now),
         )
-        row = conn.execute("SELECT * FROM messages WHERE id = ?", (user_msg_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM messages WHERE id = ? AND user_id = ?",
+            (user_msg_id, uid),
+        ).fetchone()
 
     get_or_create_bus(task_id)
     spawn_agent_task(
@@ -102,6 +125,7 @@ async def send_chat_message(body: ChatSendRequest) -> dict:
         user_msg_id=user_msg_id,
         attachment_ids=body.attachment_ids,
         provider_id=body.provider_id,
+        user_id=uid,
     )
 
     return {
@@ -111,7 +135,13 @@ async def send_chat_message(body: ChatSendRequest) -> dict:
 
 
 @router.get("/tasks/{task_id}/stream")
-async def stream_task_events(task_id: str):
+async def stream_task_events(
+    task_id: str,
+    user: dict = Depends(require_auth),
+):
+    uid = user["user_id"]
+    if not can_access_task(task_id, uid):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
     return StreamingResponse(
         subscribe_task_sse(task_id),
         media_type="text/event-stream",

@@ -13,6 +13,10 @@ from app.db.database import get_setting
 from app.services.security import decrypt_secret
 
 
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
 def compute_feishu_sign(timestamp: str, secret: str) -> str:
     string_to_sign = f"{timestamp}\n{secret}"
     hmac_code = hmac.new(string_to_sign.encode("utf-8"), b"", digestmod=hashlib.sha256).digest()
@@ -27,12 +31,14 @@ async def send_feishu_card(
     link_label: str = "打开 BangBoom 查看",
     color: str = "blue",
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
-    webhook = (get_setting("feishu_webhook_url", "") or "").strip()
+    uid = _resolve_uid(user_id)
+    webhook = (get_setting("feishu_webhook_url", "", user_id=uid) or "").strip()
     if not webhook:
         return {"ok": False, "skipped": True, "reason": "未配置飞书 Webhook"}
 
-    secret = decrypt_secret(get_setting("feishu_secret_enc", ""))
+    secret = decrypt_secret(get_setting("feishu_secret_enc", "", user_id=uid))
     elements: list[dict[str, Any]] = [
         {"tag": "markdown", "content": markdown_body},
     ]
@@ -82,8 +88,10 @@ async def send_bark_push(
     body: str,
     link_url: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
-    bark_url = decrypt_secret(get_setting("bark_url_enc", "")).strip()
+    uid = _resolve_uid(user_id)
+    bark_url = decrypt_secret(get_setting("bark_url_enc", "", user_id=uid)).strip()
     if not bark_url:
         return {"ok": False, "skipped": True, "reason": "未配置 Bark 推送地址"}
 
@@ -112,7 +120,9 @@ async def dispatch_notification(
     link_url: str | None = None,
     color: str = "blue",
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     enabled = set(channels or ["feishu", "bark", "web"])
     target_url = link_url or config.APP_PUBLIC_URL
     results: dict[str, Any] = {}
@@ -120,7 +130,7 @@ async def dispatch_notification(
     attempted_external = 0
     succeeded_external = 0
 
-    if "feishu" in enabled and (get_setting("feishu_webhook_url", "") or "").strip():
+    if "feishu" in enabled and (get_setting("feishu_webhook_url", "", user_id=uid) or "").strip():
         attempted_external += 1
         try:
             results["feishu"] = await send_feishu_card(
@@ -129,6 +139,7 @@ async def dispatch_notification(
                 link_url=target_url,
                 color=color,
                 transport=transport,
+                user_id=uid,
             )
             if results["feishu"].get("ok"):
                 succeeded_external += 1
@@ -136,7 +147,7 @@ async def dispatch_notification(
             results["feishu"] = {"ok": False, "error": str(exc)}
             errors.append(f"飞书: {exc}")
 
-    if "bark" in enabled and decrypt_secret(get_setting("bark_url_enc", "")).strip():
+    if "bark" in enabled and decrypt_secret(get_setting("bark_url_enc", "", user_id=uid)).strip():
         attempted_external += 1
         try:
             results["bark"] = await send_bark_push(
@@ -144,6 +155,7 @@ async def dispatch_notification(
                 body=plain_body,
                 link_url=target_url,
                 transport=transport,
+                user_id=uid,
             )
             if results["bark"].get("ok"):
                 succeeded_external += 1

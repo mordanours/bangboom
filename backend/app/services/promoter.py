@@ -20,11 +20,19 @@ def _slugify(raw: str) -> str:
     return cleaned[:48].strip("-")
 
 
-def _ensure_unique_slug(conn, base_slug: str) -> str:
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
+def _ensure_unique_slug(conn, base_slug: str, user_id: str | None = None) -> str:
+    uid = _resolve_uid(user_id)
     slug = _slugify(base_slug)
     candidate = slug
     counter = 1
-    while conn.execute("SELECT 1 FROM spaces WHERE slug = ?", (candidate,)).fetchone():
+    while conn.execute(
+        "SELECT 1 FROM spaces WHERE user_id = ? AND slug = ?",
+        (uid, candidate),
+    ).fetchone():
         candidate = f"{slug}-{counter}"
         counter += 1
     return candidate
@@ -108,34 +116,60 @@ async def promote_from_main_thread(
     source_msg_id: str | None = None,
     provider_id: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
+    with config.user_scope(uid):
+        return await _promote_from_main_thread_scoped(
+            topic_hint=topic_hint,
+            suggested_name=suggested_name,
+            source_msg_id=source_msg_id,
+            provider_id=provider_id,
+            transport=transport,
+            uid=uid,
+        )
+
+
+async def _promote_from_main_thread_scoped(
+    *,
+    topic_hint: str,
+    suggested_name: str | None,
+    source_msg_id: str | None,
+    provider_id: str | None,
+    transport: httpx.AsyncBaseTransport | None,
+    uid: str,
+) -> dict[str, Any]:
+    paths = config.ensure_user_dirs(uid)
     with get_conn() as conn:
         msg_rows = conn.execute(
             """
             SELECT id, role, content, created_at
             FROM messages
-            WHERE space_id IS NULL AND role IN ('user', 'assistant')
+            WHERE space_id IS NULL AND user_id = ? AND role IN ('user', 'assistant')
             ORDER BY created_at DESC
             LIMIT 40
-            """
+            """,
+            (uid,),
         ).fetchall()
         art_rows = conn.execute(
             """
             SELECT id, title, summary, rel_path
             FROM artifacts
-            WHERE space_id IS NULL
+            WHERE space_id IS NULL AND user_id = ?
             ORDER BY updated_at DESC
             LIMIT 20
-            """
+            """,
+            (uid,),
         ).fetchall()
         rem_rows = conn.execute(
             """
             SELECT id, title, detail, trigger_at
             FROM reminders
-            WHERE space_id IS NULL AND status = 'pending'
+            WHERE space_id IS NULL AND user_id = ? AND status = 'pending'
             ORDER BY trigger_at ASC
             LIMIT 20
-            """
+            """,
+            (uid,),
         ).fetchall()
 
     recent_messages = [dict(r) for r in reversed(msg_rows)]
@@ -243,19 +277,22 @@ async def promote_from_main_thread(
     moved_reminders: list[dict[str, Any]] = []
 
     with get_conn() as conn:
-        slug = _ensure_unique_slug(conn, plan["slug_en"])
-        space_dir = config.SPACES_FILES_DIR / slug
+        slug = _ensure_unique_slug(conn, plan["slug_en"], user_id=uid)
+        spaces_root = paths["spaces_files_dir"].resolve()
+        space_dir = (spaces_root / slug).resolve()
+        space_dir.relative_to(spaces_root)
         (space_dir / "artifacts").mkdir(parents=True, exist_ok=True)
         (space_dir / "memory.md").write_text(plan["memory_md"], encoding="utf-8")
 
         conn.execute(
             """
             INSERT INTO spaces
-            (id, slug, name, icon, description, board_json, status, source_msg_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+            (id, user_id, slug, name, icon, description, board_json, status, source_msg_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
             """,
             (
                 space_id,
+                uid,
                 slug,
                 plan["name"],
                 plan["icon"],
@@ -268,16 +305,19 @@ async def promote_from_main_thread(
         )
 
         for art_id in plan["matched_artifact_ids"]:
-            moved = move_artifact_to_space_tx(conn, art_id, space_id)
+            moved = move_artifact_to_space_tx(conn, art_id, space_id, user_id=uid)
             if moved:
                 moved_artifacts.append(moved)
 
         for rem_id in plan["matched_reminder_ids"]:
             conn.execute(
-                "UPDATE reminders SET space_id = ? WHERE id = ?",
-                (space_id, rem_id),
+                "UPDATE reminders SET space_id = ? WHERE id = ? AND user_id = ?",
+                (space_id, rem_id, uid),
             )
-            r = conn.execute("SELECT * FROM reminders WHERE id = ?", (rem_id,)).fetchone()
+            r = conn.execute(
+                "SELECT * FROM reminders WHERE id = ? AND user_id = ?",
+                (rem_id, uid),
+            ).fetchone()
             if r:
                 moved_reminders.append(dict(r))
 
@@ -295,11 +335,12 @@ async def promote_from_main_thread(
 
         conn.execute(
             """
-            INSERT INTO messages (id, space_id, task_id, role, content, attachments_json, created_at)
-            VALUES (?, ?, NULL, 'system_card', ?, ?, ?)
+            INSERT INTO messages (id, user_id, space_id, task_id, role, content, attachments_json, created_at)
+            VALUES (?, ?, ?, NULL, 'system_card', ?, ?, ?)
             """,
             (
                 new_id("msg"),
+                uid,
                 None,
                 f"已从主对话派生专属空间【{plan['name']}】，同步了 {plan['synced_message_count']} 条讨论要点、{len(moved_artifacts)} 份文档、{len(moved_reminders)} 条提醒。",
                 json.dumps([summary_card_payload], ensure_ascii=False),
@@ -309,11 +350,12 @@ async def promote_from_main_thread(
 
         conn.execute(
             """
-            INSERT INTO messages (id, space_id, task_id, role, content, attachments_json, created_at)
-            VALUES (?, ?, NULL, 'system_card', ?, ?, ?)
+            INSERT INTO messages (id, user_id, space_id, task_id, role, content, attachments_json, created_at)
+            VALUES (?, ?, ?, NULL, 'system_card', ?, ?, ?)
             """,
             (
                 new_id("msg"),
+                uid,
                 space_id,
                 f"空间【{plan['name']}】已就绪，已自动同步主对话相关上下文、{len(moved_artifacts)} 份文档与 {len(moved_reminders)} 条提醒。",
                 json.dumps([summary_card_payload], ensure_ascii=False),
@@ -321,7 +363,10 @@ async def promote_from_main_thread(
             ),
         )
 
-        space_row = conn.execute("SELECT * FROM spaces WHERE id = ?", (space_id,)).fetchone()
+        space_row = conn.execute(
+            "SELECT * FROM spaces WHERE id = ? AND user_id = ?",
+            (space_id, uid),
+        ).fetchone()
 
     space_payload = {**dict(space_row), "board": board, "memory_md": plan["memory_md"]}
     custom_html = (plan.get("app_html") or "").strip()
@@ -336,7 +381,7 @@ async def promote_from_main_thread(
         if is_valid_html
         else build_default_space_app_html(space_payload, moved_artifacts, moved_reminders)
     )
-    save_space_app(space_id, initial_html)
+    save_space_app(space_id, initial_html, user_id=uid)
 
     return {
         "space": space_payload,

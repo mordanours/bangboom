@@ -1,6 +1,38 @@
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS users (
+    id             TEXT PRIMARY KEY,
+    username       TEXT NOT NULL UNIQUE,
+    display_name   TEXT NOT NULL DEFAULT '',
+    password_hash  TEXT NOT NULL DEFAULT '',
+    role           TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
+    enabled        INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    last_login_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS invite_codes (
+    id          TEXT PRIMARY KEY,
+    code        TEXT NOT NULL UNIQUE,
+    label       TEXT NOT NULL DEFAULT '',
+    created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+    max_uses    INTEGER NOT NULL DEFAULT 1,
+    used_count  INTEGER NOT NULL DEFAULT 0,
+    expires_at  TEXT,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id     TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value_text  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (user_id, key)
+);
+
 CREATE TABLE IF NOT EXISTS system_settings (
     key         TEXT PRIMARY KEY,
     value_text  TEXT NOT NULL,
@@ -9,6 +41,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
 
 CREATE TABLE IF NOT EXISTS llm_providers (
     id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL DEFAULT 'usr_admin',
     name            TEXT NOT NULL,
     protocol        TEXT NOT NULL CHECK(protocol IN ('openai', 'anthropic', 'ollama')),
     base_url        TEXT NOT NULL,
@@ -24,7 +57,8 @@ CREATE TABLE IF NOT EXISTS llm_providers (
 
 CREATE TABLE IF NOT EXISTS spaces (
     id             TEXT PRIMARY KEY,
-    slug           TEXT NOT NULL UNIQUE,
+    user_id        TEXT NOT NULL DEFAULT 'usr_admin',
+    slug           TEXT NOT NULL,
     name           TEXT NOT NULL,
     icon           TEXT NOT NULL DEFAULT 'Sparkles',
     description    TEXT NOT NULL,
@@ -32,11 +66,13 @@ CREATE TABLE IF NOT EXISTS spaces (
     status         TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
     source_msg_id  TEXT,
     created_at     TEXT NOT NULL,
-    updated_at     TEXT NOT NULL
+    updated_at     TEXT NOT NULL,
+    UNIQUE(user_id, slug)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
     id                TEXT PRIMARY KEY,
+    user_id           TEXT NOT NULL DEFAULT 'usr_admin',
     space_id          TEXT REFERENCES spaces(id) ON DELETE CASCADE,
     task_id           TEXT,
     role              TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system_card')),
@@ -52,6 +88,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_scope_time ON messages(space_id, created
 
 CREATE TABLE IF NOT EXISTS conversation_summaries (
     scope_key               TEXT PRIMARY KEY,
+    user_id                 TEXT NOT NULL DEFAULT 'usr_admin',
     summary_text            TEXT NOT NULL,
     last_summarized_msg_id  TEXT NOT NULL,
     message_count_covered   INTEGER NOT NULL DEFAULT 0,
@@ -60,19 +97,22 @@ CREATE TABLE IF NOT EXISTS conversation_summaries (
 
 CREATE TABLE IF NOT EXISTS artifacts (
     id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL DEFAULT 'usr_admin',
     space_id     TEXT REFERENCES spaces(id) ON DELETE SET NULL,
     title        TEXT NOT NULL,
-    rel_path     TEXT NOT NULL UNIQUE,
+    rel_path     TEXT NOT NULL,
     mime_type    TEXT NOT NULL DEFAULT 'text/markdown',
     size_bytes   INTEGER NOT NULL DEFAULT 0,
     summary      TEXT NOT NULL DEFAULT '',
     source_type  TEXT NOT NULL CHECK(source_type IN ('agent_generated', 'user_upload', 'web_clip')),
     created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL
+    updated_at   TEXT NOT NULL,
+    UNIQUE(user_id, rel_path)
 );
 
 CREATE TABLE IF NOT EXISTS reminders (
     id                 TEXT PRIMARY KEY,
+    user_id            TEXT NOT NULL DEFAULT 'usr_admin',
     space_id           TEXT REFERENCES spaces(id) ON DELETE SET NULL,
     artifact_id        TEXT REFERENCES artifacts(id) ON DELETE SET NULL,
     title              TEXT NOT NULL,
@@ -92,6 +132,7 @@ CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, trigger_at);
 
 CREATE TABLE IF NOT EXISTS tasks (
     id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL DEFAULT 'usr_admin',
     space_id     TEXT REFERENCES spaces(id) ON DELETE SET NULL,
     title        TEXT NOT NULL,
     kind         TEXT NOT NULL CHECK(kind IN ('chat_agent', 'space_promote', 'scheduled_job')),
@@ -105,6 +146,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE TABLE IF NOT EXISTS approvals (
     id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL DEFAULT 'usr_admin',
     task_id      TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     space_id     TEXT,
     action_type  TEXT NOT NULL,
@@ -117,15 +159,17 @@ CREATE TABLE IF NOT EXISTS approvals (
 
 CREATE TABLE IF NOT EXISTS token_usage_daily (
     date_cst       TEXT NOT NULL,
+    user_id        TEXT NOT NULL DEFAULT 'usr_admin',
     provider_id    TEXT NOT NULL,
     input_tokens   INTEGER NOT NULL DEFAULT 0,
     output_tokens  INTEGER NOT NULL DEFAULT 0,
     tool_steps     INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (date_cst, provider_id)
+    PRIMARY KEY (date_cst, user_id, provider_id)
 );
 
 CREATE TABLE IF NOT EXISTS progress_plans (
     id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL DEFAULT 'usr_admin',
     space_id     TEXT REFERENCES spaces(id) ON DELETE SET NULL,
     task_id      TEXT,
     title        TEXT NOT NULL,
@@ -139,6 +183,7 @@ CREATE TABLE IF NOT EXISTS progress_plans (
 
 CREATE TABLE IF NOT EXISTS progress_lessons (
     id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL DEFAULT 'usr_admin',
     space_id    TEXT REFERENCES spaces(id) ON DELETE SET NULL,
     task_title  TEXT NOT NULL DEFAULT '',
     step_title  TEXT NOT NULL DEFAULT '',
@@ -151,6 +196,7 @@ CREATE TABLE IF NOT EXISTS progress_lessons (
 
 CREATE TABLE IF NOT EXISTS credential_vault (
     id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL DEFAULT 'usr_admin',
     label         TEXT NOT NULL,
     domain        TEXT NOT NULL DEFAULT '',
     username_enc  TEXT NOT NULL DEFAULT '',
@@ -163,6 +209,7 @@ CREATE TABLE IF NOT EXISTS credential_vault (
 
 CREATE TABLE IF NOT EXISTS scheduled_jobs (
     id                    TEXT PRIMARY KEY,
+    user_id               TEXT NOT NULL DEFAULT 'usr_admin',
     space_id              TEXT REFERENCES spaces(id) ON DELETE SET NULL,
     name                  TEXT NOT NULL,
     prompt                TEXT NOT NULL,
@@ -188,6 +235,7 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
 CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    user_id UNINDEXED,
     source_type UNINDEXED,
     source_id UNINDEXED,
     space_id UNINDEXED,
@@ -200,6 +248,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
 
 CREATE TABLE IF NOT EXISTS connectors (
     id                 TEXT PRIMARY KEY,
+    user_id            TEXT NOT NULL DEFAULT 'usr_admin',
     provider           TEXT NOT NULL,
     label              TEXT NOT NULL,
     auth_kind          TEXT NOT NULL CHECK(auth_kind IN ('oauth2_pkce', 'api_token')),
@@ -221,6 +270,7 @@ CREATE INDEX IF NOT EXISTS idx_connectors_provider_status ON connectors(provider
 
 CREATE TABLE IF NOT EXISTS oauth_states (
     state              TEXT PRIMARY KEY,
+    user_id            TEXT NOT NULL DEFAULT 'usr_admin',
     connector_id       TEXT NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,
     provider           TEXT NOT NULL,
     code_verifier_enc  TEXT NOT NULL,
@@ -233,10 +283,12 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 CREATE INDEX IF NOT EXISTS idx_oauth_states_connector ON oauth_states(connector_id, used);
 
 CREATE TABLE IF NOT EXISTS feishu_event_dedup (
-    event_id    TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL DEFAULT 'usr_admin',
+    event_id    TEXT NOT NULL,
     event_type  TEXT NOT NULL DEFAULT '',
     sender_id   TEXT NOT NULL DEFAULT '',
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (user_id, event_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_feishu_event_dedup_time ON feishu_event_dedup(created_at);

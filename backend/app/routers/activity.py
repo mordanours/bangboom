@@ -78,8 +78,9 @@ async def _execute_approved_action(
         rpc_params: dict[str, Any] = {"command": command}
         if cwd:
             rpc_params["cwd"] = cwd
+        owner_uid = apr.get("user_id") or config.get_current_user_id()
         try:
-            rpc_res = await pc_bridge.call_pc_rpc("run_command", rpc_params, timeout=60.0)
+            rpc_res = await pc_bridge.call_pc_rpc("run_command", rpc_params, timeout=60.0, user_id=owner_uid)
             rc = rpc_res.get("returncode", 0) if isinstance(rpc_res, dict) else 0
             exec_result = {
                 "executed": True,
@@ -214,8 +215,9 @@ async def _execute_approved_action(
             rpc_params["url"] = url
         if direction:
             rpc_params["direction"] = direction
+        owner_uid = apr.get("user_id") or config.get_current_user_id()
         try:
-            rpc_res = await pc_bridge.call_pc_rpc("browser_act", rpc_params, timeout=45.0)
+            rpc_res = await pc_bridge.call_pc_rpc("browser_act", rpc_params, timeout=45.0, user_id=owner_uid)
             safe_res = scrub_sensitive_data(rpc_res)
             ok = bool(safe_res.get("ok", True)) if isinstance(safe_res, dict) else True
             needs_takeover = bool(safe_res.get("needs_human_takeover")) if isinstance(safe_res, dict) else False
@@ -269,24 +271,28 @@ def _serialize_approval_row(row: Any) -> dict[str, Any]:
 
 
 @router.get("/activity")
-async def get_activity() -> dict:
+async def get_activity(user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
     with get_conn() as conn:
         approvals = [
             _serialize_approval_row(r)
             for r in conn.execute(
-                "SELECT * FROM approvals ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 50"
+                "SELECT * FROM approvals WHERE user_id = ? ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 50",
+                (uid,),
             ).fetchall()
         ]
         tasks = [
             {**dict(r), "steps": json.loads(r["steps_json"] or "[]")}
             for r in conn.execute(
-                "SELECT * FROM tasks ORDER BY created_at DESC LIMIT 40"
+                "SELECT * FROM tasks WHERE user_id = ? ORDER BY created_at DESC LIMIT 40",
+                (uid,),
             ).fetchall()
         ]
         reminders = [
             {**dict(r), "channels": json.loads(r["channels_json"] or "[]")}
             for r in conn.execute(
-                "SELECT * FROM reminders ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END, trigger_at ASC LIMIT 60"
+                "SELECT * FROM reminders WHERE user_id = ? ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END, trigger_at ASC LIMIT 60",
+                (uid,),
             ).fetchall()
         ]
     from app.services.scheduled_jobs import list_scheduled_jobs
@@ -310,10 +316,18 @@ async def get_activity() -> dict:
 
 
 @router.post("/approvals/{approval_id}/resolve")
-async def resolve_approval(approval_id: str, body: ApprovalResolveRequest) -> dict:
+async def resolve_approval(
+    approval_id: str,
+    body: ApprovalResolveRequest,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
     now = config.now_cst_iso()
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE id = ? AND user_id = ?",
+            (approval_id, uid),
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="审批单不存在")
         apr = dict(row)
@@ -345,27 +359,37 @@ async def resolve_approval(approval_id: str, body: ApprovalResolveRequest) -> di
         target_space_id = None
 
     with get_conn() as conn:
+        if target_space_id:
+            owns_space = conn.execute(
+                "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                (target_space_id, uid),
+            ).fetchone()
+            if not owns_space:
+                target_space_id = None
         conn.execute(
-            "UPDATE approvals SET status = ?, payload_json = ?, resolved_at = ? WHERE id = ?",
-            (new_status, json.dumps(persisted_payload, ensure_ascii=False), now, approval_id),
+            "UPDATE approvals SET status = ?, payload_json = ?, resolved_at = ? WHERE id = ? AND user_id = ?",
+            (new_status, json.dumps(persisted_payload, ensure_ascii=False), now, approval_id, uid),
         )
         conn.execute(
             """
-            INSERT INTO messages (id, space_id, task_id, role, content, attachments_json, created_at)
-            VALUES (?, ?, ?, 'system_card', ?, '[]', ?)
+            INSERT INTO messages (id, user_id, space_id, task_id, role, content, attachments_json, created_at)
+            VALUES (?, ?, ?, ?, 'system_card', ?, '[]', ?)
             """,
-            (new_id("msg"), target_space_id, apr["task_id"], summary_text, now),
+            (new_id("msg"), uid, target_space_id, apr["task_id"], summary_text, now),
         )
         remaining_pending = conn.execute(
-            "SELECT COUNT(*) AS c FROM approvals WHERE task_id = ? AND status = 'pending'",
-            (apr["task_id"],),
+            "SELECT COUNT(*) AS c FROM approvals WHERE task_id = ? AND user_id = ? AND status = 'pending'",
+            (apr["task_id"], uid),
         ).fetchone()["c"]
         if remaining_pending == 0:
             conn.execute(
-                "UPDATE tasks SET status = 'succeeded', finished_at = ? WHERE id = ? AND status = 'waiting_approval'",
-                (now, apr["task_id"]),
+                "UPDATE tasks SET status = 'succeeded', finished_at = ? WHERE id = ? AND user_id = ? AND status = 'waiting_approval'",
+                (now, apr["task_id"], uid),
             )
-        updated = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        updated = conn.execute(
+            "SELECT * FROM approvals WHERE id = ? AND user_id = ?",
+            (approval_id, uid),
+        ).fetchone()
 
     approval_out = {k: v for k, v in dict(updated).items() if k != "payload_json"}
     approval_out["payload"] = updated_payload

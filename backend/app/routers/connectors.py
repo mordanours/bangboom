@@ -7,6 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from app import config
+from app.db.database import get_conn
 from app.services.connectors import (
     complete_oauth_pkce,
     consume_oauth_state,
@@ -113,14 +115,37 @@ def _oauth_html_page(ok: bool, title: str, message: str) -> HTMLResponse:
     )
 
 
+def _assert_space_owned(space_id: str | None, uid: str) -> str | None:
+    clean = (space_id or "").strip() or None
+    if clean == "main":
+        return None
+    if clean:
+        with get_conn() as conn:
+            exists = conn.execute(
+                "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                (clean, uid),
+            ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标空间不存在")
+    return clean
+
+
+def _assert_connector_owned(connector_id: str, uid: str) -> None:
+    with get_conn() as conn:
+        exists = conn.execute(
+            "SELECT id FROM connectors WHERE id = ? AND user_id = ?",
+            (connector_id, uid),
+        ).fetchone()
+    if not exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="连接器不存在")
+
+
 @router.get("")
 async def list_connectors(
     space_id: str | None = Query(default=None),
-    _user: dict = Depends(require_auth),
+    user: dict = Depends(require_auth),
 ) -> dict:
-    clean_space = (space_id or "").strip() or None
-    if clean_space == "main":
-        clean_space = None
+    clean_space = _assert_space_owned(space_id, user["user_id"])
     return {
         "connectors": list_connectors_masked(space_id=clean_space),
         "catalog": get_connector_catalog(),
@@ -130,8 +155,10 @@ async def list_connectors(
 @router.post("")
 async def create_connector_endpoint(
     body: ConnectorCreateRequest,
-    _user: dict = Depends(require_auth),
+    user: dict = Depends(require_auth),
 ) -> dict:
+    uid = user["user_id"]
+    clean_space = _assert_space_owned(body.space_id, uid)
     clean_provider = (body.provider or "").strip().lower()
     clean_base = (body.base_url or "").strip().rstrip("/")
     clean_meta = dict(body.account_meta) if isinstance(body.account_meta, dict) else None
@@ -154,7 +181,7 @@ async def create_connector_endpoint(
             client_id=body.client_id,
             client_secret=body.client_secret,
             scopes=body.scopes,
-            space_id=body.space_id,
+            space_id=clean_space,
             account_meta=clean_meta,
             _urls_validated=True,
         )
@@ -167,8 +194,9 @@ async def create_connector_endpoint(
 @router.post("/{connector_id}/test")
 async def test_connector_endpoint(
     connector_id: str,
-    _user: dict = Depends(require_auth),
+    user: dict = Depends(require_auth),
 ) -> dict:
+    _assert_connector_owned(connector_id, user["user_id"])
     if not get_connector_masked(connector_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="连接器不存在")
     try:
@@ -181,8 +209,9 @@ async def test_connector_endpoint(
 async def start_oauth_endpoint(
     connector_id: str,
     body: OAuthStartRequest | None = None,
-    _user: dict = Depends(require_auth),
+    user: dict = Depends(require_auth),
 ) -> dict:
+    _assert_connector_owned(connector_id, user["user_id"])
     try:
         redirect_uri = body.redirect_uri if body is not None else None
         return await start_oauth_pkce(connector_id, redirect_uri=redirect_uri)
@@ -222,17 +251,20 @@ async def oauth_callback_endpoint(
 
 @router.get("/feishu/bot-config")
 async def get_feishu_bot_config_endpoint(
-    _user: dict = Depends(require_auth),
+    user: dict = Depends(require_auth),
 ) -> dict:
-    return get_feishu_bot_config_masked()
+    return get_feishu_bot_config_masked(user_id=user["user_id"])
 
 
 @router.put("/feishu/bot-config")
 async def update_feishu_bot_config_endpoint(
     body: FeishuBotConfigRequest,
-    _user: dict = Depends(require_auth),
+    user: dict = Depends(require_auth),
 ) -> dict:
+    uid = user["user_id"]
     fields = body.model_fields_set
+    if "connector_id" in fields and body.connector_id:
+        _assert_connector_owned(body.connector_id, uid)
     try:
         return update_feishu_bot_config(
             verification_token=body.verification_token,
@@ -241,6 +273,7 @@ async def update_feishu_bot_config_endpoint(
             clear_encrypt_key=body.clear_encrypt_key,
             allowed_open_ids=body.allowed_open_ids,
             connector_id=body.connector_id if "connector_id" in fields else ...,  # type: ignore[arg-type]
+            user_id=uid,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -257,6 +290,30 @@ async def feishu_events_endpoint(request: Request) -> JSONResponse:
         raw_body=raw_body,
         headers=request.headers,
         background=True,
+        user_id=config.DEFAULT_ADMIN_USER_ID,
+    )
+    return JSONResponse(status_code=status_code, content=payload)
+
+
+@router.post("/feishu/{target_user_id}/events")
+async def feishu_user_events_endpoint(target_user_id: str, request: Request) -> JSONResponse:
+    try:
+        uid = config.validate_user_id(target_user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在") from exc
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM users WHERE id = ? AND enabled = 1",
+            (uid,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+    raw_body = await request.body()
+    status_code, payload, _bg_task = await handle_feishu_event_request(
+        raw_body=raw_body,
+        headers=request.headers,
+        background=True,
+        user_id=uid,
     )
     return JSONResponse(status_code=status_code, content=payload)
 
@@ -264,8 +321,9 @@ async def feishu_events_endpoint(request: Request) -> JSONResponse:
 @router.delete("/{connector_id}")
 async def delete_connector_endpoint(
     connector_id: str,
-    _user: dict = Depends(require_auth),
+    user: dict = Depends(require_auth),
 ) -> dict:
+    _assert_connector_owned(connector_id, user["user_id"])
     deleted = delete_connector(connector_id)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="连接器不存在")

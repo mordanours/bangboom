@@ -142,6 +142,10 @@ def _find_step(steps: list[dict[str, Any]], selector: Any) -> dict[str, Any] | N
     return None
 
 
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
 def _append_lesson_tx(
     conn,
     *,
@@ -151,18 +155,21 @@ def _append_lesson_tx(
     step_title: str = "",
     scope: str = "project",
     space_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     norm_scope = "global" if scope == "global" else "project"
     lid = new_id("les")
     now = config.now_cst_iso()
     conn.execute(
         """
         INSERT INTO progress_lessons
-        (id, space_id, task_title, step_title, mistake, rule, scope, resolved, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+        (id, user_id, space_id, task_title, step_title, mistake, rule, scope, resolved, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         """,
         (
             lid,
+            uid,
             space_id,
             task_title.strip(),
             step_title.strip(),
@@ -172,31 +179,37 @@ def _append_lesson_tx(
             now,
         ),
     )
-    row = conn.execute("SELECT * FROM progress_lessons WHERE id = ?", (lid,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM progress_lessons WHERE id = ? AND user_id = ?",
+        (lid, uid),
+    ).fetchone()
     return _deserialize_lesson(dict(row))
 
 
-def build_snapshot() -> dict[str, Any]:
+def build_snapshot(user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         active_row = conn.execute(
-            "SELECT * FROM progress_plans WHERE status = 'active' ORDER BY updated_at DESC LIMIT 1"
+            "SELECT * FROM progress_plans WHERE status = 'active' AND user_id = ? ORDER BY updated_at DESC LIMIT 1",
+            (uid,),
         ).fetchone()
         hist_rows = conn.execute(
-            "SELECT * FROM progress_plans WHERE status = 'archived' ORDER BY updated_at DESC LIMIT ?",
-            (MAX_HISTORY,),
+            "SELECT * FROM progress_plans WHERE status = 'archived' AND user_id = ? ORDER BY updated_at DESC LIMIT ?",
+            (uid, MAX_HISTORY),
         ).fetchall()
         lesson_rows = conn.execute(
-            "SELECT * FROM progress_lessons ORDER BY created_at DESC LIMIT ?",
-            (MAX_LESSONS,),
+            "SELECT * FROM progress_lessons WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+            (uid, MAX_LESSONS),
         ).fetchall()
         task_rows = conn.execute(
             """
             SELECT id, space_id, title, kind, status, steps_json, error_text, token_total, created_at, finished_at
             FROM tasks
-            WHERE status = 'running' OR steps_json != '[]'
+            WHERE user_id = ? AND (status = 'running' OR steps_json != '[]')
             ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, created_at DESC
             LIMIT 5
-            """
+            """,
+            (uid,),
         ).fetchall()
 
     active_plan = _deserialize_plan(dict(active_row)) if active_row else None
@@ -249,9 +262,11 @@ def set_plan(
     archive_previous: bool = True,
     space_id: str | None = None,
     task_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(steps, list) or len(steps) == 0:
         raise ValueError("steps 必须为非空数组")
+    uid = _resolve_uid(user_id)
     now = config.now_cst_iso()
     norm_steps = [_normalize_step(item, i + 1, now) for i, item in enumerate(steps)]
     pid = new_id("pln")
@@ -259,19 +274,23 @@ def set_plan(
     with get_conn() as conn:
         if archive_previous:
             conn.execute(
-                "UPDATE progress_plans SET status = 'archived', updated_at = ? WHERE status = 'active'",
-                (now,),
+                "UPDATE progress_plans SET status = 'archived', updated_at = ? WHERE status = 'active' AND user_id = ?",
+                (now, uid),
             )
         else:
-            conn.execute("DELETE FROM progress_plans WHERE status = 'active'")
+            conn.execute(
+                "DELETE FROM progress_plans WHERE status = 'active' AND user_id = ?",
+                (uid,),
+            )
         conn.execute(
             """
             INSERT INTO progress_plans
-            (id, space_id, task_id, title, goal, steps_json, status, created_at, updated_at, finished_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)
+            (id, user_id, space_id, task_id, title, goal, steps_json, status, created_at, updated_at, finished_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)
             """,
             (
                 pid,
+                uid,
                 space_id,
                 task_id,
                 (title or "当前任务").strip()[:120],
@@ -281,7 +300,7 @@ def set_plan(
                 now,
             ),
         )
-    return build_snapshot()
+    return build_snapshot(user_id=uid)
 
 
 def update_step(
@@ -293,15 +312,18 @@ def update_step(
     lesson: str | None = None,
     scope: str = "project",
     space_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     norm_status = str(status or "").strip().lower()
     if norm_status not in VALID_STATUSES:
         raise ValueError(f"无效状态 {status!r}，可选值：{sorted(VALID_STATUSES)}")
+    uid = _resolve_uid(user_id)
     now = config.now_cst_iso()
 
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT * FROM progress_plans WHERE status = 'active' ORDER BY updated_at DESC LIMIT 1"
+            "SELECT * FROM progress_plans WHERE status = 'active' AND user_id = ? ORDER BY updated_at DESC LIMIT 1",
+            (uid,),
         ).fetchone()
         if not row:
             raise ValueError("当前没有进行中的任务计划，请先调用 progress_set_plan")
@@ -336,6 +358,7 @@ def update_step(
                 step_title=target["title"],
                 scope=scope,
                 space_id=space_id or plan.get("space_id"),
+                user_id=uid,
             )
 
         all_done = all(s.get("status") in {"done", "skipped"} for s in steps)
@@ -344,11 +367,11 @@ def update_step(
             """
             UPDATE progress_plans
             SET steps_json = ?, updated_at = ?, finished_at = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
-            (json.dumps(steps, ensure_ascii=False), now, finished_at, plan["id"]),
+            (json.dumps(steps, ensure_ascii=False), now, finished_at, plan["id"], uid),
         )
-    return build_snapshot()
+    return build_snapshot(user_id=uid)
 
 
 def record_lesson(
@@ -359,12 +382,15 @@ def record_lesson(
     step_title: str = "",
     scope: str = "project",
     space_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     if not (mistake or "").strip() and not (rule or "").strip():
         raise ValueError("mistake 和 rule 至少填写一项")
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         active = conn.execute(
-            "SELECT title, space_id FROM progress_plans WHERE status = 'active' ORDER BY updated_at DESC LIMIT 1"
+            "SELECT title, space_id FROM progress_plans WHERE status = 'active' AND user_id = ? ORDER BY updated_at DESC LIMIT 1",
+            (uid,),
         ).fetchone()
         t_title = task_title or (active["title"] if active else "")
         sp_id = space_id or (active["space_id"] if active else None)
@@ -376,53 +402,68 @@ def record_lesson(
             step_title=step_title,
             scope=scope,
             space_id=sp_id,
+            user_id=uid,
         )
-    return {"lesson": entry, "snapshot": build_snapshot()}
+    return {"lesson": entry, "snapshot": build_snapshot(user_id=uid)}
 
 
-def get_lessons(include_resolved: bool = False) -> list[dict[str, Any]]:
+def get_lessons(include_resolved: bool = False, user_id: str | None = None) -> list[dict[str, Any]]:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
         if include_resolved:
             rows = conn.execute(
-                "SELECT * FROM progress_lessons ORDER BY created_at DESC LIMIT ?",
-                (MAX_LESSONS,),
+                "SELECT * FROM progress_lessons WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                (uid, MAX_LESSONS),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM progress_lessons WHERE resolved = 0 ORDER BY created_at DESC LIMIT ?",
-                (MAX_LESSONS,),
+                "SELECT * FROM progress_lessons WHERE user_id = ? AND resolved = 0 ORDER BY created_at DESC LIMIT ?",
+                (uid, MAX_LESSONS),
             ).fetchall()
     return [_deserialize_lesson(dict(r)) for r in rows]
 
 
-def toggle_lesson_resolved(lesson_id: str) -> dict[str, Any]:
+def toggle_lesson_resolved(lesson_id: str, user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        row = conn.execute("SELECT resolved FROM progress_lessons WHERE id = ?", (lesson_id,)).fetchone()
+        row = conn.execute(
+            "SELECT resolved FROM progress_lessons WHERE id = ? AND user_id = ?",
+            (lesson_id, uid),
+        ).fetchone()
         if row:
             conn.execute(
-                "UPDATE progress_lessons SET resolved = ? WHERE id = ?",
-                (0 if row["resolved"] else 1, lesson_id),
+                "UPDATE progress_lessons SET resolved = ? WHERE id = ? AND user_id = ?",
+                (0 if row["resolved"] else 1, lesson_id, uid),
             )
-    return build_snapshot()
+    return build_snapshot(user_id=uid)
 
 
-def delete_lesson(lesson_id: str) -> dict[str, Any]:
+def delete_lesson(lesson_id: str, user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        conn.execute("DELETE FROM progress_lessons WHERE id = ?", (lesson_id,))
-    return build_snapshot()
+        conn.execute(
+            "DELETE FROM progress_lessons WHERE id = ? AND user_id = ?",
+            (lesson_id, uid),
+        )
+    return build_snapshot(user_id=uid)
 
 
-def clear_resolved_lessons() -> dict[str, Any]:
+def clear_resolved_lessons(user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        conn.execute("DELETE FROM progress_lessons WHERE resolved = 1")
-    return build_snapshot()
+        conn.execute(
+            "DELETE FROM progress_lessons WHERE resolved = 1 AND user_id = ?",
+            (uid,),
+        )
+    return build_snapshot(user_id=uid)
 
 
-def archive_active_plan() -> dict[str, Any]:
+def archive_active_plan(user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     now = config.now_cst_iso()
     with get_conn() as conn:
         conn.execute(
-            "UPDATE progress_plans SET status = 'archived', updated_at = ? WHERE status = 'active'",
-            (now,),
+            "UPDATE progress_plans SET status = 'archived', updated_at = ? WHERE status = 'active' AND user_id = ?",
+            (now, uid),
         )
-    return build_snapshot()
+    return build_snapshot(user_id=uid)

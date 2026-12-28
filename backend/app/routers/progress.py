@@ -5,10 +5,26 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
+from app.db.database import get_conn
 from app.services import progress_store
 from app.services.security import require_auth
 
 router = APIRouter(prefix="/api/progress", tags=["progress"], dependencies=[Depends(require_auth)])
+
+
+def _assert_space_owned(space_id: str | None, uid: str) -> str | None:
+    clean = (space_id or "").strip() or None
+    if clean == "main":
+        return None
+    if clean:
+        with get_conn() as conn:
+            exists = conn.execute(
+                "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                (clean, uid),
+            ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标空间不存在")
+    return clean
 
 
 class PlanCreateBody(BaseModel):
@@ -43,14 +59,15 @@ async def get_progress() -> dict:
 
 
 @router.post("/plan")
-async def create_plan(body: PlanCreateBody) -> dict:
+async def create_plan(body: PlanCreateBody, user: dict = Depends(require_auth)) -> dict:
+    clean_space = _assert_space_owned(body.space_id, user["user_id"])
     try:
         return progress_store.set_plan(
             title=body.title,
             goal=body.goal,
             steps=body.steps,
             archive_previous=body.archive_previous,
-            space_id=body.space_id,
+            space_id=clean_space,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -82,7 +99,8 @@ async def list_lessons(include_resolved: bool = Query(default=False)) -> dict:
 
 
 @router.post("/lessons")
-async def add_lesson(body: LessonCreateBody) -> dict:
+async def add_lesson(body: LessonCreateBody, user: dict = Depends(require_auth)) -> dict:
+    clean_space = _assert_space_owned(body.space_id, user["user_id"])
     try:
         res = progress_store.record_lesson(
             mistake=body.mistake,
@@ -90,7 +108,7 @@ async def add_lesson(body: LessonCreateBody) -> dict:
             task_title=body.task_title,
             step_title=body.step_title,
             scope=body.scope,
-            space_id=body.space_id,
+            space_id=clean_space,
         )
         return res["snapshot"]
     except ValueError as exc:

@@ -1,6 +1,9 @@
 import type {
   ActivityResponse,
   ArtifactItem,
+  AuthSessionResponse,
+  AuthStatusResponse,
+  AuthUser,
   BridgeStatusResponse,
   BridgeTokenResponse,
   ChatMessage,
@@ -11,7 +14,9 @@ import type {
   CreateConnectorPayload,
   FeishuBotConfigResponse,
   FeishuBotConfigUpdatePayload,
+  InviteCodeItem,
   LLMProviderItem,
+  ManagedUserItem,
   ProgressSnapshot,
   ProtocolType,
   ProviderTestResult,
@@ -71,17 +76,52 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  authStatus: () => request<{ using_default_password: boolean }>("/api/auth/status"),
-  login: (password: string) =>
-    request<{ access_token: string; using_default_password: boolean }>("/api/auth/login", {
+  authStatus: () => request<AuthStatusResponse>("/api/auth/status"),
+  login: (password: string, username?: string) =>
+    request<AuthSessionResponse>("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({
+        password,
+        ...(username?.trim() ? { username: username.trim() } : {}),
+      }),
     }),
-  me: () => request<{ role: string; using_default_password: boolean }>("/api/auth/me"),
+  register: (payload: {
+    username: string;
+    password: string;
+    display_name?: string;
+    invite_code: string;
+  }) =>
+    request<AuthSessionResponse>("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({
+        username: payload.username.trim(),
+        password: payload.password,
+        ...(payload.display_name?.trim() ? { display_name: payload.display_name.trim() } : {}),
+        invite_code: payload.invite_code.trim(),
+      }),
+    }),
+  getMe: () => request<AuthUser>("/api/auth/me"),
+  me: () => request<AuthUser>("/api/auth/me"),
   changePassword: (current_password: string, new_password: string) =>
     request<{ ok: boolean }>("/api/auth/change-password", {
       method: "POST",
       body: JSON.stringify({ current_password, new_password }),
+    }),
+  listInvites: () => request<{ invites: InviteCodeItem[] }>("/api/auth/invites"),
+  createInvite: (payload: { label?: string; max_uses?: number; expires_days?: number }) =>
+    request<InviteCodeItem>("/api/auth/invites", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteInvite: (id: string) =>
+    request<{ ok: boolean }>(`/api/auth/invites/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listUsers: () => request<{ users: ManagedUserItem[] }>("/api/auth/users"),
+  setUserEnabled: (id: string, enabled: boolean) =>
+    request<ManagedUserItem>(`/api/auth/users/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
     }),
 
   getMessages: (spaceId: string | null) =>

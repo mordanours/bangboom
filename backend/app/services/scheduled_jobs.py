@@ -146,13 +146,19 @@ def _serialize_job(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
 def list_scheduled_jobs(
     *,
     space_id: str | None = None,
     enabled_only: bool = False,
+    user_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    clauses: list[str] = []
-    params: list[Any] = []
+    uid = _resolve_uid(user_id)
+    clauses: list[str] = ["user_id = ?"]
+    params: list[Any] = [uid]
     if space_id == "main":
         clauses.append("space_id IS NULL")
     elif space_id:
@@ -160,7 +166,7 @@ def list_scheduled_jobs(
         params.append(space_id)
     if enabled_only:
         clauses.append("enabled = 1")
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where_sql = f"WHERE {' AND '.join(clauses)}"
     with get_conn() as conn:
         rows = conn.execute(
             f"SELECT * FROM scheduled_jobs {where_sql} ORDER BY enabled DESC, next_run_at ASC",
@@ -169,9 +175,13 @@ def list_scheduled_jobs(
     return [_serialize_job(dict(r)) for r in rows]
 
 
-def get_scheduled_job(job_id: str) -> dict[str, Any] | None:
+def get_scheduled_job(job_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM scheduled_jobs WHERE id = ? AND user_id = ?",
+            (job_id, uid),
+        ).fetchone()
     return _serialize_job(dict(row)) if row else None
 
 
@@ -186,7 +196,9 @@ def create_scheduled_job(
     notify_on_change_only: bool = False,
     max_tokens_per_run: int = DEFAULT_MAX_TOKENS_PER_RUN,
     max_steps: int = DEFAULT_MAX_STEPS,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     clean_name = (name or "").strip()[:120]
     clean_prompt = (prompt or "").strip()[:4000]
     if not clean_name:
@@ -208,20 +220,24 @@ def create_scheduled_job(
 
     with get_conn() as conn:
         if clean_space:
-            sp = conn.execute("SELECT id FROM spaces WHERE id = ?", (clean_space,)).fetchone()
+            sp = conn.execute(
+                "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                (clean_space, uid),
+            ).fetchone()
             if not sp:
                 raise LookupError(f"空间不存在: {clean_space}")
         conn.execute(
             """
             INSERT INTO scheduled_jobs (
-                id, space_id, name, prompt, cron_expr, next_run_at, enabled,
+                id, user_id, space_id, name, prompt, cron_expr, next_run_at, enabled,
                 notify_channels_json, notify_on_change_only, max_tokens_per_run, max_steps,
                 created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_id,
+                uid,
                 clean_space,
                 clean_name,
                 clean_prompt,
@@ -236,7 +252,10 @@ def create_scheduled_job(
                 now_iso,
             ),
         )
-        row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM scheduled_jobs WHERE id = ? AND user_id = ?",
+            (job_id, uid),
+        ).fetchone()
     return _serialize_job(dict(row))
 
 
@@ -252,9 +271,14 @@ def update_scheduled_job(
     notify_on_change_only: bool | None = None,
     max_tokens_per_run: int | None = None,
     max_steps: int | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM scheduled_jobs WHERE id = ? AND user_id = ?",
+            (job_id, uid),
+        ).fetchone()
         if not row:
             raise LookupError(f"定时任务不存在: {job_id}")
         cur = dict(row)
@@ -291,7 +315,10 @@ def update_scheduled_job(
             cleaned_sp = (space_id or "").strip() or None
             new_space = None if cleaned_sp == "main" else cleaned_sp
             if new_space:
-                sp = conn.execute("SELECT id FROM spaces WHERE id = ?", (new_space,)).fetchone()
+                sp = conn.execute(
+                    "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                    (new_space, uid),
+                ).fetchone()
                 if not sp:
                     raise LookupError(f"空间不存在: {new_space}")
 
@@ -318,7 +345,7 @@ def update_scheduled_job(
             SET name = ?, prompt = ?, cron_expr = ?, next_run_at = ?, space_id = ?,
                 enabled = ?, notify_channels_json = ?, notify_on_change_only = ?,
                 max_tokens_per_run = ?, max_steps = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 new_name,
@@ -333,22 +360,36 @@ def update_scheduled_job(
                 new_steps,
                 now_iso,
                 job_id,
+                uid,
             ),
         )
-        updated = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+        updated = conn.execute(
+            "SELECT * FROM scheduled_jobs WHERE id = ? AND user_id = ?",
+            (job_id, uid),
+        ).fetchone()
     return _serialize_job(dict(updated))
 
 
-def delete_scheduled_job(job_id: str) -> dict[str, Any] | None:
+def delete_scheduled_job(job_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+    uid = _resolve_uid(user_id)
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM scheduled_jobs WHERE id = ?", (job_id,))
+        cur = conn.execute(
+            "DELETE FROM scheduled_jobs WHERE id = ? AND user_id = ?",
+            (job_id, uid),
+        )
         if cur.rowcount == 0:
             return None
     return {"ok": True, "deleted_id": job_id}
 
 
-def _build_job_messages(job: dict[str, Any], now_dt: datetime) -> list[dict[str, Any]]:
-    paths = config.get_runtime_paths()
+def _build_job_messages(
+    job: dict[str, Any],
+    now_dt: datetime,
+    *,
+    user_id: str | None = None,
+) -> list[dict[str, Any]]:
+    uid = _resolve_uid(user_id)
+    paths = config.get_user_paths(uid)
     profile_brief = ""
     if paths["profile_path"].exists():
         profile_brief = paths["profile_path"].read_text(encoding="utf-8", errors="replace").strip()[:800]
@@ -357,14 +398,15 @@ def _build_job_messages(job: dict[str, Any], now_dt: datetime) -> list[dict[str,
     if job.get("space_id"):
         with get_conn() as conn:
             sp = conn.execute(
-                "SELECT name, slug, description FROM spaces WHERE id = ?",
-                (job["space_id"],),
+                "SELECT name, slug, description FROM spaces WHERE id = ? AND user_id = ?",
+                (job["space_id"], uid),
             ).fetchone()
         if sp:
-            mem_file = config.SPACES_FILES_DIR / sp["slug"] / "memory.md"
+            spaces_dir = paths["spaces_files_dir"].resolve()
+            mem_file = (spaces_dir / sp["slug"] / "memory.md").resolve()
             mem_excerpt = (
                 mem_file.read_text(encoding="utf-8", errors="replace").strip()[:1000]
-                if mem_file.exists()
+                if mem_file.is_relative_to(spaces_dir) and mem_file.is_file()
                 else ""
             )
             space_ctx = (
@@ -402,6 +444,7 @@ def _build_job_messages(job: dict[str, Any], now_dt: datetime) -> list[dict[str,
 
 def _insert_job_card(
     *,
+    user_id: str,
     space_id: str | None,
     task_id: str,
     job: dict[str, Any],
@@ -427,13 +470,13 @@ def _insert_job_card(
     with get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO messages (id, space_id, task_id, role, content, attachments_json, created_at)
-            VALUES (?, ?, ?, 'system_card', ?, ?, ?)
+            INSERT INTO messages (id, user_id, space_id, task_id, role, content, attachments_json, created_at)
+            VALUES (?, ?, ?, ?, 'system_card', ?, ?, ?)
             """,
-            (msg_id, space_id, task_id, content, json.dumps(all_attachments, ensure_ascii=False), now_iso),
+            (msg_id, user_id, space_id, task_id, content, json.dumps(all_attachments, ensure_ascii=False), now_iso),
         )
         if space_id:
-            conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ?", (now_iso, space_id))
+            conn.execute("UPDATE spaces SET updated_at = ? WHERE id = ? AND user_id = ?", (now_iso, space_id, user_id))
     index_message_row(msg_id=msg_id, role="assistant", content=content, space_id=space_id, created_at=now_iso)
     return msg_id
 
@@ -444,16 +487,25 @@ async def run_scheduled_job(
     now: datetime | None = None,
     force_notify: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
-    """Execute one autonomous scheduled job with per-run token cap and change-only notification guard."""
+    """Execute one autonomous scheduled job inside its owner's user_scope."""
     if job_id in _RUNNING_JOB_IDS:
         return {"ok": False, "status": "already_running", "job_id": job_id, "message": "该定时任务正在运行中"}
 
     with get_conn() as conn:
-        raw_row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+        if user_id:
+            expected_uid = config.validate_user_id(user_id)
+            raw_row = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ? AND user_id = ?",
+                (job_id, expected_uid),
+            ).fetchone()
+        else:
+            raw_row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
     if not raw_row:
         raise LookupError(f"定时任务不存在: {job_id}")
     job_raw = dict(raw_row)
+    job_owner_uid = config.validate_user_id(str(job_raw.get("user_id") or config.DEFAULT_ADMIN_USER_ID))
     job = _serialize_job(job_raw)
     prev_hash = str(job_raw.get("last_result_hash") or "")
 
@@ -465,257 +517,261 @@ async def run_scheduled_job(
 
     _RUNNING_JOB_IDS.add(job_id)
     try:
-        with get_conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO tasks (id, space_id, title, kind, status, steps_json, created_at)
-                VALUES (?, ?, ?, 'scheduled_job', 'running', '[]', ?)
-                """,
-                (task_id, space_id, f"[24h值守] {job['name']}"[:80], now_iso),
-            )
-            # Advance next_run_at immediately so a crash cannot trigger tight-loop retries.
-            conn.execute(
-                "UPDATE scheduled_jobs SET next_run_at = ?, updated_at = ? WHERE id = ?",
-                (next_iso, now_iso, job_id),
-            )
-
-        # Global daily token budget guard before invoking any LLM.
-        try:
-            check_daily_budget()
-        except BudgetExceededError as exc:
-            err_msg = str(exc)
+        with config.user_scope(job_owner_uid):
             with get_conn() as conn:
                 conn.execute(
-                    "UPDATE tasks SET status = 'failed', error_text = ?, finished_at = ? WHERE id = ?",
-                    (err_msg, now_iso, task_id),
+                    """
+                    INSERT INTO tasks (id, user_id, space_id, title, kind, status, steps_json, created_at)
+                    VALUES (?, ?, ?, ?, 'scheduled_job', 'running', '[]', ?)
+                    """,
+                    (task_id, job_owner_uid, space_id, f"[24h值守] {job['name']}"[:80], now_iso),
+                )
+                # Advance next_run_at immediately so a crash cannot trigger tight-loop retries.
+                conn.execute(
+                    "UPDATE scheduled_jobs SET next_run_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                    (next_iso, now_iso, job_id, job_owner_uid),
+                )
+
+            # Global daily token budget guard before invoking any LLM.
+            try:
+                check_daily_budget()
+            except BudgetExceededError as exc:
+                err_msg = str(exc)
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE tasks SET status = 'failed', error_text = ?, finished_at = ? WHERE id = ? AND user_id = ?",
+                        (err_msg, now_iso, task_id, job_owner_uid),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE scheduled_jobs
+                        SET last_run_at = ?, last_status = 'budget_exceeded', last_error = ?,
+                            last_task_id = ?, last_tokens = 0, updated_at = ?
+                        WHERE id = ? AND user_id = ?
+                        """,
+                        (now_iso, err_msg, task_id, now_iso, job_id, job_owner_uid),
+                    )
+                return {
+                    "ok": False,
+                    "status": "budget_exceeded",
+                    "job_id": job_id,
+                    "task_id": task_id,
+                    "error": err_msg,
+                    "notified": False,
+                }
+
+            allowed_tools = [spec for spec in TOOL_SPECS if spec.name in JOB_ALLOWED_TOOL_NAMES]
+            messages = _build_job_messages(job, current, user_id=job_owner_uid)
+            ctx = ToolExecContext(task_id=task_id, current_space_id=space_id, transport=transport)
+
+            max_steps = _clamp_steps(job["max_steps"])
+            max_tokens = _clamp_tokens(job["max_tokens_per_run"])
+            steps_log: list[dict[str, Any]] = []
+            total_tokens = 0
+            final_content = ""
+            waiting_approval = False
+            budget_capped = False
+
+            for step_idx in range(1, max_steps + 1):
+                if total_tokens >= max_tokens:
+                    budget_capped = True
+                    break
+
+                resp = await stream_turn(
+                    messages=messages,
+                    tools=allowed_tools,
+                    tier="fast",
+                    temperature=0.2,
+                    transport=transport,
+                )
+                step_tokens = int(resp.input_tokens or 0) + int(resp.output_tokens or 0)
+                total_tokens += step_tokens
+
+                if resp.tool_calls:
+                    assistant_tc_payload = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in resp.tool_calls
+                    ]
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": resp.content or "",
+                            "tool_calls": assistant_tc_payload,
+                        }
+                    )
+                    for tc in resp.tool_calls:
+                        if tc.name not in JOB_ALLOWED_TOOL_NAMES:
+                            tool_res: dict[str, Any] = {
+                                "ok": False,
+                                "error": f"后台定时任务未授权调用工具 `{tc.name}`",
+                            }
+                        else:
+                            tool_res = await execute_tool(tc.name, tc.arguments, ctx)
+                        step_entry = {
+                            "step": len(steps_log) + 1,
+                            "tool": tc.name,
+                            "args": scrub_sensitive_data(tc.arguments),
+                            "status": "done" if tool_res.get("ok") else "error",
+                            "ts": config.now_cst_iso(),
+                            "summary": str(tool_res.get("message") or tool_res.get("error") or "完成")[:140],
+                        }
+                        steps_log.append(step_entry)
+                        if tool_res.get("intercepted_by_sentinel"):
+                            waiting_approval = True
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": json.dumps(scrub_sensitive_data(tool_res), ensure_ascii=False)[:6000],
+                            }
+                        )
+                    if total_tokens >= max_tokens:
+                        budget_capped = True
+                        break
+                    continue
+
+                final_content = (resp.content or "").strip()
+                break
+
+            if not final_content:
+                if budget_capped:
+                    final_content = f"本次值守已触及单次 Token 上限（{total_tokens} / {max_tokens}），已安全中止并保留已完成步骤。"
+                elif waiting_approval:
+                    final_content = "本次值守已提交需要人工审批的高风险操作，请前往活动中心确认放行或拒绝。"
+                else:
+                    final_content = "本次值守已完成巡检，无额外输出。"
+            elif budget_capped:
+                final_content = (
+                    f"{final_content}\n\n> ⚠️ 已触及单次值守 Token 上限（{total_tokens} / {max_tokens}），后续步骤已自动截停。"
+                )
+
+            clean_summary = scrub_memory_text(final_content).strip()
+            new_hash = compute_change_hash(clean_summary)
+            unchanged = (
+                bool(job["notify_on_change_only"])
+                and not force_notify
+                and not waiting_approval
+                and bool(prev_hash)
+                and bool(new_hash)
+                and new_hash == prev_hash
+            )
+
+            fin_iso = config.now_cst_iso()
+            if waiting_approval:
+                job_status = "waiting_approval"
+                task_status = "waiting_approval"
+            elif unchanged:
+                job_status = "unchanged"
+                task_status = "succeeded"
+            else:
+                job_status = "succeeded"
+                task_status = "succeeded"
+
+            notified = False
+            msg_id: str | None = None
+            if not unchanged:
+                msg_id = _insert_job_card(
+                    user_id=job_owner_uid,
+                    space_id=space_id,
+                    task_id=task_id,
+                    job=job,
+                    summary=clean_summary,
+                    attachments=ctx.attachments,
+                    now_iso=fin_iso,
+                    tokens_used=total_tokens,
+                    status_label=job_status,
+                )
+                link_url = (
+                    f"{config.APP_PUBLIC_URL}/?space={space_id}"
+                    if space_id
+                    else f"{config.APP_PUBLIC_URL}/?tab=activity"
+                )
+                await dispatch_notification(
+                    title=f"🤖 24h 值守 · {job['name']}",
+                    markdown_body=clean_summary[:1800],
+                    plain_body=clean_summary[:260],
+                    channels=job["notify_channels"],
+                    link_url=link_url,
+                    color="orange" if waiting_approval else "blue",
+                    transport=transport,
+                )
+                notified = True
+
+            with get_conn() as conn:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, steps_json = ?, token_total = ?, finished_at = ?
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (
+                        task_status,
+                        json.dumps(steps_log, ensure_ascii=False),
+                        total_tokens,
+                        fin_iso if task_status == "succeeded" else None,
+                        task_id,
+                        job_owner_uid,
+                    ),
                 )
                 conn.execute(
                     """
                     UPDATE scheduled_jobs
-                    SET last_run_at = ?, last_status = 'budget_exceeded', last_error = ?,
-                        last_task_id = ?, last_tokens = 0, updated_at = ?
-                    WHERE id = ?
+                    SET last_run_at = ?, last_status = ?, last_summary = ?, last_error = NULL,
+                        last_result_hash = ?, last_task_id = ?, last_tokens = ?,
+                        run_count = run_count + 1, updated_at = ?
+                    WHERE id = ? AND user_id = ?
                     """,
-                    (now_iso, err_msg, task_id, now_iso, job_id),
+                    (
+                        fin_iso,
+                        job_status,
+                        clean_summary[:1000],
+                        new_hash or prev_hash,
+                        task_id,
+                        total_tokens,
+                        fin_iso,
+                        job_id,
+                        job_owner_uid,
+                    ),
                 )
+
             return {
-                "ok": False,
-                "status": "budget_exceeded",
+                "ok": True,
+                "status": job_status,
                 "job_id": job_id,
                 "task_id": task_id,
-                "error": err_msg,
-                "notified": False,
+                "message_id": msg_id,
+                "summary": clean_summary,
+                "tokens_used": total_tokens,
+                "budget_capped": budget_capped,
+                "unchanged": unchanged,
+                "notified": notified,
+                "waiting_approval": waiting_approval,
             }
-
-        allowed_tools = [spec for spec in TOOL_SPECS if spec.name in JOB_ALLOWED_TOOL_NAMES]
-        messages = _build_job_messages(job, current)
-        ctx = ToolExecContext(task_id=task_id, current_space_id=space_id, transport=transport)
-
-        max_steps = _clamp_steps(job["max_steps"])
-        max_tokens = _clamp_tokens(job["max_tokens_per_run"])
-        steps_log: list[dict[str, Any]] = []
-        total_tokens = 0
-        final_content = ""
-        waiting_approval = False
-        budget_capped = False
-
-        for step_idx in range(1, max_steps + 1):
-            if total_tokens >= max_tokens:
-                budget_capped = True
-                break
-
-            resp = await stream_turn(
-                messages=messages,
-                tools=allowed_tools,
-                tier="fast",
-                temperature=0.2,
-                transport=transport,
-            )
-            step_tokens = int(resp.input_tokens or 0) + int(resp.output_tokens or 0)
-            total_tokens += step_tokens
-
-            if resp.tool_calls:
-                assistant_tc_payload = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
-                        },
-                    }
-                    for tc in resp.tool_calls
-                ]
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": resp.content or "",
-                        "tool_calls": assistant_tc_payload,
-                    }
-                )
-                for tc in resp.tool_calls:
-                    if tc.name not in JOB_ALLOWED_TOOL_NAMES:
-                        tool_res: dict[str, Any] = {
-                            "ok": False,
-                            "error": f"后台定时任务未授权调用工具 `{tc.name}`",
-                        }
-                    else:
-                        tool_res = await execute_tool(tc.name, tc.arguments, ctx)
-                    step_entry = {
-                        "step": len(steps_log) + 1,
-                        "tool": tc.name,
-                        "args": scrub_sensitive_data(tc.arguments),
-                        "status": "done" if tool_res.get("ok") else "error",
-                        "ts": config.now_cst_iso(),
-                        "summary": str(tool_res.get("message") or tool_res.get("error") or "完成")[:140],
-                    }
-                    steps_log.append(step_entry)
-                    if tool_res.get("intercepted_by_sentinel"):
-                        waiting_approval = True
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "name": tc.name,
-                            "content": json.dumps(scrub_sensitive_data(tool_res), ensure_ascii=False)[:6000],
-                        }
-                    )
-                if total_tokens >= max_tokens:
-                    budget_capped = True
-                    break
-                continue
-
-            final_content = (resp.content or "").strip()
-            break
-
-        if not final_content:
-            if budget_capped:
-                final_content = f"本次值守已触及单次 Token 上限（{total_tokens} / {max_tokens}），已安全中止并保留已完成步骤。"
-            elif waiting_approval:
-                final_content = "本次值守已提交需要人工审批的高风险操作，请前往活动中心确认放行或拒绝。"
-            else:
-                final_content = "本次值守已完成巡检，无额外输出。"
-        elif budget_capped:
-            final_content = (
-                f"{final_content}\n\n> ⚠️ 已触及单次值守 Token 上限（{total_tokens} / {max_tokens}），后续步骤已自动截停。"
-            )
-
-        clean_summary = scrub_memory_text(final_content).strip()
-        new_hash = compute_change_hash(clean_summary)
-        unchanged = (
-            bool(job["notify_on_change_only"])
-            and not force_notify
-            and not waiting_approval
-            and bool(prev_hash)
-            and bool(new_hash)
-            and new_hash == prev_hash
-        )
-
-        fin_iso = config.now_cst_iso()
-        if waiting_approval:
-            job_status = "waiting_approval"
-            task_status = "waiting_approval"
-        elif unchanged:
-            job_status = "unchanged"
-            task_status = "succeeded"
-        else:
-            job_status = "succeeded"
-            task_status = "succeeded"
-
-        notified = False
-        msg_id: str | None = None
-        if not unchanged:
-            msg_id = _insert_job_card(
-                space_id=space_id,
-                task_id=task_id,
-                job=job,
-                summary=clean_summary,
-                attachments=ctx.attachments,
-                now_iso=fin_iso,
-                tokens_used=total_tokens,
-                status_label=job_status,
-            )
-            link_url = (
-                f"{config.APP_PUBLIC_URL}/?space={space_id}"
-                if space_id
-                else f"{config.APP_PUBLIC_URL}/?tab=activity"
-            )
-            await dispatch_notification(
-                title=f"🤖 24h 值守 · {job['name']}",
-                markdown_body=clean_summary[:1800],
-                plain_body=clean_summary[:260],
-                channels=job["notify_channels"],
-                link_url=link_url,
-                color="orange" if waiting_approval else "blue",
-                transport=transport,
-            )
-            notified = True
-
-        with get_conn() as conn:
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status = ?, steps_json = ?, token_total = ?, finished_at = ?
-                WHERE id = ?
-                """,
-                (
-                    task_status,
-                    json.dumps(steps_log, ensure_ascii=False),
-                    total_tokens,
-                    fin_iso if task_status == "succeeded" else None,
-                    task_id,
-                ),
-            )
-            conn.execute(
-                """
-                UPDATE scheduled_jobs
-                SET last_run_at = ?, last_status = ?, last_summary = ?, last_error = NULL,
-                    last_result_hash = ?, last_task_id = ?, last_tokens = ?,
-                    run_count = run_count + 1, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    fin_iso,
-                    job_status,
-                    clean_summary[:1000],
-                    new_hash or prev_hash,
-                    task_id,
-                    total_tokens,
-                    fin_iso,
-                    job_id,
-                ),
-            )
-
-        return {
-            "ok": True,
-            "status": job_status,
-            "job_id": job_id,
-            "task_id": task_id,
-            "message_id": msg_id,
-            "summary": clean_summary,
-            "tokens_used": total_tokens,
-            "budget_capped": budget_capped,
-            "unchanged": unchanged,
-            "notified": notified,
-            "waiting_approval": waiting_approval,
-        }
     except Exception as exc:
         logger.exception("Scheduled job %s failed: %s", job_id, exc)
         err_text = scrub_memory_text(str(exc))[:500]
         fin_iso = config.now_cst_iso()
         with get_conn() as conn:
             conn.execute(
-                "UPDATE tasks SET status = 'failed', error_text = ?, finished_at = ? WHERE id = ?",
-                (err_text, fin_iso, task_id),
+                "UPDATE tasks SET status = 'failed', error_text = ?, finished_at = ? WHERE id = ? AND user_id = ?",
+                (err_text, fin_iso, task_id, job_owner_uid),
             )
             conn.execute(
                 """
                 UPDATE scheduled_jobs
                 SET last_run_at = ?, last_status = 'failed', last_error = ?,
                     last_task_id = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
-                (fin_iso, err_text, task_id, fin_iso, job_id),
+                (fin_iso, err_text, task_id, fin_iso, job_id, job_owner_uid),
             )
         return {
             "ok": False,
@@ -737,9 +793,11 @@ async def run_due_scheduled_jobs(
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT id, next_run_at FROM scheduled_jobs
-            WHERE enabled = 1
-            ORDER BY next_run_at ASC
+            SELECT j.id, j.user_id, j.next_run_at
+            FROM scheduled_jobs j
+            JOIN users u ON u.id = j.user_id
+            WHERE j.enabled = 1 AND u.enabled = 1
+            ORDER BY j.next_run_at ASC
             """
         ).fetchall()
 
@@ -749,13 +807,26 @@ async def run_due_scheduled_jobs(
         if job_id in _RUNNING_JOB_IDS:
             continue
         try:
+            owner_uid = config.validate_user_id(str(row["user_id"] or config.DEFAULT_ADMIN_USER_ID))
+        except ValueError:
+            logger.warning("Skipping scheduled job %s with invalid user_id=%r", job_id, row["user_id"])
+            stats["failed"] += 1
+            continue
+        try:
             due_dt = config.parse_cst_iso(row["next_run_at"])
         except Exception:
             continue
         if due_dt > current:
             continue
 
-        res = await run_scheduled_job(job_id, now=current, force_notify=False, transport=transport)
+        with config.user_scope(owner_uid):
+            res = await run_scheduled_job(
+                job_id,
+                now=current,
+                force_notify=False,
+                transport=transport,
+                user_id=owner_uid,
+            )
         st = res.get("status")
         if st == "unchanged":
             stats["unchanged"] += 1

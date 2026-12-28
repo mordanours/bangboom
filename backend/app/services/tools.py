@@ -649,17 +649,19 @@ def _find_pending_duplicate_approval(
     action_type: str,
     space_id: str | None,
     payload: dict[str, Any],
+    user_id: str | None = None,
 ) -> str | None:
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
     target_fp = _approval_dedup_fingerprint(action_type, payload)
     rows = conn.execute(
         """
         SELECT id, payload_json
         FROM approvals
-        WHERE status = 'pending' AND action_type = ? AND space_id IS ?
+        WHERE user_id = ? AND status = 'pending' AND action_type = ? AND space_id IS ?
         ORDER BY created_at DESC
         LIMIT 20
         """,
-        (action_type, space_id),
+        (uid, action_type, space_id),
     ).fetchall()
     for row in rows:
         try:
@@ -685,6 +687,7 @@ async def _create_l2_approval(
     intercept_message: str,
 ) -> dict[str, Any]:
     """Create a pending Mini Sentinel L2 approval row, pause the task, notify user, and emit SSE card."""
+    uid = config.get_current_user_id()
     apr_id = new_id("apr")
     now = config.now_cst_iso()
     with get_conn() as conn:
@@ -693,6 +696,7 @@ async def _create_l2_approval(
             action_type=action_type,
             space_id=space_id,
             payload=payload,
+            user_id=uid,
         )
         if dup_id:
             return {
@@ -707,14 +711,14 @@ async def _create_l2_approval(
             }
         conn.execute(
             """
-            INSERT INTO approvals (id, task_id, space_id, action_type, risk_reason, payload_json, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+            INSERT INTO approvals (id, user_id, task_id, space_id, action_type, risk_reason, payload_json, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
-            (apr_id, ctx.task_id, space_id, action_type, risk_reason, json.dumps(payload, ensure_ascii=False), now),
+            (apr_id, uid, ctx.task_id, space_id, action_type, risk_reason, json.dumps(payload, ensure_ascii=False), now),
         )
         conn.execute(
-            "UPDATE tasks SET status = 'waiting_approval' WHERE id = ?",
-            (ctx.task_id,),
+            "UPDATE tasks SET status = 'waiting_approval' WHERE id = ? AND user_id = ?",
+            (ctx.task_id, uid),
         )
 
     await dispatch_notification(
@@ -745,6 +749,7 @@ async def _create_l2_approval(
 
 
 async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) -> dict[str, Any]:
+    uid = config.get_current_user_id()
     if name == "web_search":
         return await web_search(
             query=str(args.get("query", "")).strip(),
@@ -822,20 +827,38 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         if kind == "cron" and not croniter.is_valid(cron_expr):
             return {"ok": False, "error": f"cron_expr 无效: {cron_expr}"}
 
-        target_space = args.get("space_id") or ctx.current_space_id
+        target_space = (args.get("space_id") or ctx.current_space_id or "").strip() or None
+        if target_space == "main":
+            target_space = None
+        target_artifact = (args.get("artifact_id") or "").strip() or None
         rem_id = new_id("rem")
         now = config.now_cst_iso()
         with get_conn() as conn:
+            if target_space:
+                sp_row = conn.execute(
+                    "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+                    (target_space, uid),
+                ).fetchone()
+                if not sp_row:
+                    return {"ok": False, "error": f"目标空间不存在: {target_space}"}
+            if target_artifact:
+                art_row = conn.execute(
+                    "SELECT id FROM artifacts WHERE id = ? AND user_id = ?",
+                    (target_artifact, uid),
+                ).fetchone()
+                if not art_row:
+                    return {"ok": False, "error": f"关联文档不存在: {target_artifact}"}
             conn.execute(
                 """
                 INSERT INTO reminders
-                (id, space_id, artifact_id, title, detail, kind, trigger_at, cron_expr, channels_json, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                (id, user_id, space_id, artifact_id, title, detail, kind, trigger_at, cron_expr, channels_json, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
                 (
                     rem_id,
-                    target_space or None,
-                    args.get("artifact_id") or None,
+                    uid,
+                    target_space,
+                    target_artifact,
                     str(args.get("title", "提醒事项")).strip(),
                     str(args.get("detail", "")).strip(),
                     kind,
@@ -851,7 +874,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             "title": str(args.get("title", "提醒事项")).strip(),
             "trigger_at": trigger_iso,
             "kind": kind,
-            "space_id": target_space or None,
+            "space_id": target_space,
         }
         ctx.attachments.append(card)
         ctx.events.append(("reminder_created", card))
@@ -864,8 +887,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         line = bullet if bullet.startswith("- ") else f"- {bullet}"
         target = args.get("target")
         if target == "profile":
-            config.ensure_data_dirs()
-            target_path = config.get_runtime_paths()["profile_path"]
+            target_path = config.ensure_user_dirs(uid)["profile_path"]
             target_path.parent.mkdir(parents=True, exist_ok=True)
             existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
             target_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
@@ -874,15 +896,13 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             index_memory_doc(source_type="profile", source_id="profile", title="用户画像 (profile.md)", path=target_path)
             return {"ok": True, "target": "profile.md", "added": line}
         if target == "persona":
-            config.ensure_data_dirs()
-            target_path = config.get_runtime_paths()["persona_path"]
+            target_path = config.ensure_user_dirs(uid)["persona_path"]
             target_path.parent.mkdir(parents=True, exist_ok=True)
             existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
             target_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
             return {"ok": True, "target": "persona.md", "added": line}
         if target == "global_memory":
-            config.ensure_data_dirs()
-            target_path = config.get_runtime_paths()["global_memory_path"]
+            target_path = config.ensure_user_dirs(uid)["global_memory_path"]
             target_path.parent.mkdir(parents=True, exist_ok=True)
             existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
             target_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
@@ -894,10 +914,13 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             if not ctx.current_space_id:
                 return {"ok": False, "error": "当前不在专属空间内，请改用 route_to_space 或 target='profile'"}
             with get_conn() as conn:
-                row = conn.execute("SELECT slug, name FROM spaces WHERE id = ?", (ctx.current_space_id,)).fetchone()
+                row = conn.execute(
+                    "SELECT slug, name FROM spaces WHERE id = ? AND user_id = ?",
+                    (ctx.current_space_id, uid),
+                ).fetchone()
             if not row:
                 return {"ok": False, "error": "空间不存在"}
-            mem_path = get_space_memory_path(row["slug"])
+            mem_path = get_space_memory_path(row["slug"], user_id=uid)
             mem_path.parent.mkdir(parents=True, exist_ok=True)
             existing = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
             mem_path.write_text(existing.rstrip() + f"\n{line}\n", encoding="utf-8")
@@ -918,7 +941,10 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         note = str(args.get("note", "") or "").strip()
         checklist_item = str(args.get("checklist_item", "") or "").strip()
         with get_conn() as conn:
-            row = conn.execute("SELECT * FROM spaces WHERE id = ?", (target_space_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM spaces WHERE id = ? AND user_id = ?",
+                (target_space_id, uid),
+            ).fetchone()
             if not row:
                 return {"ok": False, "error": f"目标空间不存在: {target_space_id}"}
             space = dict(row)
@@ -928,11 +954,11 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                 cl.append({"id": new_id("chk"), "text": checklist_item, "done": False})
                 board["checklist"] = cl
                 conn.execute(
-                    "UPDATE spaces SET board_json = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(board, ensure_ascii=False), config.now_cst_iso(), target_space_id),
+                    "UPDATE spaces SET board_json = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                    (json.dumps(board, ensure_ascii=False), config.now_cst_iso(), target_space_id, uid),
                 )
         if note:
-            mem_path = get_space_memory_path(space["slug"])
+            mem_path = get_space_memory_path(space["slug"], user_id=uid)
             mem_path.parent.mkdir(parents=True, exist_ok=True)
             existing = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
             mem_path.write_text(existing.rstrip() + f"\n- [{config.now_cst().strftime('%m-%d %H:%M')}] {note}\n", encoding="utf-8")
@@ -1091,7 +1117,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         )
 
     if name == "pc_companion_status":
-        status_info = pc_bridge.get_bridge_status()
+        status_info = pc_bridge.get_bridge_status(user_id=uid)
         return {"ok": True, **status_info}
 
     if name == "pc_run_command":
@@ -1124,7 +1150,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         if not _validate_http_url(url):
             return {"ok": False, "error": "安全拦截：仅允许打开有效的 http:// 或 https:// 网址"}
         try:
-            res = await pc_bridge.call_pc_rpc("open_browser_url", {"url": url})
+            res = await pc_bridge.call_pc_rpc("open_browser_url", {"url": url}, user_id=uid)
             return {"ok": True, "url": url, "rpc_result": res}
         except pc_bridge.BridgeOfflineError as exc:
             return {"ok": False, "offline": True, "error": str(exc)}
@@ -1134,7 +1160,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
     if name == "connector_list":
         from app.services import connectors as connectors_service
 
-        items = connectors_service.list_connectors_masked()
+        items = connectors_service.list_connectors_masked(user_id=uid)
         catalog = connectors_service.get_connector_catalog()
         return {
             "ok": True,
@@ -1158,7 +1184,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         else:
             return {"ok": False, "error": "params 必须是 JSON 对象"}
 
-        conn_info = connectors_service.get_connector_masked(connector_id)
+        conn_info = connectors_service.get_connector_masked(connector_id, user_id=uid)
         if not conn_info:
             return {"ok": False, "error": f"连接器不存在: {connector_id}"}
 
@@ -1206,6 +1232,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                 action,
                 safe_params,
                 transport=ctx.transport,
+                user_id=uid,
             )
             cleaned = scrub_sensitive_data(res) if isinstance(res, dict) else {"result": scrub_sensitive_data(res)}
             return {"ok": bool(cleaned.get("ok", True)), "connector_id": connector_id, "provider": provider, "action": action, **cleaned}
@@ -1217,7 +1244,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         if not _validate_http_url(url):
             return {"ok": False, "error": "安全拦截：仅允许在隔离浏览器中打开有效的 http:// 或 https:// 网址"}
         try:
-            res = await pc_bridge.call_pc_rpc("browser_open_url", {"url": url})
+            res = await pc_bridge.call_pc_rpc("browser_open_url", {"url": url}, user_id=uid)
             cleaned = scrub_sensitive_data(res) if isinstance(res, dict) else {"rpc_result": scrub_sensitive_data(res)}
             return {"ok": bool(cleaned.get("ok", cleaned.get("opened", True))), "url": url, **cleaned}
         except pc_bridge.BridgeOfflineError as exc:
@@ -1227,10 +1254,10 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
 
     if name == "pc_browser_status":
         try:
-            res = await pc_bridge.call_pc_rpc("browser_status", {})
+            res = await pc_bridge.call_pc_rpc("browser_status", {}, user_id=uid)
             cleaned = scrub_sensitive_data(res) if isinstance(res, dict) else {"rpc_result": scrub_sensitive_data(res)}
             if isinstance(res, dict) and isinstance(res.get("takeover_active"), bool):
-                pc_bridge.set_takeover_active(res["takeover_active"])
+                pc_bridge.set_takeover_active(res["takeover_active"], user_id=uid)
             return {"ok": True, **cleaned}
         except pc_bridge.BridgeOfflineError as exc:
             return {"ok": False, "offline": True, "error": str(exc)}
@@ -1260,7 +1287,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                     sq = 55
             rpc_params["screenshot_quality"] = sq
         try:
-            res = await pc_bridge.call_pc_rpc("browser_snapshot", rpc_params)
+            res = await pc_bridge.call_pc_rpc("browser_snapshot", rpc_params, user_id=uid)
             if not isinstance(res, dict):
                 return {
                     "ok": True,
@@ -1269,7 +1296,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                     "rpc_result": scrub_sensitive_data(res),
                 }
             if isinstance(res.get("takeover_active"), bool):
-                pc_bridge.set_takeover_active(res["takeover_active"])
+                pc_bridge.set_takeover_active(res["takeover_active"], user_id=uid)
             cleaned = scrub_sensitive_data(res)
             needs_takeover = bool(cleaned.get("needs_human_takeover"))
             takeover_active = bool(cleaned.get("takeover_active"))
@@ -1285,7 +1312,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
 
                     matched_skills = [
                         {"name": s["name"], "description": s["description"]}
-                        for s in site_skills.match_skills(current_url)
+                        for s in site_skills.match_skills(current_url, user_id=uid)
                     ]
                 except Exception:
                     logger.warning("Failed to match site skills for URL %s", current_url, exc_info=True)
@@ -1370,11 +1397,11 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             return await _escalate_browser_approval(f"命中敏感词「{matched_term}」")
 
         try:
-            res = await pc_bridge.call_pc_rpc("browser_act", rpc_params)
+            res = await pc_bridge.call_pc_rpc("browser_act", rpc_params, user_id=uid)
             if not isinstance(res, dict):
                 return {"ok": True, "action": action, "rpc_result": scrub_sensitive_data(res)}
             if isinstance(res.get("takeover_active"), bool):
-                pc_bridge.set_takeover_active(res["takeover_active"])
+                pc_bridge.set_takeover_active(res["takeover_active"], user_id=uid)
             if res.get("requires_approval") is True:
                 return await _escalate_browser_approval(
                     scrub_sensitive_text(str(res.get("message") or res.get("reason") or "PC Companion 判定为敏感目标"))[:140]
@@ -1400,13 +1427,13 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         if mode not in {"pause", "resume"}:
             return {"ok": False, "error": "mode 仅支持 pause 或 resume"}
         try:
-            res = await pc_bridge.call_pc_rpc("browser_takeover", {"mode": mode})
+            res = await pc_bridge.call_pc_rpc("browser_takeover", {"mode": mode}, user_id=uid)
             cleaned = scrub_sensitive_data(res) if isinstance(res, dict) else {}
             if isinstance(res, dict) and isinstance(res.get("takeover_active"), bool):
                 active = res["takeover_active"]
             else:
                 active = mode == "pause"
-            pc_bridge.set_takeover_active(active)
+            pc_bridge.set_takeover_active(active, user_id=uid)
             default_msg = "已暂停自动操作，请在本地隔离 Chrome 中人工接管。" if active else "已退出人工接管并恢复自动操作。"
             return {
                 "ok": bool(cleaned.get("ok", True)),
@@ -1499,6 +1526,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                 space_id=target_space,
                 notify_on_change_only=bool(args.get("notify_on_change_only", False)),
                 max_tokens_per_run=int(args.get("max_tokens_per_run") or DEFAULT_MAX_TOKENS_PER_RUN),
+                user_id=uid,
             )
         except (LookupError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -1519,6 +1547,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         jobs_list = list_scheduled_jobs(
             space_id=(str(args.get("space_id") or "").strip() or None),
             enabled_only=bool(args.get("enabled_only", False)),
+            user_id=uid,
         )
         return {"ok": True, "count": len(jobs_list), "jobs": jobs_list}
 
@@ -1529,7 +1558,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         if not job_id:
             return {"ok": False, "error": "job_id 不能为空"}
         try:
-            job = update_scheduled_job(job_id, enabled=bool(args.get("enabled", True)))
+            job = update_scheduled_job(job_id, enabled=bool(args.get("enabled", True)), user_id=uid)
         except (LookupError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
         state_str = "已启用" if job["enabled"] else "已暂停"

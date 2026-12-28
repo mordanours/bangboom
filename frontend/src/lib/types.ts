@@ -1,6 +1,51 @@
 export type ProtocolType = "openai" | "anthropic" | "ollama";
 export type SearchProviderType = "auto" | "deepseek" | "zhipu" | "bocha" | "tavily" | "searxng";
 
+export type AuthRole = "admin" | "user";
+
+export interface AuthUser {
+  id: string;
+  user_id?: string;
+  username: string;
+  display_name: string;
+  role: AuthRole;
+  using_default_password?: boolean;
+}
+
+export interface AuthStatusResponse {
+  using_default_password: boolean;
+  registration_mode?: "invite_only";
+}
+
+export interface AuthSessionResponse {
+  access_token: string;
+  token_type: string;
+  using_default_password: boolean;
+  user: AuthUser;
+}
+
+export interface InviteCodeItem {
+  id: string;
+  code: string;
+  label: string;
+  max_uses: number;
+  used_count: number;
+  expires_at: string | null;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface ManagedUserItem {
+  id: string;
+  username: string;
+  display_name: string;
+  role: AuthRole;
+  enabled: boolean;
+  created_at: string;
+  last_login_at: string | null;
+  today_tokens: number;
+}
+
 export interface MessageAttachment {
   card_type:
     | "artifact_created"

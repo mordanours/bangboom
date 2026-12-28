@@ -300,21 +300,49 @@ def parse_space_package(
     }
 
 
+def _resolve_uid(user_id: str | None = None) -> str:
+    return config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+
+
 def import_space_package(
     *,
     raw_content: str,
     filename: str | None = None,
     override_name: str | None = None,
     target_space_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a new Space (or update an existing Space) from a parsed external AI package."""
+    uid = _resolve_uid(user_id)
+    with config.user_scope(uid):
+        return _import_space_package_scoped(
+            raw_content=raw_content,
+            filename=filename,
+            override_name=override_name,
+            target_space_id=target_space_id,
+            uid=uid,
+        )
+
+
+def _import_space_package_scoped(
+    *,
+    raw_content: str,
+    filename: str | None,
+    override_name: str | None,
+    target_space_id: str | None,
+    uid: str,
+) -> dict[str, Any]:
+    paths = config.ensure_user_dirs(uid)
     pkg = parse_space_package(raw_content, filename=filename, override_name=override_name)
     now = config.now_cst_iso()
     mode = "updated" if target_space_id else "created"
 
     with get_conn() as conn:
         if target_space_id:
-            existing = conn.execute("SELECT * FROM spaces WHERE id = ?", (target_space_id,)).fetchone()
+            existing = conn.execute(
+                "SELECT * FROM spaces WHERE id = ? AND user_id = ?",
+                (target_space_id, uid),
+            ).fetchone()
             if not existing:
                 raise FileNotFoundError(f"目标空间不存在: {target_space_id}")
             cur = dict(existing)
@@ -339,7 +367,7 @@ def import_space_package(
                 """
                 UPDATE spaces
                 SET name = ?, description = ?, icon = ?, board_json = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
                 (
                     final_name[:40],
@@ -348,16 +376,19 @@ def import_space_package(
                     json.dumps(merged_board, ensure_ascii=False),
                     now,
                     space_id,
+                    uid,
                 ),
             )
             if pkg["imported_format"] != "html_plain":
-                mem_path = get_space_memory_path(slug)
+                mem_path = get_space_memory_path(slug, user_id=uid)
                 mem_path.parent.mkdir(parents=True, exist_ok=True)
                 mem_path.write_text(pkg["memory_md"], encoding="utf-8")
         else:
             space_id = new_id("spc")
-            slug = _ensure_unique_slug(conn, pkg["slug_hint"])
-            space_dir = config.SPACES_FILES_DIR / slug
+            slug = _ensure_unique_slug(conn, pkg["slug_hint"], user_id=uid)
+            spaces_root = paths["spaces_files_dir"].resolve()
+            space_dir = (spaces_root / slug).resolve()
+            space_dir.relative_to(spaces_root)
             (space_dir / "artifacts").mkdir(parents=True, exist_ok=True)
             (space_dir / "memory.md").write_text(pkg["memory_md"], encoding="utf-8")
             board: dict[str, Any] = {
@@ -368,11 +399,12 @@ def import_space_package(
                 board["app_state"] = pkg["app_state"]
             conn.execute(
                 """
-                INSERT INTO spaces (id, slug, name, icon, description, board_json, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                INSERT INTO spaces (id, user_id, slug, name, icon, description, board_json, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
                 """,
                 (
                     space_id,
+                    uid,
                     slug,
                     pkg["name"],
                     pkg["icon"],
@@ -391,6 +423,7 @@ def import_space_package(
             summary=art["summary"],
             space_id=space_id,
             source_type="user_upload",
+            user_id=uid,
         )
         created_artifacts += 1
 
@@ -401,11 +434,12 @@ def import_space_package(
                 conn.execute(
                     """
                     INSERT INTO reminders
-                    (id, space_id, title, detail, kind, trigger_at, cron_expr, channels_json, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, '["feishu", "web"]', 'pending', ?)
+                    (id, user_id, space_id, title, detail, kind, trigger_at, cron_expr, channels_json, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '["feishu", "web"]', 'pending', ?)
                     """,
                     (
                         new_id("rem"),
+                        uid,
                         space_id,
                         rem["title"],
                         rem["detail"],
@@ -421,34 +455,44 @@ def import_space_package(
     app_html = pkg["app_html"]
     if not app_html and mode == "created":
         with get_conn() as conn:
-            row = conn.execute("SELECT * FROM spaces WHERE id = ?", (space_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM spaces WHERE id = ? AND user_id = ?",
+                (space_id, uid),
+            ).fetchone()
             arts = [
                 dict(r)
-                for r in conn.execute("SELECT * FROM artifacts WHERE space_id = ?", (space_id,)).fetchall()
+                for r in conn.execute(
+                    "SELECT * FROM artifacts WHERE space_id = ? AND user_id = ?",
+                    (space_id, uid),
+                ).fetchall()
             ]
             rems = [
                 dict(r)
-                for r in conn.execute("SELECT * FROM reminders WHERE space_id = ?", (space_id,)).fetchall()
+                for r in conn.execute(
+                    "SELECT * FROM reminders WHERE space_id = ? AND user_id = ?",
+                    (space_id, uid),
+                ).fetchall()
             ]
         app_html = build_default_space_app_html(dict(row), artifacts=arts, reminders=rems)
 
     has_app = False
     if app_html:
-        res_app = save_space_app(space_id, app_html)
+        res_app = save_space_app(space_id, app_html, user_id=uid)
         has_app = bool(res_app.get("has_app"))
     else:
-        has_app = bool(get_space_app(space_id).get("has_app"))
+        has_app = bool(get_space_app(space_id, user_id=uid).get("has_app"))
 
     # Add a clean system welcome note inside newly created space thread
     if mode == "created":
         with get_conn() as conn:
             conn.execute(
                 """
-                INSERT INTO messages (id, space_id, role, content, attachments_json, created_at)
-                VALUES (?, ?, 'system_card', ?, '[]', ?)
+                INSERT INTO messages (id, user_id, space_id, role, content, attachments_json, created_at)
+                VALUES (?, ?, ?, 'system_card', ?, '[]', ?)
                 """,
                 (
                     new_id("msg"),
+                    uid,
                     space_id,
                     f"已通过零 API 空间包导入【{pkg['name']}】（{created_artifacts} 份文档 · {created_reminders} 条提醒）。",
                     now,
@@ -481,44 +525,53 @@ def _inject_manifest_into_html(html: str, manifest: dict[str, Any]) -> str:
     return script_block + "\n" + html
 
 
-def export_space_package(space_id: str, fmt: str = "html") -> tuple[str, str, str]:
+def export_space_package(
+    space_id: str,
+    fmt: str = "html",
+    user_id: str | None = None,
+) -> tuple[str, str, str]:
     """Export an existing Space as a portable HTML (with embedded manifest) or JSON package.
 
     Returns (filename, media_type, content_text).
     """
+    uid = _resolve_uid(user_id)
     norm_fmt = (fmt or "html").strip().lower()
     if norm_fmt not in {"html", "json"}:
         raise ValueError("format 仅支持 html 或 json")
 
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM spaces WHERE id = ?", (space_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM spaces WHERE id = ? AND user_id = ?",
+            (space_id, uid),
+        ).fetchone()
         if not row:
             raise FileNotFoundError(f"空间不存在: {space_id}")
         space = dict(row)
         art_rows = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM artifacts WHERE space_id = ? ORDER BY updated_at DESC", (space_id,)
+                "SELECT * FROM artifacts WHERE space_id = ? AND user_id = ? ORDER BY updated_at DESC",
+                (space_id, uid),
             ).fetchall()
         ]
         rem_rows = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM reminders WHERE space_id = ? AND status = 'pending' ORDER BY trigger_at ASC",
-                (space_id,),
+                "SELECT * FROM reminders WHERE space_id = ? AND user_id = ? AND status = 'pending' ORDER BY trigger_at ASC",
+                (space_id, uid),
             ).fetchall()
         ]
 
     board = json.loads(space.get("board_json") or "{}")
     if not isinstance(board, dict):
         board = {}
-    mem_path = get_space_memory_path(space["slug"])
+    mem_path = get_space_memory_path(space["slug"], user_id=uid)
     memory_md = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
 
     exported_artifacts: list[dict[str, str]] = []
     for a in art_rows:
         try:
-            abs_p = resolve_safe_path(a["rel_path"])
+            abs_p = resolve_safe_path(a["rel_path"], user_id=uid)
             if abs_p.exists() and str(a.get("mime_type") or "").startswith("text/"):
                 content_text = abs_p.read_text(encoding="utf-8", errors="replace")
                 exported_artifacts.append(
@@ -542,7 +595,7 @@ def export_space_package(space_id: str, fmt: str = "html") -> tuple[str, str, st
         for r in rem_rows
     ]
 
-    app_info = get_space_app(space_id)
+    app_info = get_space_app(space_id, user_id=uid)
     app_html = app_info.get("html") or ""
     if not app_html.strip():
         app_html = build_default_space_app_html(space, artifacts=art_rows, reminders=rem_rows)

@@ -114,11 +114,11 @@ for key_file in .fernet_key .jwt_secret; do
   fi
 done
 
-for subdir in memory files; do
+for subdir in memory files users; do
   if [ -d "$DATA_DIR/$subdir" ]; then
     cp -R "$DATA_DIR/$subdir" "$STAGING_DIR/data/$subdir"
     HAS_CONTENT=1
-  else
+  elif [ "$subdir" != "users" ]; then
     echo "[backup] WARN: Optional directory missing: $DATA_DIR/$subdir"
   fi
 done

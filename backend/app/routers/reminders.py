@@ -31,13 +31,32 @@ def _normalize_trigger_iso(raw: str) -> str:
         ) from exc
 
 
+def _assert_refs_owned(conn, uid: str, space_id: str | None = None, artifact_id: str | None = None) -> None:
+    if space_id:
+        exists = conn.execute(
+            "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
+            (space_id, uid),
+        ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标空间不存在")
+    if artifact_id:
+        exists = conn.execute(
+            "SELECT id FROM artifacts WHERE id = ? AND user_id = ?",
+            (artifact_id, uid),
+        ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="关联文档不存在")
+
+
 @router.get("")
 async def list_reminders(
     status_filter: str | None = Query(default=None, alias="status"),
     space_id: str | None = Query(default=None),
+    user: dict = Depends(require_auth),
 ) -> dict:
-    clauses: list[str] = []
-    params: list = []
+    uid = user["user_id"]
+    clauses: list[str] = ["user_id = ?"]
+    params: list = [uid]
     if status_filter:
         clauses.append("status = ?")
         params.append(status_filter)
@@ -47,8 +66,10 @@ async def list_reminders(
         clauses.append("space_id = ?")
         params.append(space_id)
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where_sql = f"WHERE {' AND '.join(clauses)}"
     with get_conn() as conn:
+        if space_id and space_id != "main":
+            _assert_refs_owned(conn, uid, space_id=space_id)
         rows = conn.execute(
             f"SELECT * FROM reminders {where_sql} ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, trigger_at ASC",
             params,
@@ -57,24 +78,34 @@ async def list_reminders(
 
 
 @router.post("")
-async def create_reminder(body: ReminderCreateRequest) -> dict:
+async def create_reminder(
+    body: ReminderCreateRequest,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
     trigger_iso = _normalize_trigger_iso(body.trigger_at)
     if body.kind == "cron":
         if not body.cron_expr or not croniter.is_valid(body.cron_expr):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="周期提醒的 cron_expr 无效")
+    clean_space = (body.space_id or "").strip() or None
+    if clean_space == "main":
+        clean_space = None
+    clean_artifact = (body.artifact_id or "").strip() or None
     rem_id = new_id("rem")
     now = config.now_cst_iso()
     with get_conn() as conn:
+        _assert_refs_owned(conn, uid, space_id=clean_space, artifact_id=clean_artifact)
         conn.execute(
             """
             INSERT INTO reminders
-            (id, space_id, artifact_id, title, detail, kind, trigger_at, cron_expr, channels_json, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            (id, user_id, space_id, artifact_id, title, detail, kind, trigger_at, cron_expr, channels_json, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
             (
                 rem_id,
-                body.space_id or None,
-                body.artifact_id or None,
+                uid,
+                clean_space,
+                clean_artifact,
                 body.title.strip(),
                 body.detail.strip(),
                 body.kind,
@@ -84,14 +115,22 @@ async def create_reminder(body: ReminderCreateRequest) -> dict:
                 now,
             ),
         )
-        row = conn.execute("SELECT * FROM reminders WHERE id = ?", (rem_id,)).fetchone()
+        row = conn.execute("SELECT * FROM reminders WHERE id = ? AND user_id = ?", (rem_id, uid)).fetchone()
     return _serialize_reminder(dict(row))
 
 
 @router.patch("/{reminder_id}")
-async def update_reminder(reminder_id: str, body: ReminderUpdateRequest) -> dict:
+async def update_reminder(
+    reminder_id: str,
+    body: ReminderUpdateRequest,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
     with get_conn() as conn:
-        existing = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+        existing = conn.execute(
+            "SELECT * FROM reminders WHERE id = ? AND user_id = ?",
+            (reminder_id, uid),
+        ).fetchone()
         if not existing:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提醒不存在")
         cur = dict(existing)
@@ -100,6 +139,15 @@ async def update_reminder(reminder_id: str, body: ReminderUpdateRequest) -> dict
         new_cron = body.cron_expr if body.cron_expr is not None else cur["cron_expr"]
         if new_kind == "cron" and (not new_cron or not croniter.is_valid(new_cron)):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="周期提醒的 cron_expr 无效")
+
+        if body.space_id is not None:
+            new_space = (body.space_id or "").strip() or None
+            if new_space == "main":
+                new_space = None
+            if new_space:
+                _assert_refs_owned(conn, uid, space_id=new_space)
+        else:
+            new_space = cur["space_id"]
 
         conn.execute(
             """
@@ -111,7 +159,7 @@ async def update_reminder(reminder_id: str, body: ReminderUpdateRequest) -> dict
                 cron_expr = ?,
                 status = ?,
                 space_id = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 body.title.strip() if body.title is not None else cur["title"],
@@ -120,18 +168,26 @@ async def update_reminder(reminder_id: str, body: ReminderUpdateRequest) -> dict
                 new_kind,
                 new_cron,
                 body.status if body.status is not None else cur["status"],
-                (body.space_id or None) if body.space_id is not None else cur["space_id"],
+                new_space,
                 reminder_id,
+                uid,
             ),
         )
-        row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+        row = conn.execute("SELECT * FROM reminders WHERE id = ? AND user_id = ?", (reminder_id, uid)).fetchone()
     return _serialize_reminder(dict(row))
 
 
 @router.delete("/{reminder_id}")
-async def delete_reminder(reminder_id: str) -> dict:
+async def delete_reminder(
+    reminder_id: str,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+        cur = conn.execute(
+            "DELETE FROM reminders WHERE id = ? AND user_id = ?",
+            (reminder_id, uid),
+        )
         if cur.rowcount == 0:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="提醒不存在")
     return {"ok": True, "deleted_id": reminder_id}

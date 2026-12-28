@@ -148,7 +148,7 @@ if [ -f "$NGINX_CONF" ]; then
 fi
 
 # 6. Ensure persistent bind-mount directories exist (never wipes data/)
-mkdir -p "$REPO_ROOT/data/db" "$REPO_ROOT/data/memory" "$REPO_ROOT/data/files/general" "$REPO_ROOT/data/files/spaces"
+mkdir -p "$REPO_ROOT/data/db" "$REPO_ROOT/data/memory" "$REPO_ROOT/data/files/general" "$REPO_ROOT/data/files/spaces" "$REPO_ROOT/data/users"
 DB_MODE="$(stat -c '%a' "$REPO_ROOT/data/db" 2>/dev/null || true)"
 if [ -n "$DB_MODE" ] && [[ "$DB_MODE" =~ [0-7][0-7][4-7]$ ]]; then
   echo "[deploy] WARN: data/db is world-readable ($DB_MODE). Consider: chmod 700 data/db"
