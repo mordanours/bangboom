@@ -414,11 +414,13 @@ def estimate_messages_tokens(
     return total
 
 
-def _safe_parse_json(raw: str | dict[str, Any] | None) -> dict[str, Any]:
+def _safe_parse_json(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
-    if not raw:
+    if raw is None or raw == "":
         return {}
+    if not isinstance(raw, str):
+        return {"value": raw}
     try:
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {"value": parsed}
@@ -869,6 +871,72 @@ def load_provider(provider_id: str | None = None, user_id: str | None = None) ->
     raise ProviderNotConfiguredError("未找到可用的模型服务商配置，请先在「系统设置」中添加。")
 
 
+def _normalize_tool_call(tc: Any, fallback_idx: int = 0) -> dict[str, Any] | None:
+    """Normalize a tool_call item from flat, OpenAI function, or Anthropic tool_use shape.
+
+    Returns ``{"id": str, "name": str, "arguments": dict}`` or ``None`` if malformed or missing ``name``.
+    """
+    if not isinstance(tc, dict):
+        return None
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else None
+    raw_name = tc.get("name")
+    if not raw_name and fn is not None:
+        raw_name = fn.get("name")
+    name = str(raw_name).strip() if raw_name is not None else ""
+    if not name:
+        return None
+
+    raw_id = tc.get("id")
+    if not raw_id and fn is not None:
+        raw_id = fn.get("id")
+    tc_id = str(raw_id).strip() if raw_id is not None else ""
+    if not tc_id:
+        tc_id = f"call_{fallback_idx}"
+
+    if "arguments" in tc and tc.get("arguments") is not None:
+        raw_args = tc.get("arguments")
+    elif fn is not None and "arguments" in fn and fn.get("arguments") is not None:
+        raw_args = fn.get("arguments")
+    elif "input" in tc and tc.get("input") is not None:
+        raw_args = tc.get("input")
+    elif fn is not None and "input" in fn and fn.get("input") is not None:
+        raw_args = fn.get("input")
+    else:
+        raw_args = {}
+
+    return {
+        "id": tc_id,
+        "name": name,
+        "arguments": _safe_parse_json(raw_args),
+    }
+
+
+def _normalize_tool_calls(raw_tcs: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_tcs, list):
+        return []
+    used_ids: set[str] = set()
+    for tc in raw_tcs:
+        if isinstance(tc, dict):
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else None
+            raw_id = tc.get("id") or (fn.get("id") if fn is not None else None)
+            if raw_id is not None and str(raw_id).strip():
+                used_ids.add(str(raw_id).strip())
+
+    out: list[dict[str, Any]] = []
+    next_fallback = 0
+    for tc in raw_tcs:
+        while f"call_{next_fallback}" in used_ids:
+            next_fallback += 1
+        norm = _normalize_tool_call(tc, fallback_idx=next_fallback)
+        if norm is None:
+            continue
+        if norm["id"] == f"call_{next_fallback}":
+            used_ids.add(norm["id"])
+            next_fallback += 1
+        out.append(norm)
+    return out
+
+
 def _messages_to_openai(
     messages: list[dict[str, Any]],
     *,
@@ -928,23 +996,27 @@ def _messages_to_openai(
         _flush_pending_images()
 
         if role == "assistant" and msg.get("tool_calls"):
-            converted.append(
-                {
-                    "role": "assistant",
-                    "content": msg.get("content") or "",
-                    "tool_calls": [
-                        {
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {
-                                "name": tc["name"],
-                                "arguments": json.dumps(tc.get("arguments", {}), ensure_ascii=False),
-                            },
-                        }
-                        for tc in msg["tool_calls"]
-                    ],
-                }
-            )
+            normalized_tcs = _normalize_tool_calls(msg["tool_calls"])
+            if normalized_tcs:
+                converted.append(
+                    {
+                        "role": "assistant",
+                        "content": msg.get("content") or "",
+                        "tool_calls": [
+                            {
+                                "id": norm["id"],
+                                "type": "function",
+                                "function": {
+                                    "name": norm["name"],
+                                    "arguments": json.dumps(norm["arguments"], ensure_ascii=False),
+                                },
+                            }
+                            for norm in normalized_tcs
+                        ],
+                    }
+                )
+            else:
+                converted.append({"role": "assistant", "content": str(msg.get("content") or "")})
         else:
             converted.append({"role": role, "content": str(msg.get("content", ""))})
 
@@ -995,16 +1067,17 @@ def _messages_to_anthropic(
             blocks: list[dict[str, Any]] = []
             if msg.get("content"):
                 blocks.append({"type": "text", "text": str(msg["content"])})
-            for tc in msg["tool_calls"]:
+            for norm in _normalize_tool_calls(msg["tool_calls"]):
                 blocks.append(
                     {
                         "type": "tool_use",
-                        "id": tc["id"],
-                        "name": tc["name"],
-                        "input": tc.get("arguments", {}),
+                        "id": norm["id"],
+                        "name": norm["name"],
+                        "input": norm["arguments"],
                     }
                 )
-            converted.append({"role": "assistant", "content": blocks})
+            if blocks:
+                converted.append({"role": "assistant", "content": blocks})
             continue
 
         if role == "tool":
@@ -1152,11 +1225,13 @@ class OpenAICompatibleAdapter:
                             await on_delta(text_delta)
 
                     for tc in delta.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
                         idx = int(tc.get("index", 0))
                         buf = tool_buffers.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                         if tc.get("id"):
-                            buf["id"] = tc["id"]
-                        fn = tc.get("function") or {}
+                            buf["id"] = str(tc["id"])
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                         if fn.get("name"):
                             buf["name"] += fn["name"]
                             if on_tool_progress and buf["name"] and tool_last_reported.get(idx, -1) < 0:
@@ -1400,16 +1475,20 @@ def _build_ollama_chat_payload(
         _flush_pending_images()
 
         if role == "assistant" and msg.get("tool_calls"):
-            ollama_msgs.append(
-                {
-                    "role": "assistant",
-                    "content": msg.get("content") or "",
-                    "tool_calls": [
-                        {"function": {"name": tc["name"], "arguments": tc.get("arguments", {})}}
-                        for tc in msg["tool_calls"]
-                    ],
-                }
-            )
+            normalized_tcs = _normalize_tool_calls(msg["tool_calls"])
+            if normalized_tcs:
+                ollama_msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": msg.get("content") or "",
+                        "tool_calls": [
+                            {"function": {"name": norm["name"], "arguments": norm["arguments"]}}
+                            for norm in normalized_tcs
+                        ],
+                    }
+                )
+            else:
+                ollama_msgs.append({"role": "assistant", "content": str(msg.get("content") or "")})
         else:
             ollama_msgs.append({"role": role, "content": str(msg.get("content", ""))})
 

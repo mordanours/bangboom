@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Play, Plus, Shield } from "lucide-react";
 import { api } from "../lib/api";
+import { describeCron } from "../lib/cronSchedule";
 import { formatAgo, formatTokens, formatWhen } from "../lib/format";
 import {
   clampJobMaxTokens,
@@ -9,10 +10,12 @@ import {
   JOB_TOKENS_DEFAULT,
   JOB_TOKENS_MAX,
   JOB_TOKENS_MIN,
+  validateCronExpr,
   validateJobInput,
   type JobFieldErrors,
 } from "../lib/jobValidation";
 import type { ActivityResponse, ApprovalItem, SpaceItem } from "../lib/types";
+import { SchedulePicker } from "./SchedulePicker";
 import { SegmentedControl } from "./SegmentedControl";
 
 const APPROVAL_ACTION_LABEL: Record<string, string> = {
@@ -165,24 +168,6 @@ function formatApprovalPayload(apr: ApprovalItem) {
 
 type HubView = "todo" | "jobs" | "log";
 
-const WEEK = ["日", "一", "二", "三", "四", "五", "六"];
-
-/** Human-friendly cron description; falls back to the raw expression. */
-function describeCron(expr?: string | null): string {
-  if (!expr) return "";
-  const p = expr.trim().split(/\s+/);
-  if (p.length !== 5) return expr;
-  const [m, h, dom, mon, dow] = p;
-  const t = /^\d+$/.test(m) && /^\d+$/.test(h) ? `${h.padStart(2, "0")}:${m.padStart(2, "0")}` : null;
-  if (dom === "*" && mon === "*") {
-    if (dow === "*" && t) return `每天 ${t}`;
-    if (dow === "*" && m === "0" && /^\*\/\d+$/.test(h)) return `每 ${h.slice(2)} 小时`;
-    if (dow === "1-5" && t) return `工作日 ${t}`;
-    if (/^[0-6]$/.test(dow) && t) return `每周${WEEK[Number(dow)]} ${t}`;
-  }
-  return expr;
-}
-
 /** Chinese names for known tool ids; unknown ids stay raw. */
 const TOOL_LABEL: Record<string, string> = {
   connector_call: "云端连接器",
@@ -212,9 +197,15 @@ const REMINDER_STATUS: Record<string, { label: string; cls: string }> = {
   expired: { label: "已过期", cls: "" },
 };
 
-const CRON_PRESETS = [
+const JOB_CRON_PRESETS = [
   { label: "每日早 8 点", expr: "0 8 * * *" },
   { label: "每 6 小时", expr: "0 */6 * * *" },
+  { label: "周一早 9 点", expr: "0 9 * * 1" },
+];
+
+const REMINDER_CRON_PRESETS = [
+  { label: "每日早 9 点", expr: "0 9 * * *" },
+  { label: "工作日早 9 点", expr: "0 9 * * 1-5" },
   { label: "周一早 9 点", expr: "0 9 * * 1" },
 ];
 
@@ -309,6 +300,7 @@ export function ActivityHub({
   const [triggerLocal, setTriggerLocal] = useState(defaultNextHourLocal);
   const [kind, setKind] = useState<"once" | "cron">("once");
   const [cronExpr, setCronExpr] = useState("0 9 * * *");
+  const [remCronError, setRemCronError] = useState<string | null>(null);
   const [spaceId, setSpaceId] = useState("");
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -376,17 +368,29 @@ export function ActivityHub({
   const submitReminder = async (e: FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !triggerLocal) return;
+    let normalizedCron: string | null = null;
+    if (kind === "cron") {
+      const check = validateCronExpr(cronExpr);
+      if (!check.ok) {
+        setRemCronError(check.error);
+        return;
+      }
+      normalizedCron = check.value;
+    }
+    setRemCronError(null);
     const iso = `${triggerLocal}:00+08:00`;
     await onCreateReminder({
       title: title.trim(),
       detail: detail.trim(),
       trigger_at: iso,
       kind,
-      cron_expr: kind === "cron" ? cronExpr.trim() : null,
+      cron_expr: normalizedCron,
       space_id: spaceId || null,
     });
     setTitle("");
     setDetail("");
+    setCronExpr("0 9 * * *");
+    setRemCronError(null);
     setShowNewRem(false);
   };
 
@@ -452,7 +456,10 @@ export function ActivityHub({
         </div>
         <select
           value={kind}
-          onChange={(e) => setKind(e.target.value as "once" | "cron")}
+          onChange={(e) => {
+            setKind(e.target.value as "once" | "cron");
+            setRemCronError(null);
+          }}
           aria-label="重复方式"
           className="field !bg-canvas"
         >
@@ -474,19 +481,29 @@ export function ActivityHub({
         </select>
       </div>
       {kind === "cron" && (
-        <div>
-          <input
+        <div className="pt-1 border-t border-line">
+          <div className="field-label">重复规则</div>
+          <SchedulePicker
+            idPrefix="rem-schedule"
             value={cronExpr}
-            onChange={(e) => setCronExpr(e.target.value)}
-            placeholder="重复规则，如 0 9 * * *"
-            aria-label="重复规则"
-            className="field num !bg-canvas"
+            onChange={(expr) => {
+              setCronExpr(expr);
+              if (remCronError) setRemCronError(null);
+            }}
+            error={remCronError || undefined}
+            presets={REMINDER_CRON_PRESETS}
           />
-          <div className="hint mt-1">{describeCron(cronExpr) || "5 位规则：分 时 日 月 周"}</div>
         </div>
       )}
       <div className="flex justify-end gap-2">
-        <button type="button" onClick={() => setShowNewRem(false)} className="btn-ghost">
+        <button
+          type="button"
+          onClick={() => {
+            setShowNewRem(false);
+            setRemCronError(null);
+          }}
+          className="btn-ghost"
+        >
           取消
         </button>
         <button type="submit" disabled={!title.trim()} className="btn-small-dark">
@@ -531,23 +548,19 @@ export function ActivityHub({
           )}
         </div>
         <div>
-          <input
-            value={jobCron}
-            onChange={(e) => {
-              setJobCron(e.target.value);
-              if (jobErrors.cron_expr) setJobErrors((prev) => ({ ...prev, cron_expr: undefined }));
-              if (jobFormError) setJobFormError(null);
-            }}
-            placeholder="执行规则，如 0 8 * * *"
-            aria-label="执行规则"
-            aria-invalid={Boolean(jobErrors.cron_expr)}
-            className="field num !bg-canvas"
-          />
-          {jobErrors.cron_expr ? (
-            <div className="text-[12px] text-danger mt-1">{jobErrors.cron_expr}</div>
-          ) : (
-            <div className="hint mt-1">{describeCron(jobCron) || "分 时 日 月 周"} · 北京时间</div>
-          )}
+          <select
+            value={jobSpaceId}
+            onChange={(e) => setJobSpaceId(e.target.value)}
+            aria-label="汇报至"
+            className="field !bg-canvas"
+          >
+            <option value="">汇报至：主对话</option>
+            {spaces.map((s) => (
+              <option key={s.id} value={s.id}>
+                空间：{s.name}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
       <div>
@@ -574,64 +587,50 @@ export function ActivityHub({
           )
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        {CRON_PRESETS.map((preset) => (
-          <button
-            key={preset.expr}
-            type="button"
-            onClick={() => {
-              setJobCron(preset.expr);
-              if (jobErrors.cron_expr) setJobErrors((prev) => ({ ...prev, cron_expr: undefined }));
-              if (jobFormError) setJobFormError(null);
-            }}
-            className="chip is-outline hover:text-ink"
-          >
-            {preset.label}
-          </button>
-        ))}
-        <select
-          value={jobSpaceId}
-          onChange={(e) => setJobSpaceId(e.target.value)}
-          aria-label="汇报至"
-          className="field !bg-canvas !w-auto !min-h-[28px] !text-[13px] ml-auto"
-        >
-          <option value="">汇报至：主对话</option>
-          {spaces.map((s) => (
-            <option key={s.id} value={s.id}>
-              空间：{s.name}
-            </option>
-          ))}
-        </select>
-      </div>
-      <label className="flex items-center gap-2 text-[13px] text-muted cursor-pointer">
-        <input
-          type="checkbox"
-          checked={jobChangeOnly}
-          onChange={(e) => setJobChangeOnly(e.target.checked)}
-          className="accent-ink"
+      <div className="pt-1 border-t border-line">
+        <div className="field-label">执行时间</div>
+        <SchedulePicker
+          idPrefix="job-schedule"
+          value={jobCron}
+          onChange={(expr) => {
+            setJobCron(expr);
+            if (jobErrors.cron_expr) setJobErrors((prev) => ({ ...prev, cron_expr: undefined }));
+            if (jobFormError) setJobFormError(null);
+          }}
+          error={jobErrors.cron_expr}
+          presets={JOB_CRON_PRESETS}
+          beforeAdvanced={
+            <label className="flex items-center gap-2 text-[13px] text-muted cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={jobChangeOnly}
+                onChange={(e) => setJobChangeOnly(e.target.checked)}
+                className="accent-ink"
+              />
+              <span>仅结果有变化时通知</span>
+            </label>
+          }
+          advancedExtra={
+            <div className="max-w-[260px]">
+              <label className="field-label" htmlFor="job-max-tokens">
+                单次预算（Token 上限）
+              </label>
+              <input
+                id="job-max-tokens"
+                type="number"
+                min={JOB_TOKENS_MIN}
+                max={JOB_TOKENS_MAX}
+                step={1000}
+                value={jobMaxTokens}
+                onChange={(e) => setJobMaxTokens(e.target.value)}
+                onBlur={() => setJobMaxTokens(String(clampJobMaxTokens(jobMaxTokens)))}
+                className="field num !bg-canvas"
+              />
+              <div className="hint mt-1">范围 2,000–100,000（超出自动调整）</div>
+            </div>
+          }
         />
-        <span>仅结果有变化时通知</span>
-      </label>
-      <details className="text-[13px] text-muted">
-        <summary className="cursor-pointer select-none">高级</summary>
-        <div className="mt-2 max-w-[260px]">
-          <label className="field-label" htmlFor="job-max-tokens">
-            单次预算（Token 上限）
-          </label>
-          <input
-            id="job-max-tokens"
-            type="number"
-            min={JOB_TOKENS_MIN}
-            max={JOB_TOKENS_MAX}
-            step={1000}
-            value={jobMaxTokens}
-            onChange={(e) => setJobMaxTokens(e.target.value)}
-            onBlur={() => setJobMaxTokens(String(clampJobMaxTokens(jobMaxTokens)))}
-            className="field num !bg-canvas"
-          />
-          <div className="hint mt-1">范围 2,000–100,000（超出自动调整）</div>
-        </div>
-      </details>
+      </div>
       {jobFormError && (
         <div role="alert" className="text-[12.5px] text-danger">
           {jobFormError}

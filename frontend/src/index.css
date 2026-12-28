@@ -474,7 +474,7 @@ select:focus-visible {
   font-weight: 600;
 }
 
-/* Sidebar row: flat, 32px, active state is a filled oat bar with a 2px ink marker */
+/* Sidebar row: quiet warm neutrals; active state uses warm cream oil-paint surface + dark brown text */
 .side-item {
   position: relative;
   display: flex;
@@ -484,18 +484,65 @@ select:focus-visible {
   height: 32px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
+  border: 1px solid transparent;
   font-size: 13.5px;
   color: var(--color-muted);
   text-align: left;
-  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
+  transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
 }
 .side-item:hover {
   background: var(--color-oat);
-  color: var(--color-ink);
+  color: var(--color-brown-dark);
 }
 .side-item[aria-current="true"] {
-  background: var(--color-oat-strong);
-  color: var(--color-ink);
+  background-color: var(--color-cream);
+  background-image: var(--oil-wash-cream);
+  background-size: cover;
+  background-position: center;
+  border-color: var(--color-oil-border);
+  color: var(--color-brown);
+  font-weight: 600;
+}
+.side-nav-item {
+  height: 36px;
+  font-size: 14px;
+}
+.side-sub-item {
+  height: 30px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+.side-footer-item {
+  height: 30px;
+  font-size: 13px;
+}
+
+/* Mobile bottom bar tab: warm cream oil-paint active state */
+.mobile-nav-tab {
+  position: relative;
+  display: flex;
+  min-height: 44px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--color-subtle);
+  transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+.mobile-nav-tab[aria-current="true"] {
+  background-color: var(--color-cream);
+  background-image: var(--oil-wash-cream);
+  background-size: cover;
+  background-position: center;
+  border-color: var(--color-oil-border);
+  color: var(--color-brown);
   font-weight: 600;
 }
 

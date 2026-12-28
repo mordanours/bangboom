@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   ArrowRight,
   Bell,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   FileText,
@@ -68,7 +69,7 @@ export default function App() {
   const [activeSpaceDetail, setActiveSpaceDetail] = useState<SpaceItem | null>(null);
   const [spaceCenterTab, setSpaceCenterTab] = useState<"app" | "chat">("app");
   const [mobileSpacePane, setMobileSpacePane] = useState<"app" | "chat" | "board">("app");
-  const [mobileSubTab, setMobileSubTab] = useState<"drive" | "settings">("drive");
+  const [spacesExpanded, setSpacesExpanded] = useState(false);
   const [navBounceSeq, setNavBounceSeq] = useState<Record<string, number>>({});
   const bumpNavBounce = useCallback((key: string) => {
     setNavBounceSeq((prev) => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
@@ -114,6 +115,7 @@ export default function App() {
     setMobileSpacePane("app");
     setRightRailTab("context");
     setMobileActivityTab("activity");
+    setSpacesExpanded(false);
     setView("chat");
   }, []);
 
@@ -206,6 +208,7 @@ export default function App() {
     const tabParam = params.get("tab");
     if (spaceParam) {
       setActiveSpaceId(spaceParam);
+      setSpacesExpanded(true);
       setView("chat");
     } else if (tabParam === "activity") {
       setView("activity");
@@ -240,6 +243,7 @@ export default function App() {
 
   const handleEnterSpace = (spaceId: string) => {
     setActiveSpaceId(spaceId);
+    setSpacesExpanded(true);
     setOpenArtifact(null);
     setSpaceCenterTab("app");
     setMobileSpacePane("app");
@@ -684,7 +688,35 @@ export default function App() {
   const goMain = () => {
     bumpNavBounce("chat");
     setActiveSpaceId(null);
+    setSpacesExpanded(false);
     setView("chat");
+    setOpenArtifact(null);
+  };
+  const goActivity = () => {
+    bumpNavBounce("activity");
+    setSpacesExpanded(false);
+    setView("activity");
+    setOpenArtifact(null);
+  };
+  const goDrive = () => {
+    bumpNavBounce("files");
+    setSpacesExpanded(false);
+    setView("drive");
+    setOpenArtifact(null);
+  };
+  const goSpaces = () => {
+    bumpNavBounce("spaces");
+    setOpenArtifact(null);
+    if (view === "spaces") {
+      setSpacesExpanded((prev) => !prev);
+    } else {
+      setView("spaces");
+      setSpacesExpanded(true);
+    }
+  };
+  const goSettings = () => {
+    setSpacesExpanded(false);
+    setView("settings");
     setOpenArtifact(null);
   };
   const openProgress = () => {
@@ -697,21 +729,12 @@ export default function App() {
     }
   };
 
-  const toolItems: Array<{
-    id: ViewMode;
-    label: string;
-    oilIcon?: { key: string; src: string };
-    lucideIcon?: typeof Settings;
-    badge: number;
-  }> = [
-    { id: "activity", label: "活动", oilIcon: { key: "activity", src: NAV_ICON_SRC.activity }, badge: badgeCount },
-    { id: "drive", label: "云盘", oilIcon: { key: "files", src: NAV_ICON_SRC.files }, badge: 0 },
-    { id: "settings", label: "设置", lucideIcon: Settings, badge: 0 },
-  ];
+  const inSpaceNav = view === "chat" && Boolean(activeSpaceId);
+  const spacesNavCurrent = view === "spaces" || (inSpaceNav && !spacesExpanded);
 
   return (
     <div className="app-shell flex flex-col bg-canvas text-ink lg:flex-row">
-      {/* Left rail: main thread, spaces, tools */}
+      {/* Left rail: 4 equal primary entries (主对话 / 活动 / 云盘 / 空间), settings at bottom */}
       <aside className="hidden w-[248px] shrink-0 flex-col border-r border-line bg-canvas lg:flex">
         <div className="flex h-12 shrink-0 items-center gap-2.5 px-4">
           <img
@@ -724,12 +747,12 @@ export default function App() {
           </span>
         </div>
 
-        <nav className="min-h-0 flex-1 space-y-5 overflow-y-auto px-2 pb-2">
+        <nav aria-label="主导航" className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 py-2">
           <button
             type="button"
             onClick={goMain}
             aria-current={view === "chat" && !activeSpaceId}
-            className="nav-oil-btn side-item"
+            className="nav-oil-btn side-item side-nav-item"
           >
             <NavOilIcon
               src={NAV_ICON_SRC.chat}
@@ -737,68 +760,115 @@ export default function App() {
               active={view === "chat" && !activeSpaceId}
               bounceSeq={navBounceSeq.chat}
             />
-            主对话
+            <span className="flex-1 truncate">主对话</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={goActivity}
+            aria-current={view === "activity"}
+            className="nav-oil-btn side-item side-nav-item"
+          >
+            <NavOilIcon
+              src={NAV_ICON_SRC.activity}
+              size={20}
+              active={view === "activity"}
+              bounceSeq={navBounceSeq.activity}
+            />
+            <span className="flex-1 truncate">活动</span>
+            {badgeCount > 0 && <span className="badge-new">{badgeCount}</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={goDrive}
+            aria-current={view === "drive"}
+            className="nav-oil-btn side-item side-nav-item"
+          >
+            <NavOilIcon
+              src={NAV_ICON_SRC.files}
+              size={20}
+              active={view === "drive"}
+              bounceSeq={navBounceSeq.files}
+            />
+            <span className="flex-1 truncate">云盘</span>
           </button>
 
           <div>
-            <div className="flex h-7 items-center justify-between px-2">
+            <div className="relative flex items-center">
               <button
                 type="button"
-                onClick={() => {
-                  bumpNavBounce("spaces");
-                  setView("spaces");
-                  setOpenArtifact(null);
-                }}
-                title="全部空间"
-                className="nav-oil-btn group inline-flex items-center gap-1.5 text-[12px] text-subtle transition-colors hover:text-ink"
+                onClick={goSpaces}
+                aria-current={spacesNavCurrent}
+                className="nav-oil-btn side-item side-nav-item !pr-8"
               >
                 <NavOilIcon
                   src={NAV_ICON_SRC.spaces}
-                  size={18}
-                  active={view === "spaces"}
+                  size={20}
+                  active={view === "spaces" || inSpaceNav}
                   bounceSeq={navBounceSeq.spaces}
                 />
-                <span>空间</span>
-                {spaces.length > 0 && <span className="tabular-nums">{spaces.length}</span>}
-                <ChevronRight className="h-3 w-3 -translate-x-0.5 opacity-0 transition-all group-hover:translate-x-0 group-hover:opacity-100" />
+                <span className="flex-1 truncate">空间</span>
+                {spaces.length > 0 && (
+                  <span className="text-[12px] tabular-nums opacity-70">{spaces.length}</span>
+                )}
               </button>
               <button
                 type="button"
-                onClick={() => setPromoteOpen(true)}
-                className="btn-icon !h-6 !w-6"
-                aria-label="从主对话派生空间"
-                title="从主对话派生空间"
+                onClick={() => setSpacesExpanded((prev) => !prev)}
+                aria-expanded={spacesExpanded}
+                aria-label={spacesExpanded ? "收起空间列表" : "展开空间列表"}
+                title={spacesExpanded ? "收起空间列表" : "展开空间列表"}
+                className="btn-icon absolute right-1 top-1/2 -translate-y-1/2 !h-6 !w-6"
               >
-                <Plus className="h-3.5 w-3.5" />
+                {spacesExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                )}
               </button>
             </div>
 
-            <div className="mt-0.5 space-y-0.5">
-              {spaces.map((sp) => (
+            {spacesExpanded && (
+              <div className="anim-fade mt-1 ml-3.5 space-y-0.5 border-l border-line pl-2">
+                {spaces.map((sp) => (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    onClick={() => handleEnterSpace(sp.id)}
+                    aria-current={view === "chat" && activeSpaceId === sp.id}
+                    className="side-item side-sub-item"
+                  >
+                    <Hash className="h-3.5 w-3.5 shrink-0 opacity-65" />
+                    <span className="min-w-0 flex-1 truncate">{sp.name}</span>
+                    {sp.pending_reminder_count > 0 && (
+                      <span className="text-[11px] tabular-nums opacity-70">
+                        {sp.pending_reminder_count}
+                      </span>
+                    )}
+                  </button>
+                ))}
+                {spaces.length === 0 && (
+                  <p className="px-2 py-1 text-[12px] text-subtle">暂无空间</p>
+                )}
                 <button
-                  key={sp.id}
                   type="button"
-                  onClick={() => handleEnterSpace(sp.id)}
-                  aria-current={view === "chat" && activeSpaceId === sp.id}
-                  className="side-item"
+                  onClick={() => setPromoteOpen(true)}
+                  className="side-item side-sub-item text-subtle"
+                  aria-label="从主对话派生空间"
+                  title="从主对话派生空间"
                 >
-                  <Hash className="h-3.5 w-3.5 shrink-0 text-subtle" />
-                  <span className="min-w-0 flex-1 truncate">{sp.name}</span>
-                  {sp.pending_reminder_count > 0 && (
-                    <span className="text-[11px] tabular-nums text-subtle">{sp.pending_reminder_count}</span>
-                  )}
+                  <Plus className="h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">新建空间</span>
                 </button>
-              ))}
-              {spaces.length === 0 && (
-                <p className="px-2.5 py-1.5 text-[12px] text-subtle">对话中聊深了，可以派生成空间</p>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         </nav>
 
         <div className="shrink-0 space-y-0.5 border-t border-line p-2">
           {planRunning && (
-            <button type="button" onClick={openProgress} className="side-item">
+            <button type="button" onClick={openProgress} className="side-item side-footer-item">
               <span className="dot is-live ml-[7px] mr-[7px]" />
               <span className="flex-1">进行中</span>
               {planPercent !== null && (
@@ -806,65 +876,57 @@ export default function App() {
               )}
             </button>
           )}
-          {toolItems.map((nav) => (
-            <button
-              key={nav.id}
-              type="button"
-              onClick={() => {
-                if (nav.oilIcon) bumpNavBounce(nav.oilIcon.key);
-                setView(nav.id);
-                setOpenArtifact(null);
-              }}
-              aria-current={view === nav.id}
-              className={`${nav.oilIcon ? "nav-oil-btn " : ""}side-item`}
-            >
-              {nav.oilIcon ? (
-                <NavOilIcon
-                  src={nav.oilIcon.src}
-                  size={20}
-                  active={view === nav.id}
-                  bounceSeq={navBounceSeq[nav.oilIcon.key]}
-                />
-              ) : nav.lucideIcon ? (
-                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
-                  <nav.lucideIcon className="h-4 w-4" />
-                </span>
-              ) : null}
-              <span className="flex-1">{nav.label}</span>
-              {nav.badge > 0 && <span className="badge-new">{nav.badge}</span>}
-            </button>
-          ))}
+          <button
+            type="button"
+            onClick={goSettings}
+            aria-current={view === "settings"}
+            className="side-item side-footer-item"
+          >
+            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
+              <Settings className="h-4 w-4" />
+            </span>
+            <span className="flex-1">设置</span>
+          </button>
         </div>
       </aside>
 
       {/* Center workspace */}
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {(view === "drive" || view === "settings") && (
-          <div className="flex shrink-0 items-center border-b border-line bg-canvas px-4 py-2.5 lg:hidden">
-            <SegmentedControl>
-              <button
-                type="button"
-                aria-pressed={view === "drive"}
-                onClick={() => {
-                  setMobileSubTab("drive");
-                  setView("drive");
-                }}
-              >
-                云盘
-              </button>
-              <button
-                type="button"
-                aria-pressed={view === "settings"}
-                onClick={() => {
-                  setMobileSubTab("settings");
-                  setView("settings");
-                }}
-              >
-                设置
-              </button>
-            </SegmentedControl>
+        {/* Mobile top header: brand + settings entry */}
+        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-canvas px-4 lg:hidden">
+          <div className="flex items-center gap-2">
+            <img
+              src="/icons/icon-192.png?v=2"
+              alt="B 4 N G B O O M"
+              className="h-6 w-6 shrink-0 rounded-[6px] object-contain"
+            />
+            <span className="font-sans-ui text-[13px] font-extrabold tracking-[0.06em] text-ink">
+              B 4 N G B O O M
+            </span>
           </div>
-        )}
+          <div className="flex items-center gap-1.5">
+            {planRunning && (
+              <button
+                type="button"
+                onClick={openProgress}
+                className="btn-ghost !h-7 !px-2 text-[12px]"
+                aria-label="查看进行中任务"
+              >
+                <span className="dot is-live" />
+                {planPercent !== null && <span className="tabular-nums">{planPercent}%</span>}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={goSettings}
+              aria-current={view === "settings"}
+              className={view === "settings" ? "nav-pill-active !h-7 !px-2.5 !text-[12.5px]" : "btn-ghost !h-7 !px-2.5"}
+            >
+              <Settings className="h-3.5 w-3.5" />
+              <span>设置</span>
+            </button>
+          </div>
+        </header>
 
         <div className="relative min-h-0 flex-1">
           {centerContent()}
@@ -978,32 +1040,16 @@ export default function App() {
         </aside>
       )}
 
-      {/* Mobile bottom bar */}
-      <nav className="pb-safe grid shrink-0 grid-cols-4 border-t border-line bg-canvas px-2 pt-1 lg:hidden">
+      {/* Mobile bottom bar: fixed order 主对话 / 活动 / 云盘 / 空间 */}
+      <nav aria-label="底部导航" className="pb-safe grid shrink-0 grid-cols-4 gap-1 border-t border-line bg-canvas px-2 pt-1.5 lg:hidden">
         {[
           {
             key: "chat",
             label: "主对话",
             iconSrc: NAV_ICON_SRC.chat,
-            active: view === "chat",
+            active: view === "chat" && !activeSpaceId,
             badge: 0,
-            onClick: () => {
-              bumpNavBounce("chat");
-              setOpenArtifact(null);
-              setView("chat");
-            },
-          },
-          {
-            key: "spaces",
-            label: "空间",
-            iconSrc: NAV_ICON_SRC.spaces,
-            active: view === "spaces",
-            badge: 0,
-            onClick: () => {
-              bumpNavBounce("spaces");
-              setOpenArtifact(null);
-              setView("spaces");
-            },
+            onClick: goMain,
           },
           {
             key: "activity",
@@ -1011,22 +1057,26 @@ export default function App() {
             iconSrc: NAV_ICON_SRC.activity,
             active: view === "activity",
             badge: badgeCount,
-            onClick: () => {
-              bumpNavBounce("activity");
-              setOpenArtifact(null);
-              setView("activity");
-            },
+            onClick: goActivity,
           },
           {
             key: "files",
-            label: "更多",
+            label: "云盘",
             iconSrc: NAV_ICON_SRC.files,
-            active: view === "drive" || view === "settings",
+            active: view === "drive",
+            badge: 0,
+            onClick: goDrive,
+          },
+          {
+            key: "spaces",
+            label: "空间",
+            iconSrc: NAV_ICON_SRC.spaces,
+            active: view === "spaces" || inSpaceNav,
             badge: 0,
             onClick: () => {
-              bumpNavBounce("files");
+              bumpNavBounce("spaces");
               setOpenArtifact(null);
-              setView(mobileSubTab);
+              setView("spaces");
             },
           },
         ].map((tab) => (
@@ -1035,18 +1085,16 @@ export default function App() {
             type="button"
             onClick={tab.onClick}
             aria-current={tab.active}
-            className={`nav-oil-btn relative flex min-h-[44px] flex-col items-center justify-center gap-0.5 py-1 text-[11px] leading-tight transition-colors duration-200 ${
-              tab.active ? "font-semibold text-ink" : "font-normal text-subtle"
-            }`}
+            className="nav-oil-btn mobile-nav-tab"
           >
             <NavOilIcon
               src={tab.iconSrc}
-              size={28}
+              size={26}
               active={tab.active}
               bounceSeq={navBounceSeq[tab.key]}
             />
             <span>{tab.label}</span>
-            {tab.badge > 0 && <span className="badge-new absolute right-3 top-0.5 z-10">{tab.badge}</span>}
+            {tab.badge > 0 && <span className="badge-new absolute right-2 top-1 z-10">{tab.badge}</span>}
           </button>
         ))}
       </nav>

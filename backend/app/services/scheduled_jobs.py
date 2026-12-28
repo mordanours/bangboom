@@ -596,14 +596,7 @@ async def run_scheduled_job(
 
                 if resp.tool_calls:
                     assistant_tc_payload = [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
-                            },
-                        }
+                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
                         for tc in resp.tool_calls
                     ]
                     messages.append(
