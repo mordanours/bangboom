@@ -141,7 +141,7 @@ export function LoginScreen({ usingDefaultPassword, registrationMode, onSuccess 
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-line px-6 md:px-12">
         <div className="flex items-center gap-2.5">
           <img
-            src="/icons/icon-192.png"
+            src="/icons/icon-192.png?v=2"
             alt="B 4 N G B O O M"
             className="h-7 w-7 shrink-0 rounded-[7px] object-contain"
           />

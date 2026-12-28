@@ -36,10 +36,10 @@ import { SegmentedControl } from "./components/SegmentedControl";
 type ViewMode = "chat" | "spaces" | "activity" | "drive" | "settings";
 
 const NAV_ICON_SRC = {
-  chat: "/icons/nav/chat.png",
-  spaces: "/icons/nav/spaces.png",
-  activity: "/icons/nav/activity.png",
-  files: "/icons/nav/files.png",
+  chat: "/icons/nav/chat.png?v=2",
+  spaces: "/icons/nav/spaces.png?v=2",
+  activity: "/icons/nav/activity.png?v=2",
+  files: "/icons/nav/files.png?v=2",
 } as const;
 
 function useIsDesktop(): boolean {
@@ -292,7 +292,7 @@ export default function App() {
       <div className="app-shell grid place-items-center bg-canvas">
         <div className="anim-fade flex flex-col items-center gap-3">
           <img
-            src="/icons/icon-192.png"
+            src="/icons/icon-192.png?v=2"
             alt="B 4 N G B O O M"
             className="h-10 w-10 animate-pulse rounded-[9px] object-contain"
           />
@@ -715,7 +715,7 @@ export default function App() {
       <aside className="hidden w-[248px] shrink-0 flex-col border-r border-line bg-canvas lg:flex">
         <div className="flex h-12 shrink-0 items-center gap-2.5 px-4">
           <img
-            src="/icons/icon-192.png"
+            src="/icons/icon-192.png?v=2"
             alt="B 4 N G B O O M"
             className="h-7 w-7 shrink-0 rounded-[7px] object-contain"
           />
