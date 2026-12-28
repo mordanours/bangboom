@@ -235,7 +235,7 @@ export default function App() {
   if (!authReady) {
     return (
       <div className="app-shell flex items-center justify-center bg-[#faf9f5] font-mono-label text-[12px] text-[#87867f]">
-        LOADING MINI-MUSE...
+        LOADING BANGBOOM...
       </div>
     );
   }
@@ -647,7 +647,7 @@ export default function App() {
         {/* Editorial Brand Wordmark */}
         <div className="h-16 px-5 border-b border-[#dedcd1] flex items-center justify-between">
           <span className="font-sans-ui text-[13px] font-bold tracking-[0.2em] text-[#141413]">
-            MINI-MUSE
+            BANGBOOM
           </span>
           <span className="font-mono-label text-[10px] text-[#87867f]">V1</span>
         </div>
