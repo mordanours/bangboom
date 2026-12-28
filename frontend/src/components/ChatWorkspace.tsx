@@ -16,12 +16,21 @@ import {
   Mic,
   MicOff,
   Paperclip,
+  RefreshCw,
   Shield,
   X,
 } from "lucide-react";
-import { api, subscribeTaskStream } from "../lib/api";
+import { ApiError, api, subscribeTaskStream } from "../lib/api";
 import { formatBytes, formatClock, formatDuration, formatWhen } from "../lib/format";
-import type { ChatMessage, MessageAttachment, ProgressSnapshot, SpaceItem, ToolStep } from "../lib/types";
+import type {
+  ApprovalItem,
+  ApprovalResolveResult,
+  ChatMessage,
+  MessageAttachment,
+  ProgressSnapshot,
+  SpaceItem,
+  ToolStep,
+} from "../lib/types";
 
 interface Props {
   space: SpaceItem | null;
@@ -32,7 +41,12 @@ interface Props {
   onOpenPromoteModal: () => void;
   onOpenActivity: () => void;
   onSpaceOrDataMutated: () => void;
-  onResolveApproval: (approvalId: string, decision: "approve" | "reject") => Promise<void>;
+  onResolveApproval: (
+    approvalId: string,
+    decision: "approve" | "reject"
+  ) => Promise<ApprovalResolveResult>;
+  approvals?: ApprovalItem[];
+  onRefreshMessages?: () => Promise<void> | void;
   activeProgress?: ProgressSnapshot | null;
   onProgressUpdated?: (snapshot: ProgressSnapshot) => void;
   onOpenProgressBoard?: () => void;
@@ -171,6 +185,8 @@ export function ChatWorkspace({
   onOpenActivity,
   onSpaceOrDataMutated,
   onResolveApproval,
+  approvals,
+  onRefreshMessages,
   activeProgress,
   onProgressUpdated,
   onOpenProgressBoard,
@@ -205,12 +221,16 @@ export function ChatWorkspace({
     return () => window.clearInterval(timer);
   }, [sending]);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [streamDisconnected, setStreamDisconnected] = useState(false);
+  const [streamStalled, setStreamStalled] = useState(false);
+  const [syncingStream, setSyncingStream] = useState(false);
   const [pendingUploadIds, setPendingUploadIds] = useState<{ id: string; title: string }[]>([]);
   const [uploading, setUploading] = useState(false);
   const [recording, setRecording] = useState(false);
   const [stepsExpanded, setStepsExpanded] = useState(false);
-  const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
-  const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, "approve" | "reject">>({});
+  const [busyApprovals, setBusyApprovals] = useState<Record<string, "approve" | "reject">>({});
+  const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, ApprovalResolveResult>>({});
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
   const [dismissedPlanId, setDismissedPlanId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
@@ -226,6 +246,28 @@ export function ChatWorkspace({
   const lastConsumedPromptIdRef = useRef<number | null>(null);
   const streamStepsRef = useRef<ToolStep[]>([]);
   const copyTimerRef = useRef<number | null>(null);
+  const lastStreamActivityRef = useRef<number>(0);
+  const inFlightApprovalsRef = useRef<Set<string>>(new Set());
+
+  // Detect stalled SSE stream (>45s without any byte/heartbeat; server sends heartbeat every 20s) or browser offline.
+  useEffect(() => {
+    if (!sending) {
+      setStreamStalled(false);
+      return;
+    }
+    lastStreamActivityRef.current = Date.now();
+    const checkTimer = window.setInterval(() => {
+      if (Date.now() - lastStreamActivityRef.current > 45_000) {
+        setStreamStalled(true);
+      }
+    }, 5000);
+    const onOffline = () => setStreamStalled(true);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.clearInterval(checkTimer);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [sending]);
 
   const hasSpeechApi =
     typeof window !== "undefined" &&
@@ -337,14 +379,13 @@ export function ChatWorkspace({
     }
   };
 
-  const sendMessageText = async (rawContent: string, clearComposer = false) => {
-    const content = rawContent.trim();
-    if (!content || sending) return;
-
+  const attachTaskStream = async (taskId: string) => {
     stickRef.current = true;
     setAtBottom(true);
     setSending(true);
     setStreamError(null);
+    setStreamDisconnected(false);
+    setStreamStalled(false);
     setStreamText("");
     setStreamReasoning("");
     setReasoningExpanded(false);
@@ -352,11 +393,6 @@ export function ChatWorkspace({
     setStreamSteps([]);
     streamStepsRef.current = [];
     setStepsExpanded(false);
-    const attachmentIds = clearComposer ? pendingUploadIds.map((p) => p.id) : [];
-    if (clearComposer) {
-      setInput("");
-      setPendingUploadIds([]);
-    }
 
     const updateSteps = (updater: (prev: ToolStep[]) => ToolStep[]) => {
       const next = updater(streamStepsRef.current);
@@ -364,21 +400,20 @@ export function ChatWorkspace({
       setStreamSteps(next);
     };
 
-    try {
-      const res = await api.sendChat({
-        content,
-        space_id: space?.id || null,
-        attachment_ids: attachmentIds,
-      });
-      onMessagesChange((prev) => [...prev, res.message]);
+    let receivedTerminal = false;
+    let ctrl: AbortController | null = null;
 
+    try {
       abortRef.current?.abort();
-      const ctrl = new AbortController();
+      ctrl = new AbortController();
       abortRef.current = ctrl;
+      lastStreamActivityRef.current = Date.now();
 
       await subscribeTaskStream(
-        res.task_id,
+        taskId,
         (event, data) => {
+          lastStreamActivityRef.current = Date.now();
+          setStreamStalled(false);
           if (event === "delta") {
             setStreamText((prev) => prev + String(data.text || ""));
             setToolStreamProgress(null);
@@ -412,13 +447,16 @@ export function ChatWorkspace({
           ) {
             onSpaceOrDataMutated();
           } else if (event === "done") {
+            receivedTerminal = true;
             const msg = data.message as unknown as ChatMessage | undefined;
             if (msg) {
               const finished = streamStepsRef.current;
               if (finished.length > 0) {
                 setTurnSteps((prev) => ({ ...prev, [msg.id]: finished }));
               }
-              onMessagesChange((prev) => [...prev, msg]);
+              onMessagesChange((prev) =>
+                prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+              );
             }
             setStreamText("");
             setStreamReasoning("");
@@ -426,21 +464,114 @@ export function ChatWorkspace({
             streamStepsRef.current = [];
             setStreamSteps([]);
             setSending(false);
+            setStreamStalled(false);
+            setStreamDisconnected(false);
             onSpaceOrDataMutated();
           } else if (event === "error") {
+            receivedTerminal = true;
             setStreamError(String(data.message || "任务执行失败"));
+            setStreamDisconnected(false);
             setToolStreamProgress(null);
             setSending(false);
+            setStreamStalled(false);
             onSpaceOrDataMutated();
           }
         },
-        ctrl.signal
+        ctrl.signal,
+        {
+          onActivity: () => {
+            lastStreamActivityRef.current = Date.now();
+            setStreamStalled(false);
+          },
+        }
       );
+
+      if (!receivedTerminal && !ctrl.signal.aborted) {
+        setStreamDisconnected(true);
+        setStreamError("流式连接已断开，任务可能仍在后台运行，请刷新同步最新回复。");
+        setToolStreamProgress(null);
+        setSending(false);
+        setStreamStalled(false);
+        onSpaceOrDataMutated();
+      }
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
-        setStreamError(err instanceof Error ? err.message : "发送失败");
+        const isApiErr = err instanceof ApiError;
+        const rawMsg = err instanceof Error ? err.message : "";
+        const looksLikeDisconnect =
+          !isApiErr ||
+          rawMsg.includes("SSE") ||
+          /network|fetch|stream|abort|reset/i.test(rawMsg);
+        if (looksLikeDisconnect && !isApiErr) {
+          setStreamDisconnected(true);
+          setStreamError("流式连接已中断，任务可能仍在后台运行，请刷新同步最新回复。");
+        } else {
+          setStreamDisconnected(isApiErr && rawMsg.includes("SSE"));
+          setStreamError(rawMsg || "连接任务流失败");
+        }
+        onSpaceOrDataMutated();
       }
       setSending(false);
+      setStreamStalled(false);
+    }
+  };
+
+  const sendMessageText = async (rawContent: string, clearComposer = false) => {
+    const content = rawContent.trim();
+    if (!content || sending) return;
+
+    stickRef.current = true;
+    setAtBottom(true);
+    setSending(true);
+    setStreamError(null);
+    setStreamDisconnected(false);
+    setStreamStalled(false);
+    setStreamText("");
+    setStreamReasoning("");
+    setReasoningExpanded(false);
+    setToolStreamProgress(null);
+    setStreamSteps([]);
+    streamStepsRef.current = [];
+    setStepsExpanded(false);
+    const attachmentIds = clearComposer ? pendingUploadIds.map((p) => p.id) : [];
+    if (clearComposer) {
+      setInput("");
+      setPendingUploadIds([]);
+    }
+
+    try {
+      const res = await api.sendChat({
+        content,
+        space_id: space?.id || null,
+        attachment_ids: attachmentIds,
+      });
+      onMessagesChange((prev) => [...prev, res.message]);
+      await attachTaskStream(res.task_id);
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") {
+        const rawMsg = err instanceof Error ? err.message : "";
+        setStreamError(rawMsg || "发送失败");
+        onSpaceOrDataMutated();
+      }
+      setSending(false);
+      setStreamStalled(false);
+    }
+  };
+
+  const syncAfterDisconnect = async () => {
+    if (sending && streamStalled) {
+      abortRef.current?.abort();
+      setSending(false);
+    }
+    setSyncingStream(true);
+    try {
+      await Promise.resolve(onRefreshMessages?.());
+      onSpaceOrDataMutated();
+      setStreamError(null);
+      setStreamDisconnected(false);
+      setStreamStalled(false);
+    } finally {
+      setSyncingStream(false);
     }
   };
 
@@ -460,12 +591,33 @@ export function ChatWorkspace({
   };
 
   const resolveApproval = async (approvalId: string, decision: "approve" | "reject") => {
-    setBusyApprovalId(approvalId);
+    if (inFlightApprovalsRef.current.has(approvalId)) return;
+    inFlightApprovalsRef.current.add(approvalId);
+    setBusyApprovals((prev) => ({ ...prev, [approvalId]: decision }));
+    setApprovalErrors((prev) => {
+      if (!(approvalId in prev)) return prev;
+      const next = { ...prev };
+      delete next[approvalId];
+      return next;
+    });
     try {
-      await onResolveApproval(approvalId, decision);
-      setResolvedApprovals((prev) => ({ ...prev, [approvalId]: decision }));
+      const outcome = await onResolveApproval(approvalId, decision);
+      setResolvedApprovals((prev) => ({ ...prev, [approvalId]: outcome }));
+      if (decision === "approve" && outcome.resumedTaskId && !sending) {
+        void attachTaskStream(outcome.resumedTaskId);
+      }
+    } catch (err) {
+      setApprovalErrors((prev) => ({
+        ...prev,
+        [approvalId]: err instanceof Error && err.message ? err.message : "操作失败，请稍后重试",
+      }));
     } finally {
-      setBusyApprovalId(null);
+      inFlightApprovalsRef.current.delete(approvalId);
+      setBusyApprovals((prev) => {
+        const next = { ...prev };
+        delete next[approvalId];
+        return next;
+      });
     }
   };
 
@@ -546,58 +698,91 @@ export function ChatWorkspace({
       const approvalId = att.approval_id;
       const meta = getApprovalMeta(att);
       const local = resolvedApprovals[approvalId];
-      const statusText = att.status || "";
-      const decision: "approve" | "reject" | null =
-        local ||
+      const liveApproval = approvals?.find((a) => a.id === approvalId);
+      const statusText = liveApproval?.status || att.status || "";
+      const finalStatus: "approved" | "rejected" | "expired" | null =
+        local?.status ||
         (statusText === "approved" || statusText === "succeeded"
-          ? "approve"
-          : statusText === "rejected" || statusText === "expired"
-          ? "reject"
+          ? "approved"
+          : statusText === "rejected"
+          ? "rejected"
+          : statusText === "expired"
+          ? "expired"
           : null);
-      if (decision) {
+      if (finalStatus) {
+        const label =
+          finalStatus === "approved"
+            ? "已批准"
+            : finalStatus === "expired"
+            ? "已过期"
+            : "已拒绝";
+        const dotCls =
+          finalStatus === "approved"
+            ? "is-ok"
+            : finalStatus === "rejected"
+            ? "is-danger"
+            : "";
         return (
           <div key={key} className="flex items-center gap-2 text-[13px] text-subtle min-w-0">
-            {decision === "approve" ? (
-              <Check className="w-3.5 h-3.5 shrink-0" />
-            ) : (
-              <X className="w-3.5 h-3.5 shrink-0" />
-            )}
+            <span className={`dot ${dotCls}`} />
             <span className="truncate">
-              {decision === "approve" ? "已允许" : statusText === "expired" ? "已过期" : "已拒绝"} ·{" "}
-              {meta.title}
+              {label} · {meta.title}
             </span>
           </div>
         );
       }
-      const busy = busyApprovalId === approvalId;
+      const busyDecision = busyApprovals[approvalId];
+      const busy = Boolean(busyDecision);
+      const errMsg = approvalErrors[approvalId];
       return (
         <div
           key={key}
-          className="rounded-xl bg-oat border border-line px-4 py-3 flex flex-wrap items-center gap-x-3 gap-y-2"
+          className="rounded-xl bg-oat border border-line px-4 py-3 space-y-2"
         >
-          <Shield className="w-4 h-4 text-muted shrink-0" aria-hidden />
-          <div className="min-w-0 flex-1 basis-48">
-            <div className="text-[14px] font-medium text-ink truncate">{meta.title}</div>
-            {meta.detail && <div className="text-[12.5px] text-subtle truncate">{meta.detail}</div>}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <Shield className="w-4 h-4 text-muted shrink-0" aria-hidden />
+            <div className="min-w-0 flex-1 basis-48">
+              <div className="text-[14px] font-medium text-ink truncate">{meta.title}</div>
+              {meta.detail && <div className="text-[12.5px] text-subtle truncate">{meta.detail}</div>}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void resolveApproval(approvalId, "reject")}
+                className="btn-small"
+              >
+                {busyDecision === "reject" ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>处理中…</span>
+                  </>
+                ) : (
+                  "拒绝"
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void resolveApproval(approvalId, "approve")}
+                className="btn-small-dark"
+              >
+                {busyDecision === "approve" ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>处理中…</span>
+                  </>
+                ) : (
+                  "允许"
+                )}
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void resolveApproval(approvalId, "reject")}
-              className="btn-small"
-            >
-              拒绝
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void resolveApproval(approvalId, "approve")}
-              className="btn-small-dark"
-            >
-              允许
-            </button>
-          </div>
+          {errMsg && (
+            <div role="alert" className="text-[12px] text-danger">
+              {errMsg}
+            </div>
+          )}
         </div>
       );
     }
@@ -727,12 +912,37 @@ export function ChatWorkspace({
               const clock = formatClock(msg.created_at);
 
               if (msg.role === "system_card") {
+                const canManualContinue =
+                  idx === lastIndex &&
+                  !sending &&
+                  msg.attachments.length === 0 &&
+                  /云端沙箱|自动续跑|PC Companion|隔离浏览器|连接器|已授权使用凭据/.test(
+                    msg.content
+                  );
                 return (
                   <div key={msg.id} className={`${spacing} ${rise} space-y-2`}>
                     {msg.attachments.length > 0 ? (
                       msg.attachments.map((att, i) => renderAttachmentCard(att, `${msg.id}_${i}`))
                     ) : (
-                      <div className="text-[13px] text-subtle">{msg.content}</div>
+                      <div className="space-y-2">
+                        <div className="text-[13px] text-subtle whitespace-pre-wrap break-words">
+                          {msg.content}
+                        </div>
+                        {canManualContinue && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void sendMessageText(
+                                "请基于上面的审批执行结果继续完成刚才的任务。",
+                                false
+                              )
+                            }
+                            className="btn-small"
+                          >
+                            让 AI 继续处理
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 );
@@ -868,6 +1078,27 @@ export function ChatWorkspace({
                   </div>
                 )}
 
+                {streamStalled && (
+                  <div
+                    role="status"
+                    className="flex flex-wrap items-center gap-2 text-[12.5px] text-warn anim-fade"
+                  >
+                    <span className="dot is-warn-live" />
+                    <span>连接长时间未收到响应，可能已断开（任务可能仍在后台运行）</span>
+                    <button
+                      type="button"
+                      disabled={syncingStream}
+                      onClick={() => void syncAfterDisconnect()}
+                      className="btn-ghost !h-6 !px-2 !text-[12px]"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${syncingStream ? "animate-spin" : ""}`}
+                      />
+                      <span>刷新同步</span>
+                    </button>
+                  </div>
+                )}
+
                 {streamText ? (
                   <div className="prose-anthropic">
                     <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamText}</ReactMarkdown>
@@ -882,9 +1113,25 @@ export function ChatWorkspace({
             )}
 
             {streamError && (
-              <div className="mt-4 flex items-center gap-2 text-[13px] text-muted">
+              <div
+                role="alert"
+                className="mt-4 flex flex-wrap items-center gap-2 text-[13px] text-muted"
+              >
                 <span className="dot is-danger" />
                 <span className="min-w-0 break-words">{streamError}</span>
+                {streamDisconnected && (
+                  <button
+                    type="button"
+                    disabled={syncingStream}
+                    onClick={() => void syncAfterDisconnect()}
+                    className="btn-small !h-6 !px-2.5 !text-[12px]"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${syncingStream ? "animate-spin" : ""}`}
+                    />
+                    <span>刷新同步</span>
+                  </button>
+                )}
               </div>
             )}
           </div>

@@ -269,6 +269,19 @@ export interface ScheduledJobItem {
   updated_at: string;
 }
 
+export interface ActivityBadgeResponse {
+  pending_approvals: number;
+  running_tasks: number;
+  waiting_approval_tasks: number;
+}
+
+export interface ApprovalResolveResult {
+  status: "approved" | "rejected" | "expired";
+  alreadyResolved?: boolean;
+  resumedTaskId?: string | null;
+  resumeSkippedReason?: string | null;
+}
+
 export interface ActivityResponse {
   approvals: ApprovalItem[];
   tasks: TaskItem[];

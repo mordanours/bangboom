@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Bell,
@@ -13,7 +13,9 @@ import {
 import { ApiError, api, getToken, setToken } from "./lib/api";
 import { formatWhen } from "./lib/format";
 import type {
+  ActivityBadgeResponse,
   ActivityResponse,
+  ApprovalResolveResult,
   ArtifactItem,
   AuthUser,
   ChatMessage,
@@ -79,6 +81,19 @@ export default function App() {
   const [spaces, setSpaces] = useState<SpaceItem[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
+  const [activityBadge, setActivityBadge] = useState<ActivityBadgeResponse>({
+    pending_approvals: 0,
+    running_tasks: 0,
+    waiting_approval_tasks: 0,
+  });
+  const [pageVisible, setPageVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : document.visibilityState === "visible"
+  );
+  const lastBadgeRef = useRef<ActivityBadgeResponse>({
+    pending_approvals: 0,
+    running_tasks: 0,
+    waiting_approval_tasks: 0,
+  });
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [progress, setProgress] = useState<ProgressSnapshot | null>(null);
   const [rightRailTab, setRightRailTab] = useState<"context" | "chat" | "progress">("context");
@@ -103,6 +118,9 @@ export default function App() {
     setSpaces([]);
     setArtifacts([]);
     setActivity(null);
+    const emptyBadge = { pending_approvals: 0, running_tasks: 0, waiting_approval_tasks: 0 };
+    setActivityBadge(emptyBadge);
+    lastBadgeRef.current = emptyBadge;
     setSettings(null);
     setProgress(null);
     setOpenArtifact(null);
@@ -153,6 +171,17 @@ export default function App() {
     check();
   }, []);
 
+  const syncActivity = useCallback((actRes: ActivityResponse) => {
+    setActivity(actRes);
+    const nextBadge: ActivityBadgeResponse = {
+      pending_approvals: actRes.counts.pending_approvals,
+      running_tasks: actRes.counts.running_tasks,
+      waiting_approval_tasks: actRes.tasks.filter((t) => t.status === "waiting_approval").length,
+    };
+    setActivityBadge(nextBadge);
+    lastBadgeRef.current = nextBadge;
+  }, []);
+
   const refreshGlobal = useCallback(async () => {
     try {
       const [spRes, artRes, actRes, setRes, progRes] = await Promise.all([
@@ -164,7 +193,7 @@ export default function App() {
       ]);
       setSpaces(spRes.spaces);
       setArtifacts(artRes.artifacts);
-      setActivity(actRes);
+      syncActivity(actRes);
       setSettings(setRes);
       setProgress(progRes);
     } catch (err) {
@@ -175,7 +204,7 @@ export default function App() {
         clearTenantState();
       }
     }
-  }, [clearTenantState]);
+  }, [clearTenantState, syncActivity]);
 
   const refreshMessages = useCallback(async (spaceId: string | null) => {
     try {
@@ -225,7 +254,17 @@ export default function App() {
   }, [authed, activeSpaceId, refreshMessages, refreshSpaceDetail]);
 
   useEffect(() => {
-    if (!authed) return;
+    if (typeof document === "undefined") return;
+    const onVisChange = () => setPageVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => document.removeEventListener("visibilitychange", onVisChange);
+  }, []);
+
+  useEffect(() => {
+    if (!authed || !pageVisible) return;
+    let cancelled = false;
+    let inFlight = false;
+
     const handlePollError = (err: unknown) => {
       if (err instanceof ApiError && err.status === 401) {
         setToken(null);
@@ -234,12 +273,68 @@ export default function App() {
         clearTenantState();
       }
     };
-    const timer = window.setInterval(() => {
-      api.getActivity().then(setActivity).catch(handlePollError);
-      api.getProgress().then(setProgress).catch(handlePollError);
-    }, 20000);
-    return () => window.clearInterval(timer);
-  }, [authed, clearTenantState]);
+
+    if (view === "activity") {
+      // Activity page open: poll full /api/activity + /api/progress every 5s (paused when hidden).
+      const pollActivity = async () => {
+        if (inFlight || cancelled) return;
+        inFlight = true;
+        try {
+          const [actRes, progRes] = await Promise.all([api.getActivity(), api.getProgress()]);
+          if (!cancelled) {
+            syncActivity(actRes);
+            setProgress(progRes);
+          }
+        } catch (err) {
+          if (!cancelled) handlePollError(err);
+        } finally {
+          inFlight = false;
+        }
+      };
+      void pollActivity();
+      const timer = window.setInterval(() => void pollActivity(), 5000);
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }
+
+    // Outside activity page: poll lightweight /api/activity/badge (+ /api/progress) every 15s (paused when hidden).
+    const pollBadge = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      try {
+        const [badge, progRes] = await Promise.all([api.getActivityBadge(), api.getProgress()]);
+        if (cancelled) return;
+        const prev = lastBadgeRef.current;
+        const changed =
+          badge.pending_approvals !== prev.pending_approvals ||
+          badge.running_tasks !== prev.running_tasks ||
+          badge.waiting_approval_tasks !== prev.waiting_approval_tasks;
+        setActivityBadge(badge);
+        lastBadgeRef.current = badge;
+        setProgress(progRes);
+        if (changed) {
+          const actRes = await api.getActivity();
+          if (!cancelled) syncActivity(actRes);
+          if (!cancelled && prev.running_tasks > 0 && badge.running_tasks < prev.running_tasks) {
+            void refreshMessages(activeSpaceId);
+            void refreshSpaceDetail(activeSpaceId);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) handlePollError(err);
+      } finally {
+        inFlight = false;
+      }
+    };
+    void pollBadge();
+    const timer = window.setInterval(() => void pollBadge(), 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [authed, pageVisible, view, activeSpaceId, clearTenantState, syncActivity, refreshMessages, refreshSpaceDetail]);
 
   const handleEnterSpace = (spaceId: string) => {
     setActiveSpaceId(spaceId);
@@ -284,12 +379,91 @@ export default function App() {
     handleEnterSpace(res.space.id);
   };
 
-  const handleResolveApproval = async (id: string, decision: "approve" | "reject") => {
-    await api.resolveApproval(id, decision);
-    await refreshGlobal();
-    await refreshMessages(activeSpaceId);
-    await refreshSpaceDetail(activeSpaceId);
-  };
+  const handleResolveApproval = useCallback(
+    async (id: string, decision: "approve" | "reject"): Promise<ApprovalResolveResult> => {
+      const parseStatusFromError = (msg: string): "approved" | "rejected" | "expired" => {
+        if (/rejected/i.test(msg)) return "rejected";
+        if (/expired/i.test(msg)) return "expired";
+        return "approved";
+      };
+
+      try {
+        const res = await api.resolveApproval(id, decision);
+        const resolvedStatus: "approved" | "rejected" | "expired" =
+          res.approval?.status === "rejected"
+            ? "rejected"
+            : res.approval?.status === "expired"
+              ? "expired"
+              : res.approval?.status === "approved"
+                ? "approved"
+                : decision === "approve"
+                  ? "approved"
+                  : "rejected";
+
+        const resumedTaskId = res.resumed_task_id ?? null;
+        const resumeSkippedReason = res.resume_skipped_reason ?? null;
+
+        setActivity((prev) => {
+          if (!prev) return prev;
+          const nextApprovals = prev.approvals.map((a) =>
+            a.id === id ? (res.approval ? res.approval : { ...a, status: resolvedStatus }) : a
+          );
+          const pendingCount = nextApprovals.filter((a) => a.status === "pending").length;
+          const nextRunning = prev.counts.running_tasks + (resumedTaskId ? 1 : 0);
+          const next: ActivityResponse = {
+            ...prev,
+            approvals: nextApprovals,
+            counts: {
+              ...prev.counts,
+              pending_approvals: pendingCount,
+              running_tasks: nextRunning,
+            },
+          };
+          const nextBadge: ActivityBadgeResponse = {
+            pending_approvals: pendingCount,
+            running_tasks: nextRunning,
+            waiting_approval_tasks: next.tasks.filter((t) => t.status === "waiting_approval").length,
+          };
+          setActivityBadge(nextBadge);
+          lastBadgeRef.current = nextBadge;
+          return next;
+        });
+
+        void Promise.all([
+          refreshGlobal(),
+          refreshMessages(activeSpaceId),
+          refreshSpaceDetail(activeSpaceId),
+        ]);
+        return { status: resolvedStatus, resumedTaskId, resumeSkippedReason };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 400 && /已处理/.test(err.message)) {
+          let realStatus = parseStatusFromError(err.message);
+          try {
+            const fresh = await api.getActivity();
+            syncActivity(fresh);
+            const found = fresh.approvals.find((a) => a.id === id);
+            if (
+              found &&
+              (found.status === "approved" ||
+                found.status === "rejected" ||
+                found.status === "expired")
+            ) {
+              realStatus = found.status;
+            }
+          } catch {
+            // fallback to parsed status from error detail
+          }
+          void Promise.all([
+            refreshMessages(activeSpaceId),
+            refreshSpaceDetail(activeSpaceId),
+          ]);
+          return { status: realStatus, alreadyResolved: true };
+        }
+        throw err;
+      }
+    },
+    [activeSpaceId, refreshGlobal, refreshMessages, refreshSpaceDetail, syncActivity]
+  );
 
   if (!authReady) {
     return (
@@ -325,7 +499,8 @@ export default function App() {
     );
   }
 
-  const badgeCount = (activity?.counts.pending_approvals || 0) + (activity?.counts.running_tasks || 0);
+  const pendingApprovalCount = activityBadge.pending_approvals;
+  const runningTaskCount = activityBadge.running_tasks;
   const hasRunningRuntimeTask = (progress?.runtime_tasks || []).some((t) => t.status === "running");
   const upcomingReminders = (activity?.reminders || []).filter((r) => r.status === "pending").slice(0, 6);
   const recentMainArtifacts = artifacts.slice(0, 6);
@@ -422,6 +597,8 @@ export default function App() {
         refreshSpaceDetail(activeSpaceId);
       }}
       onResolveApproval={handleResolveApproval}
+      approvals={activity?.approvals}
+      onRefreshMessages={() => refreshMessages(activeSpaceId)}
       activeProgress={progress}
       onProgressUpdated={(snap) => {
         setProgress(snap);
@@ -776,7 +953,23 @@ export default function App() {
               bounceSeq={navBounceSeq.activity}
             />
             <span className="flex-1 truncate">活动</span>
-            {badgeCount > 0 && <span className="badge-new">{badgeCount}</span>}
+            {pendingApprovalCount > 0 ? (
+              <span
+                className="badge-alert"
+                title={`${pendingApprovalCount} 条待审批`}
+                aria-label={`${pendingApprovalCount} 条待审批`}
+              >
+                {pendingApprovalCount > 99 ? "99+" : pendingApprovalCount}
+              </span>
+            ) : runningTaskCount > 0 ? (
+              <span
+                className="inline-flex items-center gap-1"
+                title={`${runningTaskCount} 个运行中任务`}
+              >
+                <span className="dot is-live" />
+                <span className="badge-new">{runningTaskCount}</span>
+              </span>
+            ) : null}
           </button>
 
           <button
@@ -1049,6 +1242,7 @@ export default function App() {
             iconSrc: NAV_ICON_SRC.chat,
             active: view === "chat" && !activeSpaceId,
             badge: 0,
+            badgeAlert: false,
             onClick: goMain,
           },
           {
@@ -1056,7 +1250,8 @@ export default function App() {
             label: "活动",
             iconSrc: NAV_ICON_SRC.activity,
             active: view === "activity",
-            badge: badgeCount,
+            badge: pendingApprovalCount > 0 ? pendingApprovalCount : runningTaskCount,
+            badgeAlert: pendingApprovalCount > 0,
             onClick: goActivity,
           },
           {
@@ -1065,6 +1260,7 @@ export default function App() {
             iconSrc: NAV_ICON_SRC.files,
             active: view === "drive",
             badge: 0,
+            badgeAlert: false,
             onClick: goDrive,
           },
           {
@@ -1073,6 +1269,7 @@ export default function App() {
             iconSrc: NAV_ICON_SRC.spaces,
             active: view === "spaces" || inSpaceNav,
             badge: 0,
+            badgeAlert: false,
             onClick: () => {
               bumpNavBounce("spaces");
               setOpenArtifact(null);
@@ -1094,7 +1291,13 @@ export default function App() {
               bounceSeq={navBounceSeq[tab.key]}
             />
             <span>{tab.label}</span>
-            {tab.badge > 0 && <span className="badge-new absolute right-2 top-1 z-10">{tab.badge}</span>}
+            {tab.badge > 0 && (
+              <span
+                className={`${tab.badgeAlert ? "badge-alert" : "badge-new"} absolute right-2 top-1 z-10`}
+              >
+                {tab.badge > 99 ? "99+" : tab.badge}
+              </span>
+            )}
           </button>
         ))}
       </nav>

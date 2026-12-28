@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 import httpx
@@ -299,6 +300,226 @@ class TaskStreamBus:
 
 _BUSES: dict[str, TaskStreamBus] = {}
 _BG_TASKS: set[asyncio.Task] = set()
+MAX_APPROVAL_RESUME_DEPTH = 3
+AUTO_RESUME_ACTION_TYPES = frozenset(
+    {
+        "run_cloud_sandbox",
+        "pc_run_command",
+        "connector_call",
+        "pc_browser_act",
+        "use_vault_credential",
+    }
+)
+_RESUME_TRANSPORT_OVERRIDE: httpx.AsyncBaseTransport | None = None
+
+_ACTION_TO_TOOL_NAME = {
+    "run_cloud_sandbox": "run_cloud_sandbox",
+    "pc_run_command": "pc_run_command",
+    "connector_call": "connector_call",
+    "pc_browser_act": "pc_browser_act",
+    "use_vault_credential": "request_credential_use",
+    "delete_artifact": "delete_artifact",
+}
+
+
+def _format_attachment_hint(attachment_ids: list[str], user_id: str) -> str:
+    """Describe attached cloud artifacts, including sandbox ./files/ paths for binary docs."""
+    cleaned = [str(aid).strip() for aid in attachment_ids if str(aid).strip()]
+    if not cleaned:
+        return ""
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    try:
+        placeholders = ",".join("?" for _ in cleaned)
+        with get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT id, title, rel_path, mime_type FROM artifacts WHERE user_id = ? AND id IN ({placeholders})",
+                (user_id, *cleaned),
+            ).fetchall()
+        rows_by_id = {str(r["id"]): dict(r) for r in rows}
+    except Exception:
+        rows_by_id = {}
+
+    parts: list[str] = []
+    has_binary = False
+    text_exts = {".md", ".txt", ".json", ".csv", ".py", ".js", ".ts", ".yaml", ".yml"}
+    for aid in cleaned:
+        rec = rows_by_id.get(aid)
+        if not rec:
+            parts.append(aid)
+            continue
+        rel_path = str(rec.get("rel_path") or "")
+        fname = Path(rel_path.replace("\\", "/")).name
+        ext = Path(fname).suffix.lower()
+        mime = str(rec.get("mime_type") or "")
+        is_text = mime.startswith("text/") or ext in text_exts
+        if is_text:
+            parts.append(f"{aid}（{fname or rec.get('title') or aid}，文本可直接用 read_artifact 读取）")
+        else:
+            has_binary = True
+            sbx_path = f"./files/{fname}" if fname else f"./files/by_id/{aid}{ext}"
+            parts.append(f"{aid}（{fname or rec.get('title') or aid}，沙箱路径 `{sbx_path}` 或 `./files/by_id/{aid}{ext}`）")
+
+    hint = "用户在本条消息中附带了云盘文档：" + "；".join(parts) + "。"
+    if has_binary:
+        hint += (
+            "二进制/富文档（如 .docx/.xlsx/.pdf）无法通过 read_artifact 直接读全文，"
+            "可调用 run_cloud_sandbox 直接读取 `./files/` 下的对应文件（索引见 `./files/manifest.json`；"
+            "解析 `.docx` 可直接使用 Python 标准库 `zipfile` + `xml.etree.ElementTree` 读取 `word/document.xml`，严禁全盘 glob 扫描）。"
+        )
+    else:
+        hint += "如需查看请调用 read_artifact。"
+    return hint
+
+
+def _build_approval_resume_turn(
+    resume_context: dict[str, Any],
+    *,
+    existing_messages: list[dict[str, Any]],
+    tool_result_budget: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build protocol-valid messages feeding an approved L2 execution result back as a tool result."""
+    approval_id = str(resume_context.get("approval_id") or "")
+    action_type = str(resume_context.get("action_type") or "")
+    payload = resume_context.get("payload") if isinstance(resume_context.get("payload"), dict) else {}
+    exec_result = (
+        resume_context.get("execution_result")
+        if isinstance(resume_context.get("execution_result"), dict)
+        else {}
+    )
+    resume_depth = max(1, int(resume_context.get("resume_depth") or 1))
+    tool_name = _ACTION_TO_TOOL_NAME.get(action_type, action_type or "run_cloud_sandbox")
+
+    if action_type == "run_cloud_sandbox":
+        raw_args: dict[str, Any] = {
+            "code": str(payload.get("code") or ""),
+            "language": str(payload.get("language") or "python"),
+            "timeout_sec": int(payload.get("timeout_sec") or 20),
+            "reason": str(payload.get("reason") or ""),
+        }
+    elif action_type == "pc_run_command":
+        raw_args = {
+            "command": str(payload.get("command") or ""),
+            "cwd": str(payload.get("cwd") or ""),
+            "reason": str(payload.get("reason") or ""),
+        }
+    elif action_type == "connector_call":
+        raw_args = {
+            "connector_id": str(payload.get("connector_id") or ""),
+            "action": str(payload.get("action") or ""),
+            "params": payload.get("params") if isinstance(payload.get("params"), dict) else {},
+        }
+    elif action_type == "pc_browser_act":
+        raw_args = {
+            k: payload[k]
+            for k in ("action", "ref", "url", "direction", "target_label")
+            if payload.get(k)
+        }
+        if payload.get("value") or payload.get("value_enc"):
+            raw_args["value"] = "***"
+    elif action_type == "use_vault_credential":
+        raw_args = {
+            "credential_id": str(payload.get("credential_id") or ""),
+            "purpose": str(payload.get("purpose") or ""),
+        }
+    else:
+        raw_args = {
+            k: v
+            for k, v in payload.items()
+            if k not in {"value_enc", "execution_result", "source_msg_id", "provider_id", "resume_depth", "task_id"}
+        }
+
+    safe_args = scrub_sensitive_data(
+        raw_args,
+        mask_keys={"value"} if action_type == "pc_browser_act" else None,
+    )
+    safe_exec = scrub_sensitive_data(exec_result)
+    exec_ok = bool(safe_exec.get("ok", safe_exec.get("executed", False)))
+
+    if exec_ok:
+        continuation_instruction = (
+            "审批已通过且执行成功。请直接基于上述真实执行输出继续完成用户的原始请求"
+            "（例如整理结构化要点、调用 `save_artifact` 落盘文档或给出最终回复），无需重复提交相同的审批。"
+        )
+    elif resume_depth < MAX_APPROVAL_RESUME_DEPTH:
+        continuation_instruction = (
+            f"审批已通过，但本次执行失败或超时（第 {resume_depth}/{MAX_APPROVAL_RESUME_DEPTH} 次自动续跑）。"
+            "请仔细检查 `error` / `stderr` / `mounted_files` 定位原因，修正脚本或换用更稳妥的方法重试"
+            "（用户云盘文档位于 `./files/`，索引见 `./files/manifest.json`，解析 `.docx` 可用标准库 `zipfile` + `xml.etree.ElementTree`，严禁全盘扫描）；"
+            "若无需重试或无法通过工具解决，请向用户如实说明原因和建议。"
+        )
+    else:
+        continuation_instruction = (
+            f"审批已通过，但本次执行仍失败或超时，且已达到自动续跑上限（{MAX_APPROVAL_RESUME_DEPTH} 次）。"
+            "请勿再提交同类高危审批重试，请直接向用户清晰汇总报错原因、已尝试步骤与建议的手动处理方式。"
+        )
+
+    tool_result_obj: dict[str, Any] = {
+        "approval_id": approval_id,
+        "status": "approved",
+        "action_type": action_type,
+        "resume_attempt": resume_depth,
+        "max_resume_attempts": MAX_APPROVAL_RESUME_DEPTH,
+        **(safe_exec if isinstance(safe_exec, dict) else {"result": safe_exec}),
+        "continuation_instruction": continuation_instruction,
+    }
+
+    suffix = re.sub(r"[^a-zA-Z0-9_-]", "", approval_id)[-12:] or "0"
+    tool_call_id = f"apr_resume_{suffix}"
+
+    injected: list[dict[str, Any]] = []
+    last_role = existing_messages[-1].get("role") if existing_messages else ""
+    if last_role != "user":
+        status_zh = "执行成功" if exec_ok else ("执行超时" if safe_exec.get("timed_out") else "执行失败")
+        injected.append(
+            {
+                "role": "user",
+                "content": (
+                    f"[系统回传 · 审批已{status_zh}] 用户已批准审批单 `{approval_id}`（`{tool_name}`），"
+                    "以下是审批通过后的真实工具执行结果，请据此继续完成刚才的任务。"
+                ),
+            }
+        )
+    injected.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": tool_call_id,
+                    "name": tool_name,
+                    "arguments": safe_args,
+                }
+            ],
+        }
+    )
+    injected.append(
+        {
+            "role": "tool",
+            "tool_call_id": tool_call_id,
+            "content": compact_tool_result_payload(
+                tool_result_obj,
+                max_tokens=tool_result_budget,
+            ),
+        }
+    )
+
+    if exec_ok:
+        summary = f"审批已通过并执行成功（{approval_id}）"
+    elif safe_exec.get("timed_out"):
+        summary = f"审批已通过但执行超时，已回传错误尝试修复（{approval_id}）"
+    else:
+        err_short = str(safe_exec.get("error") or safe_exec.get("stderr") or "执行失败").strip()[:80]
+        summary = f"审批执行失败（{err_short}），已回传分析"
+
+    step_entry = {
+        "step": 1,
+        "tool": tool_name,
+        "args": safe_args,
+        "status": "done" if exec_ok else "error",
+        "summary": summary[:140],
+        "ts": config.now_cst_iso(),
+    }
+    return injected, step_entry
 
 
 def get_or_create_bus(task_id: str, user_id: str | None = None) -> TaskStreamBus:
@@ -410,6 +631,7 @@ async def run_agent_task(
     provider_id: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     user_id: str | None = None,
+    resume_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     effective_uid = _resolve_uid(user_id)
     with config.user_scope(effective_uid):
@@ -421,6 +643,7 @@ async def run_agent_task(
             provider_id=provider_id,
             transport=transport,
             effective_uid=effective_uid,
+            resume_context=resume_context,
         )
 
 
@@ -433,15 +656,18 @@ async def _run_agent_task_scoped(
     provider_id: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     effective_uid: str,
+    resume_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bus = get_or_create_bus(task_id, user_id=effective_uid)
     max_steps = max(1, min(int(get_setting("max_tool_steps", "12", user_id=effective_uid) or 12), 20))
+    resume_depth = int((resume_context or {}).get("resume_depth") or 0)
     ctx = ToolExecContext(
         task_id=task_id,
         current_space_id=space_id,
-        source_msg_id=user_msg_id,
+        source_msg_id=user_msg_id or None,
         provider_id=provider_id,
         transport=transport,
+        resume_depth=resume_depth,
     )
 
     steps_log: list[dict[str, Any]] = []
@@ -472,8 +698,9 @@ async def _run_agent_task_scoped(
             active_prov.get("strong_model") if active_prov else None,
         )
 
-        user_prompt_text = _load_user_message_text(user_msg_id, user_id=effective_uid)
-        if is_ollama_space and space_id and _is_space_app_generation_request(user_prompt_text):
+        user_prompt_text = _load_user_message_text(user_msg_id, user_id=effective_uid) if user_msg_id else ""
+        initial_resume_step: dict[str, Any] | None = None
+        if not resume_context and is_ollama_space and space_id and _is_space_app_generation_request(user_prompt_text):
             lean_ollama_app_mode = True
             prefetched_pages = await _prefetch_urls_for_lean_mode(user_prompt_text, transport=transport)
             messages = _build_lean_ollama_app_messages(
@@ -493,12 +720,9 @@ async def _run_agent_task_scoped(
             if is_space_app_intent(user_prompt_text, in_space=bool(space_id)):
                 ctx.space_dev_spec_injected = True
             if attachment_ids:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": "用户在本条消息中附带了云盘文档 ID：" + ", ".join(attachment_ids) + "（如需查看请调用 read_artifact）。",
-                    }
-                )
+                att_hint = _format_attachment_hint(attachment_ids, user_id=effective_uid)
+                if att_hint:
+                    messages.append({"role": "system", "content": att_hint})
             if is_ollama_space:
                 messages.append(
                     {
@@ -512,11 +736,22 @@ async def _run_agent_task_scoped(
                         ),
                     }
                 )
+            if resume_context:
+                injected_msgs, initial_resume_step = _build_approval_resume_turn(
+                    resume_context,
+                    existing_messages=messages,
+                    tool_result_budget=ctx_budget.tool_result_budget,
+                )
+                messages.extend(injected_msgs)
 
         turn_tools = None if lean_ollama_app_mode else TOOL_SPECS
         turn_max_steps = 1 if lean_ollama_app_mode else max_steps
 
         bus.publish("start", {"task_id": task_id, "space_id": space_id})
+        if initial_resume_step is not None:
+            steps_log.append(initial_resume_step)
+            bus.publish("tool_end", initial_resume_step)
+            _update_task_steps(task_id, steps_log, 0, user_id=effective_uid)
         bus.publish("progress_updated", build_progress_snapshot())
 
         for step_idx in range(1, turn_max_steps + 1):
@@ -1014,7 +1249,7 @@ async def _run_agent_task_scoped(
         try:
             from app.services.memory_engine import index_message_row
 
-            if user_msg_id and user_prompt_text:
+            if not resume_context and user_msg_id and user_prompt_text:
                 index_message_row(
                     msg_id=user_msg_id,
                     role="user",
@@ -1132,3 +1367,33 @@ def spawn_agent_task(*, user_id: str | None = None, **kwargs) -> asyncio.Task:
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
     return task
+
+
+def spawn_approval_resume_task(
+    *,
+    task_id: str,
+    space_id: str | None,
+    user_msg_id: str,
+    provider_id: str | None = None,
+    user_id: str | None = None,
+    resume_context: dict[str, Any],
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> asyncio.Task:
+    eff_transport = transport if transport is not None else _RESUME_TRANSPORT_OVERRIDE
+    return spawn_agent_task(
+        task_id=task_id,
+        space_id=space_id,
+        user_msg_id=user_msg_id,
+        provider_id=provider_id,
+        user_id=user_id,
+        resume_context=resume_context,
+        transport=eff_transport,
+    )
+
+
+async def cancel_background_tasks() -> None:
+    pending = [t for t in list(_BG_TASKS) if not t.done()]
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)

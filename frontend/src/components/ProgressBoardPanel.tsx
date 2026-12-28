@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Archive,
   Check,
@@ -12,7 +12,12 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { formatAgo, formatDuration } from "../lib/format";
+import {
+  elapsedSecondsBetween,
+  formatAgo,
+  formatDuration,
+  formatElapsedSec,
+} from "../lib/format";
 import type { ProgressSnapshot, ProgressStepStatus } from "../lib/types";
 import { SegmentedControl } from "./SegmentedControl";
 
@@ -24,12 +29,12 @@ interface Props {
   onClearResolved: () => Promise<void>;
 }
 
-const RUNTIME_STATUS: Record<string, { label: string; dot: string }> = {
-  running: { label: "运行中", dot: "is-live" },
-  waiting_approval: { label: "待审批", dot: "is-warn" },
-  succeeded: { label: "已完成", dot: "is-ok" },
-  failed: { label: "失败", dot: "is-danger" },
-  cancelled: { label: "已取消", dot: "" },
+const RUNTIME_STATUS: Record<string, { label: string; dot: string; textCls: string }> = {
+  running: { label: "运行中", dot: "is-live", textCls: "text-ok" },
+  waiting_approval: { label: "待审批", dot: "is-warn-live", textCls: "text-warn" },
+  succeeded: { label: "已完成", dot: "is-ok", textCls: "text-ok" },
+  failed: { label: "失败", dot: "is-danger", textCls: "text-danger" },
+  cancelled: { label: "已取消", dot: "", textCls: "text-subtle" },
 };
 
 function StepMark({ status }: { status: ProgressStepStatus }) {
@@ -83,6 +88,16 @@ export function ProgressBoardPanel({
   const active = progress?.active_task || null;
   const runtimeTasks = progress?.runtime_tasks || [];
   const latestRuntime = runtimeTasks[0] || null;
+  const isLatestRuntimeLive =
+    latestRuntime?.status === "running" || latestRuntime?.status === "waiting_approval";
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isLatestRuntimeLive) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isLatestRuntimeLive]);
   const metrics = progress?.metrics || {
     total: 0,
     done: 0,
@@ -231,14 +246,23 @@ export function ProgressBoardPanel({
               const st = RUNTIME_STATUS[latestRuntime.status] || {
                 label: latestRuntime.status,
                 dot: "",
+                textCls: "text-subtle",
               };
+              const elapsed = isLatestRuntimeLive
+                ? elapsedSecondsBetween(latestRuntime.created_at, null, nowMs)
+                : elapsedSecondsBetween(latestRuntime.created_at, latestRuntime.finished_at, nowMs);
               return (
                 <section className="space-y-2.5">
                   <div className="section-head">
                     <span className="name">当前任务</span>
-                    <span className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
+                    <span className={`inline-flex items-center gap-1.5 text-[12px] ${st.textCls}`}>
                       <span className={`dot ${st.dot}`} />
-                      {st.label}
+                      <span>{st.label}</span>
+                      {elapsed !== null && (isLatestRuntimeLive || latestRuntime.finished_at) && (
+                        <span className="num text-subtle">
+                          · {formatElapsedSec(elapsed)}
+                        </span>
+                      )}
                     </span>
                   </div>
                   <div className="truncate text-[13px] font-medium text-ink">

@@ -1,8 +1,14 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Play, Plus, Shield } from "lucide-react";
+import { ChevronDown, ChevronRight, Loader2, Play, Plus, Shield } from "lucide-react";
 import { api } from "../lib/api";
 import { describeCron } from "../lib/cronSchedule";
-import { formatAgo, formatTokens, formatWhen } from "../lib/format";
+import {
+  elapsedSecondsBetween,
+  formatAgo,
+  formatElapsedSec,
+  formatTokens,
+  formatWhen,
+} from "../lib/format";
 import {
   clampJobMaxTokens,
   JOB_NAME_MAX,
@@ -14,7 +20,12 @@ import {
   validateJobInput,
   type JobFieldErrors,
 } from "../lib/jobValidation";
-import type { ActivityResponse, ApprovalItem, SpaceItem } from "../lib/types";
+import type {
+  ActivityResponse,
+  ApprovalItem,
+  ApprovalResolveResult,
+  SpaceItem,
+} from "../lib/types";
 import { SchedulePicker } from "./SchedulePicker";
 import { SegmentedControl } from "./SegmentedControl";
 
@@ -181,12 +192,21 @@ const TOOL_LABEL: Record<string, string> = {
   progress_update_step: "更新进度",
 };
 
-const TASK_STATUS: Record<string, { label: string; cls: string }> = {
-  running: { label: "运行中", cls: "is-live" },
-  waiting_approval: { label: "待审批", cls: "is-warn" },
-  succeeded: { label: "成功", cls: "is-ok" },
-  failed: { label: "失败", cls: "is-danger" },
-  cancelled: { label: "已取消", cls: "" },
+const TASK_STATUS: Record<string, { label: string; cls: string; textCls: string }> = {
+  running: { label: "运行中", cls: "is-live", textCls: "text-ok" },
+  waiting_approval: { label: "待审批", cls: "is-warn-live", textCls: "text-warn" },
+  succeeded: { label: "已完成", cls: "is-ok", textCls: "text-ok" },
+  failed: { label: "失败", cls: "is-danger", textCls: "text-danger" },
+  cancelled: { label: "已取消", cls: "", textCls: "text-subtle" },
+};
+
+const APPROVAL_STATUS_META: Record<
+  "approved" | "rejected" | "expired",
+  { label: string; dotCls: string; textCls: string }
+> = {
+  approved: { label: "已批准", dotCls: "is-ok", textCls: "text-ok" },
+  rejected: { label: "已拒绝", dotCls: "is-danger", textCls: "text-danger" },
+  expired: { label: "已过期", dotCls: "", textCls: "text-subtle" },
 };
 
 const REMINDER_STATUS: Record<string, { label: string; cls: string }> = {
@@ -264,7 +284,10 @@ interface Props {
   activity: ActivityResponse | null;
   spaces: SpaceItem[];
   onRefresh: () => Promise<void>;
-  onResolveApproval: (id: string, decision: "approve" | "reject") => Promise<void>;
+  onResolveApproval: (
+    id: string,
+    decision: "approve" | "reject"
+  ) => Promise<ApprovalResolveResult>;
   onCreateReminder: (payload: {
     title: string;
     detail?: string;
@@ -303,8 +326,12 @@ export function ActivityHub({
   const [remCronError, setRemCronError] = useState<string | null>(null);
   const [spaceId, setSpaceId] = useState("");
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyDecisions, setBusyDecisions] = useState<Record<string, "approve" | "reject">>({});
+  const [resolvedMap, setResolvedMap] = useState<Record<string, ApprovalResolveResult>>({});
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
+  const inFlightApprovalsRef = useRef<Set<string>>(new Set());
   const [logLimit, setLogLimit] = useState(LOG_PAGE);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [showNewJob, setShowNewJob] = useState(false);
   const [jobName, setJobName] = useState("");
@@ -318,10 +345,25 @@ export function ActivityHub({
   const [jobErrors, setJobErrors] = useState<JobFieldErrors>({});
   const [jobFormError, setJobFormError] = useState<string | null>(null);
 
-  const pendingApprovals = (activity?.approvals || []).filter((a) => a.status === "pending");
+  const allApprovals = activity?.approvals || [];
+  const pendingApprovals = allApprovals.filter((a) => a.status === "pending");
+  const visibleApprovals = allApprovals.filter(
+    (a) => a.status === "pending" || Boolean(resolvedMap[a.id])
+  );
   const tasks = activity?.tasks || [];
+  const activeTasks = tasks.filter(
+    (t) => t.status === "running" || t.status === "waiting_approval"
+  );
+  const hasActiveTasks = activeTasks.length > 0;
   const reminders = activity?.reminders || [];
   const scheduledJobs = activity?.scheduled_jobs || [];
+
+  useEffect(() => {
+    if (!hasActiveTasks) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveTasks]);
 
   const submitJob = async (e: FormEvent) => {
     e.preventDefault();
@@ -409,11 +451,30 @@ export function ActivityHub({
   };
 
   const resolve = async (id: string, decision: "approve" | "reject") => {
-    setBusyId(id);
+    if (inFlightApprovalsRef.current.has(id)) return;
+    inFlightApprovalsRef.current.add(id);
+    setBusyDecisions((prev) => ({ ...prev, [id]: decision }));
+    setApprovalErrors((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     try {
-      await onResolveApproval(id, decision);
+      const outcome = await onResolveApproval(id, decision);
+      setResolvedMap((prev) => ({ ...prev, [id]: outcome }));
+    } catch (err) {
+      setApprovalErrors((prev) => ({
+        ...prev,
+        [id]: err instanceof Error && err.message ? err.message : "操作失败，请稍后重试",
+      }));
     } finally {
-      setBusyId(null);
+      inFlightApprovalsRef.current.delete(id);
+      setBusyDecisions((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     }
   };
 
@@ -675,7 +736,9 @@ export function ActivityHub({
             className="inline-flex items-center gap-1.5"
           >
             待办
-            {pendingApprovals.length > 0 && <span className="badge-new">{pendingApprovals.length}</span>}
+            {pendingApprovals.length > 0 && (
+              <span className="badge-alert">{pendingApprovals.length}</span>
+            )}
           </button>
           <button
             type="button"
@@ -690,8 +753,17 @@ export function ActivityHub({
             role="tab"
             aria-selected={view === "log"}
             onClick={() => setView("log")}
+            className="inline-flex items-center gap-1.5"
           >
+            {hasActiveTasks && (
+              <span
+                className={`dot ${
+                  activeTasks.some((t) => t.status === "running") ? "is-live" : "is-warn-live"
+                }`}
+              />
+            )}
             后台记录
+            {hasActiveTasks && <span className="num text-[11px] opacity-75">{activeTasks.length}</span>}
           </button>
         </SegmentedControl>
 
@@ -706,16 +778,83 @@ export function ActivityHub({
         {/* ===== 待办 ===== */}
         {!loading && view === "todo" && (
           <div className="space-y-6">
-            {pendingApprovals.length > 0 && (
+            {hasActiveTasks && (
+              <section className="anim-rise space-y-2">
+                <div className="section-head">
+                  <span className="name">
+                    进行中的任务
+                    <span className="count">{activeTasks.length}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setView("log")}
+                    className="btn-ghost !px-2"
+                  >
+                    查看全部
+                  </button>
+                </div>
+                <div>
+                  {activeTasks.map((t) => {
+                    const st = TASK_STATUS[t.status] || {
+                      label: t.status,
+                      cls: "",
+                      textCls: "text-subtle",
+                    };
+                    const firstLine = (t.title || "").split("\n")[0].trim() || "（无标题）";
+                    const elapsed = elapsedSecondsBetween(t.created_at, null, nowMs);
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          setExpandedTaskId(t.id);
+                          setView("log");
+                        }}
+                        className="list-row is-interactive"
+                      >
+                        <span className={`dot ${st.cls}`} title={st.label} aria-label={st.label} />
+                        <span className="min-w-0 flex-1 text-[14px] text-ink truncate">
+                          {firstLine}
+                        </span>
+                        <span className={`text-[12px] font-medium shrink-0 ${st.textCls}`}>
+                          {st.label}
+                        </span>
+                        {elapsed !== null && (
+                          <span className="num text-[12px] text-subtle shrink-0">
+                            {t.status === "waiting_approval" ? "已等待" : "已运行"}{" "}
+                            {formatElapsedSec(elapsed)}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {visibleApprovals.length > 0 && (
               <section className="anim-rise border-l-2 border-ink pl-4 space-y-3">
                 <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
                   <Shield className="w-4 h-4" />
                   <span>待你审批</span>
-                  <span className="text-[12px] font-normal text-subtle">{pendingApprovals.length}</span>
+                  {pendingApprovals.length > 0 && (
+                    <span className="text-[12px] font-normal text-subtle">
+                      {pendingApprovals.length}
+                    </span>
+                  )}
                 </div>
                 <div className="divide-y divide-line">
-                  {pendingApprovals.map((apr) => {
+                  {visibleApprovals.map((apr) => {
                     const actionLabel = APPROVAL_ACTION_LABEL[apr.action_type] || apr.action_type;
+                    const busyDecision = busyDecisions[apr.id];
+                    const busy = Boolean(busyDecision);
+                    const localOutcome = resolvedMap[apr.id];
+                    const resolvedStatus =
+                      apr.status !== "pending" ? apr.status : localOutcome?.status;
+                    const statusMeta = resolvedStatus
+                      ? APPROVAL_STATUS_META[resolvedStatus]
+                      : null;
+                    const errMsg = approvalErrors[apr.id];
                     return (
                       <div key={apr.id} className="py-3 first:pt-0 last:pb-0 space-y-2">
                         <div className="text-[14px] font-semibold text-ink">{apr.risk_reason}</div>
@@ -724,23 +863,58 @@ export function ActivityHub({
                           <span>{formatAgo(apr.created_at)}</span>
                         </div>
                         {formatApprovalPayload(apr)}
-                        <div className="flex justify-end gap-2">
-                          <button
-                            type="button"
-                            disabled={busyId === apr.id}
-                            onClick={() => resolve(apr.id, "reject")}
-                            className="btn-small"
-                          >
-                            拒绝
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyId === apr.id}
-                            onClick={() => resolve(apr.id, "approve")}
-                            className="btn-small-dark"
-                          >
-                            允许
-                          </button>
+                        {errMsg && (
+                          <div role="alert" className="text-[12px] text-danger">
+                            {errMsg}
+                          </div>
+                        )}
+                        <div className="flex items-center justify-end gap-2">
+                          {statusMeta ? (
+                            <span
+                              className={`inline-flex items-center gap-1.5 text-[12.5px] font-medium ${statusMeta.textCls}`}
+                            >
+                              <span className={`dot ${statusMeta.dotCls}`} />
+                              <span>{statusMeta.label}</span>
+                              {localOutcome?.alreadyResolved && (
+                                <span className="text-[11.5px] font-normal text-subtle">
+                                  （已同步最新状态）
+                                </span>
+                              )}
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void resolve(apr.id, "reject")}
+                                className="btn-small"
+                              >
+                                {busyDecision === "reject" ? (
+                                  <>
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                    <span>处理中…</span>
+                                  </>
+                                ) : (
+                                  "拒绝"
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void resolve(apr.id, "approve")}
+                                className="btn-small-dark"
+                              >
+                                {busyDecision === "approve" ? (
+                                  <>
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                    <span>处理中…</span>
+                                  </>
+                                ) : (
+                                  "允许"
+                                )}
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     );
@@ -967,8 +1141,16 @@ export function ActivityHub({
               <div>
                 {tasks.slice(0, logLimit).map((t) => {
                   const expanded = expandedTaskId === t.id;
-                  const st = TASK_STATUS[t.status] || { label: t.status, cls: "" };
+                  const st = TASK_STATUS[t.status] || {
+                    label: t.status,
+                    cls: "",
+                    textCls: "text-subtle",
+                  };
                   const firstLine = (t.title || "").split("\n")[0].trim() || "（无标题）";
+                  const isLive = t.status === "running" || t.status === "waiting_approval";
+                  const elapsed = isLive
+                    ? elapsedSecondsBetween(t.created_at, null, nowMs)
+                    : elapsedSecondsBetween(t.created_at, t.finished_at, nowMs);
                   return (
                     <div key={t.id} className="border-b border-line">
                       <button
@@ -980,7 +1162,21 @@ export function ActivityHub({
                         <span className={`dot ${st.cls}`} title={st.label} aria-label={st.label} />
                         <span className="min-w-0 flex-1 text-[14px] text-ink truncate">{firstLine}</span>
                         {t.kind === "scheduled_job" && <span className="chip">定时</span>}
-                        <span className="text-[12px] text-subtle shrink-0">{formatAgo(t.created_at)}</span>
+                        <span className={`text-[12px] font-medium shrink-0 ${st.textCls}`}>
+                          {st.label}
+                        </span>
+                        {isLive && elapsed !== null ? (
+                          <span className="num text-[12px] text-muted shrink-0">
+                            {t.status === "waiting_approval" ? "等待" : "已运行"}{" "}
+                            {formatElapsedSec(elapsed)}
+                          </span>
+                        ) : (
+                          <span className="text-[12px] text-subtle shrink-0">
+                            {t.finished_at && elapsed !== null
+                              ? `${formatElapsedSec(elapsed)} · ${formatAgo(t.created_at)}`
+                              : formatAgo(t.created_at)}
+                          </span>
+                        )}
                         {expanded ? (
                           <ChevronDown className="w-4 h-4 text-muted shrink-0" />
                         ) : (
@@ -989,9 +1185,15 @@ export function ActivityHub({
                       </button>
                       {expanded && (
                         <div className="anim-fade pb-3 pl-5 space-y-1.5">
-                          <div className="text-[12px] text-subtle">
-                            {st.label} · {t.steps.length} 步
-                            {t.token_total > 0 ? ` · 消耗 ${formatTokens(t.token_total)} Token` : ""}
+                          <div className="text-[12px] text-subtle flex flex-wrap items-center gap-x-1.5">
+                            <span className={`font-medium ${st.textCls}`}>{st.label}</span>
+                            {isLive && elapsed !== null && (
+                              <span className="num">· 已运行 {formatElapsedSec(elapsed)}</span>
+                            )}
+                            <span>· {t.steps.length} 步</span>
+                            {t.token_total > 0 && (
+                              <span>· 消耗 {formatTokens(t.token_total)} Token</span>
+                            )}
                           </div>
                           {t.error_text && (
                             <div className="text-[13px] text-ink bg-oat border border-line px-3 py-1.5 rounded-[8px]">

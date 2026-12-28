@@ -8,8 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from app import config
 from app.db.database import get_conn, new_id
 from app.models.schemas import ApprovalResolveRequest
-from app.services import pc_bridge, sandbox_runner
+from app.services import agent_runner, pc_bridge, sandbox_runner
 from app.services.artifacts_store import delete_artifact_hard
+from app.services.llm_router import ProviderNotConfiguredError, QuotaExceededError, check_user_quota, load_provider
 from app.services.security import decrypt_secret, require_auth
 from app.services.tools import _validate_http_url, scrub_sensitive_data, scrub_sensitive_text
 from app.services.vault import get_vault_credential_masked
@@ -53,11 +54,17 @@ async def _execute_approved_action(
         language = str(payload.get("language") or "python")
         timeout_sec = int(payload.get("timeout_sec") or 20)
         task_id = payload.get("task_id") or apr.get("task_id")
+        owner_uid = apr.get("user_id") or config.get_current_user_id()
+        target_space = apr.get("space_id") or payload.get("space_id") or None
+        if target_space == "main":
+            target_space = None
         sbx_res = await sandbox_runner.run_cloud_sandbox(
             code=code,
             language=language,
             timeout_sec=timeout_sec,
             task_id=task_id,
+            user_id=owner_uid,
+            space_id=target_space,
         )
         exec_result = {"executed": True, "action_type": "run_cloud_sandbox", **sbx_res}
         status_label = "成功" if sbx_res.get("ok") else ("超时" if sbx_res.get("timed_out") else "失败")
@@ -270,6 +277,29 @@ def _serialize_approval_row(row: Any) -> dict[str, Any]:
     return item
 
 
+@router.get("/activity/badge")
+async def get_activity_badge(user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
+    with get_conn() as conn:
+        pending_approvals = conn.execute(
+            "SELECT COUNT(*) AS c FROM approvals WHERE user_id = ? AND status = 'pending'",
+            (uid,),
+        ).fetchone()["c"]
+        running_tasks = conn.execute(
+            "SELECT COUNT(*) AS c FROM tasks WHERE user_id = ? AND status = 'running'",
+            (uid,),
+        ).fetchone()["c"]
+        waiting_approval_tasks = conn.execute(
+            "SELECT COUNT(*) AS c FROM tasks WHERE user_id = ? AND status = 'waiting_approval'",
+            (uid,),
+        ).fetchone()["c"]
+    return {
+        "pending_approvals": int(pending_approvals),
+        "running_tasks": int(running_tasks),
+        "waiting_approval_tasks": int(waiting_approval_tasks),
+    }
+
+
 @router.get("/activity")
 async def get_activity(user: dict = Depends(require_auth)) -> dict:
     uid = user["user_id"]
@@ -358,6 +388,25 @@ async def resolve_approval(
     if target_space_id == "main":
         target_space_id = None
 
+    resumed_task_id: str | None = None
+    resume_skipped_reason: str | None = None
+    resume_source_msg_id = str(payload.get("source_msg_id") or "").strip()
+    resume_provider_id = (str(payload.get("provider_id") or "").strip()) or None
+    prev_resume_depth = int(payload.get("resume_depth") or 0)
+    should_check_resume = (
+        body.decision == "approve"
+        and bool(body.auto_resume)
+        and apr["action_type"] in agent_runner.AUTO_RESUME_ACTION_TYPES
+    )
+    if should_check_resume and prev_resume_depth >= agent_runner.MAX_APPROVAL_RESUME_DEPTH:
+        resume_skipped_reason = "max_resume_depth_reached"
+        summary_text = (
+            f"{summary_text}\n\n"
+            f"⚠️ 已达到审批自动续跑次数上限（{agent_runner.MAX_APPROVAL_RESUME_DEPTH} 次），"
+            "已停止自动重试；请检查执行结果后在对话中告知下一步。"
+        )
+        should_check_resume = False
+
     with get_conn() as conn:
         if target_space_id:
             owns_space = conn.execute(
@@ -386,10 +435,87 @@ async def resolve_approval(
                 "UPDATE tasks SET status = 'succeeded', finished_at = ? WHERE id = ? AND user_id = ? AND status = 'waiting_approval'",
                 (now, apr["task_id"], uid),
             )
+            if should_check_resume:
+                provider_ready = False
+                try:
+                    resolved_provider = load_provider(resume_provider_id, user_id=uid)
+                    if resolved_provider and resolved_provider.get("is_shared"):
+                        check_user_quota(user_id=uid)
+                    provider_ready = True
+                except ProviderNotConfiguredError:
+                    resume_skipped_reason = "provider_not_configured"
+                except QuotaExceededError:
+                    resume_skipped_reason = "quota_exceeded"
+                except Exception:
+                    resume_skipped_reason = "provider_unavailable"
+
+                if provider_ready:
+                    if not resume_source_msg_id:
+                        orig_user_row = conn.execute(
+                            """
+                            SELECT id FROM messages
+                            WHERE task_id = ? AND user_id = ? AND role = 'user'
+                            ORDER BY created_at DESC LIMIT 1
+                            """,
+                            (apr["task_id"], uid),
+                        ).fetchone()
+                        if not orig_user_row:
+                            if target_space_id is None:
+                                orig_user_row = conn.execute(
+                                    """
+                                    SELECT id FROM messages
+                                    WHERE space_id IS NULL AND user_id = ? AND role = 'user'
+                                    ORDER BY created_at DESC LIMIT 1
+                                    """,
+                                    (uid,),
+                                ).fetchone()
+                            else:
+                                orig_user_row = conn.execute(
+                                    """
+                                    SELECT id FROM messages
+                                    WHERE space_id = ? AND user_id = ? AND role = 'user'
+                                    ORDER BY created_at DESC LIMIT 1
+                                    """,
+                                    (target_space_id, uid),
+                                ).fetchone()
+                        if orig_user_row:
+                            resume_source_msg_id = str(orig_user_row["id"])
+
+                    orig_task_row = conn.execute(
+                        "SELECT title FROM tasks WHERE id = ? AND user_id = ?",
+                        (apr["task_id"], uid),
+                    ).fetchone()
+                    raw_title = str((orig_task_row["title"] if orig_task_row else "") or apr.get("risk_reason") or "审批续跑").strip()
+                    clean_title = raw_title[3:].strip() if raw_title.startswith("续跑：") else raw_title
+                    resumed_task_id = new_id("tsk")
+                    conn.execute(
+                        """
+                        INSERT INTO tasks (id, user_id, space_id, title, kind, status, steps_json, created_at)
+                        VALUES (?, ?, ?, ?, 'chat_agent', 'running', '[]', ?)
+                        """,
+                        (resumed_task_id, uid, target_space_id, f"续跑：{clean_title[:52]}", now),
+                    )
+
         updated = conn.execute(
             "SELECT * FROM approvals WHERE id = ? AND user_id = ?",
             (approval_id, uid),
         ).fetchone()
+
+    if resumed_task_id:
+        agent_runner.spawn_approval_resume_task(
+            task_id=resumed_task_id,
+            space_id=target_space_id,
+            user_msg_id=resume_source_msg_id,
+            provider_id=resume_provider_id,
+            user_id=uid,
+            resume_context={
+                "approval_id": approval_id,
+                "action_type": apr["action_type"],
+                "payload": updated_payload,
+                "execution_result": exec_result,
+                "resume_depth": prev_resume_depth + 1,
+            },
+        )
 
     approval_out = {k: v for k, v in dict(updated).items() if k != "payload_json"}
     approval_out["payload"] = updated_payload
@@ -398,4 +524,6 @@ async def resolve_approval(
         "ok": True,
         "approval": approval_out,
         "result": exec_result,
+        "resumed_task_id": resumed_task_id,
+        "resume_skipped_reason": resume_skipped_reason,
     }

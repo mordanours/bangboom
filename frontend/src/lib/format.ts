@@ -66,3 +66,27 @@ export function formatDuration(sec: number): string {
   const r = s % 60;
   return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
 }
+
+/** 12 -> 12s ; 75 -> 1分15秒 ; 3700 -> 1小时1分 */
+export function formatElapsedSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return `${m}分${pad(r)}秒`;
+  const h = Math.floor(m / 60);
+  return `${h}小时${m % 60}分`;
+}
+
+/** Compute elapsed seconds between ISO start timestamp and optional ISO end timestamp (or nowMs). */
+export function elapsedSecondsBetween(
+  startIso: string | null | undefined,
+  endIso?: string | null,
+  nowMs: number = Date.now()
+): number | null {
+  const start = parse(startIso);
+  if (!start) return null;
+  const end = endIso ? parse(endIso) : null;
+  const endMs = end ? end.getTime() : nowMs;
+  return Math.max(0, Math.floor((endMs - start.getTime()) / 1000));
+}

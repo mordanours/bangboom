@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app import config
 from app.db.database import get_conn, init_db
 from app.routers import activity, artifacts, auth, bridge, chat, connectors, jobs, progress, reminders, settings, spaces, vault
+from app.services import agent_runner
 from app.services.scheduler import scheduler_loop
 
 
@@ -42,6 +43,7 @@ async def lifespan(_app: FastAPI):
             await sched_task
         except asyncio.CancelledError:
             pass
+        await agent_runner.cancel_background_tasks()
 
 
 app = FastAPI(

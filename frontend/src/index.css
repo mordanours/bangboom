@@ -632,6 +632,22 @@ select:focus-visible {
   line-height: 1;
 }
 
+.badge-alert {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--color-danger);
+  color: var(--color-canvas);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
 .chip {
   display: inline-flex;
   align-items: center;
@@ -675,6 +691,10 @@ select:focus-visible {
   background: var(--color-ok);
   animation: pulse-dot 1.8s ease-in-out infinite;
 }
+.dot.is-warn-live {
+  background: var(--color-warn);
+  animation: pulse-dot-warn 1.8s ease-in-out infinite;
+}
 @keyframes pulse-dot {
   0%,
   100% {
@@ -682,6 +702,15 @@ select:focus-visible {
   }
   50% {
     box-shadow: 0 0 0 4px rgb(74 124 89 / 0);
+  }
+}
+@keyframes pulse-dot-warn {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgb(168 116 26 / 0.48);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgb(168 116 26 / 0);
   }
 }
 

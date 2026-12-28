@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -11,12 +12,24 @@ from pathlib import Path
 from typing import Any
 
 from app import config
-from app.db.database import new_id
+from app.db.database import get_conn, new_id
+from app.services.artifacts_store import UnsafePathError, resolve_safe_path, sanitize_filename
 
 _DEFAULT_TIMEOUT_SEC = 20
 _MAX_TIMEOUT_SEC = 30
 _MAX_OUTPUT_CHARS = 8000
 _MAX_CODE_CHARS = 100_000
+_MAX_STAGED_FILES = 50
+_MAX_SINGLE_STAGED_BYTES = 50 * 1024 * 1024
+_MAX_TOTAL_STAGED_BYTES = 100 * 1024 * 1024
+
+_ART_ID_SAFE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_EXT_SAFE_RE = re.compile(r"^\.[a-zA-Z0-9]{1,16}$")
+_ROOT_SCAN_PATTERNS = (
+    re.compile(r"""glob\.(?:i?glob)\(\s*[rRuUbBfF]*['"]/\*\*"""),
+    re.compile(r"""os\.walk\(\s*[rRuUbBfF]*['"]/['"]\s*[\),]"""),
+    re.compile(r"""Path\(\s*[rRuUbBfF]*['"]/['"]\s*\)\s*\.\s*rglob\("""),
+)
 
 _SENSITIVE_ENV_EXACT = {
     "JWT_SECRET",
@@ -147,11 +160,209 @@ def check_playwright_available() -> bool:
     return bool(get_playwright_status().get("available"))
 
 
+def _detect_root_scan(code: str) -> bool:
+    """Detect unmistakable full-disk root scans that always time out in the sandbox."""
+    return any(pat.search(code) for pat in _ROOT_SCAN_PATTERNS)
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove work_dir even when staged ./files/ entries are chmod read-only."""
+    if not path.exists():
+        return
+    if os.name == "posix":
+        for root, dirs, files in os.walk(path, topdown=True):
+            try:
+                os.chmod(root, 0o700)
+            except OSError:
+                pass
+            for d in dirs:
+                try:
+                    os.chmod(os.path.join(root, d), 0o700)
+                except OSError:
+                    pass
+            for f in files:
+                try:
+                    os.chmod(os.path.join(root, f), 0o600)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _stage_user_artifacts(
+    work_dir: Path,
+    *,
+    user_id: str | None = None,
+    space_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Copy the current user's own artifacts read-only into work_dir/files/ with manifest.json.
+
+    Strict security invariants:
+    - Only queries rows with `user_id = uid` (never touches another tenant's files).
+    - Every source file is resolved via `resolve_safe_path` and symlink-rejected.
+    - Every destination file is copied (never hardlinked/symlinked to data/files/) and chmod 0o444.
+    - Directories are chmod 0o555 on POSIX so non-root sandbox scripts cannot mutate `./files/`.
+    """
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    norm_space = (space_id or "").strip() or None
+    if norm_space == "main":
+        norm_space = None
+
+    work_resolved = work_dir.resolve()
+    files_dir = (work_resolved / "files").resolve()
+    files_dir.relative_to(work_resolved)
+    files_dir.mkdir(parents=True, exist_ok=True)
+    by_id_dir = (files_dir / "by_id").resolve()
+    by_id_dir.relative_to(files_dir)
+    by_id_dir.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, Any]] = []
+    try:
+        with get_conn() as conn:
+            if norm_space:
+                fetched = conn.execute(
+                    """
+                    SELECT id, space_id, title, rel_path, mime_type, size_bytes
+                    FROM artifacts
+                    WHERE user_id = ?
+                    ORDER BY CASE
+                        WHEN space_id = ? THEN 0
+                        WHEN space_id IS NULL THEN 1
+                        ELSE 2
+                    END, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (uid, norm_space, _MAX_STAGED_FILES),
+                ).fetchall()
+            else:
+                fetched = conn.execute(
+                    """
+                    SELECT id, space_id, title, rel_path, mime_type, size_bytes
+                    FROM artifacts
+                    WHERE user_id = ?
+                    ORDER BY CASE WHEN space_id IS NULL THEN 0 ELSE 1 END, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (uid, _MAX_STAGED_FILES),
+                ).fetchall()
+            rows = [dict(r) for r in fetched]
+    except Exception:
+        rows = []
+
+    user_files_root = config.get_user_paths(uid)["files_dir"].resolve()
+    manifest: list[dict[str, Any]] = []
+    used_names: set[str] = {"manifest.json", "by_id"}
+    total_bytes = 0
+
+    for rec in rows:
+        art_id = str(rec.get("id") or "").strip()
+        rel_path = str(rec.get("rel_path") or "").strip()
+        if not art_id or not _ART_ID_SAFE_RE.fullmatch(art_id) or not rel_path:
+            continue
+        try:
+            src = resolve_safe_path(rel_path, user_id=uid)
+        except UnsafePathError:
+            continue
+
+        # Reject symlinks and verify resolved path remains strictly inside user_files_root.
+        raw_candidate = user_files_root / rel_path
+        if raw_candidate.is_symlink() or src.is_symlink():
+            continue
+        try:
+            src.resolve().relative_to(user_files_root)
+        except ValueError:
+            continue
+        if not src.exists() or not src.is_file():
+            continue
+
+        try:
+            st_size = src.stat().st_size
+        except OSError:
+            continue
+        if st_size > _MAX_SINGLE_STAGED_BYTES or total_bytes + st_size > _MAX_TOTAL_STAGED_BYTES:
+            continue
+
+        raw_name = Path(rel_path.replace("\\", "/")).name
+        safe_name = sanitize_filename(raw_name, default_ext="")
+        if not safe_name or safe_name in {".", ".."}:
+            safe_name = art_id
+        stem = Path(safe_name).stem
+        suffix = Path(safe_name).suffix
+        candidate_name = safe_name
+        if candidate_name.lower() in used_names:
+            candidate_name = f"{stem[:80]}_{art_id[:12]}{suffix}"
+        counter = 1
+        while candidate_name.lower() in used_names:
+            candidate_name = f"{stem[:72]}_{art_id[:12]}_{counter}{suffix}"
+            counter += 1
+
+        dst = (files_dir / candidate_name).resolve()
+        try:
+            dst.relative_to(files_dir)
+        except ValueError:
+            continue
+
+        try:
+            shutil.copyfile(src, dst)
+            if os.name == "posix":
+                os.chmod(dst, 0o444)
+        except OSError:
+            continue
+
+        used_names.add(candidate_name.lower())
+        total_bytes += st_size
+
+        clean_ext = suffix.lower() if _EXT_SAFE_RE.fullmatch(suffix.lower()) else ""
+        id_filename = f"{art_id}{clean_ext}"
+        id_dst = (by_id_dir / id_filename).resolve()
+        id_rel_path: str | None = None
+        try:
+            id_dst.relative_to(by_id_dir)
+            if not id_dst.exists():
+                try:
+                    os.link(dst, id_dst)
+                except OSError:
+                    shutil.copyfile(dst, id_dst)
+                    if os.name == "posix":
+                        os.chmod(id_dst, 0o444)
+            id_rel_path = f"./files/by_id/{id_filename}"
+        except (ValueError, OSError):
+            id_rel_path = None
+
+        entry: dict[str, Any] = {
+            "artifact_id": art_id,
+            "title": str(rec.get("title") or "").strip(),
+            "filename": candidate_name,
+            "path": f"./files/{candidate_name}",
+            "mime_type": str(rec.get("mime_type") or ""),
+            "size_bytes": int(st_size),
+            "space_id": rec.get("space_id"),
+        }
+        if id_rel_path:
+            entry["id_path"] = id_rel_path
+        manifest.append(entry)
+
+    manifest_path = (files_dir / "manifest.json").resolve()
+    manifest_path.relative_to(files_dir)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    if os.name == "posix":
+        try:
+            os.chmod(manifest_path, 0o444)
+            os.chmod(by_id_dir, 0o555)
+            os.chmod(files_dir, 0o555)
+        except OSError:
+            pass
+    return manifest
+
+
 async def run_cloud_sandbox(
     code: str,
     language: str = "python",
     timeout_sec: int = _DEFAULT_TIMEOUT_SEC,
     task_id: str | None = None,
+    *,
+    user_id: str | None = None,
+    space_id: str | None = None,
+    mount_artifacts: bool = True,
 ) -> dict[str, Any]:
     """Execute Python code in an isolated directory under DATA_DIR/sandbox_tmp/<task_id>."""
     lang = (language or "python").strip().lower()
@@ -201,20 +412,47 @@ async def run_cloud_sandbox(
     sandbox_root = (config.DATA_DIR / "sandbox_tmp").resolve()
     sandbox_root.mkdir(parents=True, exist_ok=True)
     work_dir = (sandbox_root / run_id).resolve()
+    if work_dir.exists():
+        run_id = f"{run_id[:36]}_{new_id('r')[-8:]}"
+        work_dir = (sandbox_root / run_id).resolve()
     work_dir.relative_to(sandbox_root)
     work_dir.mkdir(parents=True, exist_ok=True)
-
-    script_path = work_dir / "main.py"
-    script_path.write_text(code, encoding="utf-8")
-    safe_env = _build_safe_env(work_dir)
 
     started = time.monotonic()
     timed_out = False
     exit_code = -1
     stdout_bytes = b""
     stderr_bytes = b""
+    mounted_files: list[dict[str, Any]] = []
 
     try:
+        if mount_artifacts:
+            mounted_files = _stage_user_artifacts(work_dir, user_id=user_id, space_id=space_id)
+
+        if _detect_root_scan(code):
+            return {
+                "ok": False,
+                "task_id": run_id,
+                "language": "python",
+                "exit_code": -2,
+                "stdout": "",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "timed_out": False,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "mounted_files": mounted_files[:30],
+                "error": (
+                    "安全与性能拦截：禁止全盘扫描根目录（如 glob('/**') / os.walk('/') / Path('/').rglob）。"
+                    "当前用户文档已只读挂载在 ./files/ 下（完整索引见 ./files/manifest.json），"
+                    "请直接读取 ./files/ 中的文件（或 ./files/by_id/<artifact_id><后缀>）。"
+                ),
+            }
+
+        script_path = work_dir / "main.py"
+        script_path.write_text(code, encoding="utf-8")
+        safe_env = _build_safe_env(work_dir)
+
         kwargs: dict[str, Any] = {
             "cwd": str(work_dir),
             "env": safe_env,
@@ -241,7 +479,7 @@ async def run_cloud_sandbox(
                 pass
             exit_code = -9
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        _rmtree_force(work_dir)
 
     duration_ms = int((time.monotonic() - started) * 1000)
     stdout_text, stdout_trunc = _truncate_output(stdout_bytes)
@@ -258,6 +496,7 @@ async def run_cloud_sandbox(
         "stderr_truncated": stderr_trunc,
         "timed_out": timed_out,
         "duration_ms": duration_ms,
+        "mounted_files": mounted_files[:30],
     }
     if timed_out:
         result["error"] = f"沙盒执行超时（限制 {timeout} 秒）"

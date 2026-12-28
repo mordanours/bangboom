@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -163,6 +164,7 @@ class ToolExecContext:
     attachments: list[dict[str, Any]] = field(default_factory=list)
     events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     space_dev_spec_injected: bool = False
+    resume_depth: int = 0
 
 
 TOOL_SPECS: list[ToolSpec] = [
@@ -410,11 +412,18 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="run_cloud_sandbox",
-        description="【L2 高危拦截】请求在云服务器隔离沙盒中执行 Python 代码（仅支持 python，上限 30s）。由 Mini Sentinel 强制挂起，必须等用户在手机上批准后才会执行。",
+        description=(
+            "【L2 高危拦截】请求在云服务器隔离沙盒中执行 Python 代码（仅支持 python，上限 30s）。"
+            "执行前会自动将当前用户/当前空间的云盘文档（artifacts）以只读方式挂载到 `./files/` 下，"
+            "并生成索引 `./files/manifest.json`（含 `artifact_id`、`title`、`filename`、`path`、`id_path`）与 `./files/by_id/<artifact_id><后缀>`。"
+            "读取上传的 `.docx`/`.xlsx`/`.pdf` 等文件时请直接从 `./files/` 读取（解析 `.docx` 可直接使用 Python 标准库 `zipfile` + `xml.etree.ElementTree` 读取 `word/document.xml`）；"
+            "**严禁全盘扫描**（禁止 `glob.glob('/**', recursive=True)`、`os.walk('/')`、`Path('/').rglob(...)` 等根目录扫描）。"
+            "由 Mini Sentinel 强制挂起，必须等用户在手机上批准后才会执行，执行完成后系统会自动回传输出继续当前任务。"
+        ),
         parameters={
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "要执行的 Python 代码"},
+                "code": {"type": "string", "description": "要执行的 Python 代码（读取用户文件请直接访问 ./files/ 或 ./files/manifest.json，禁止全盘 glob）"},
                 "language": {"type": "string", "default": "python", "description": "执行语言（当前仅支持 python）"},
                 "timeout_sec": {"type": "integer", "default": 20, "description": "超时秒数（1-30）"},
                 "reason": {"type": "string", "description": "执行目的与预期结果说明"},
@@ -638,7 +647,8 @@ TOOL_SPECS: list[ToolSpec] = [
 
 def _approval_dedup_fingerprint(action_type: str, payload: dict[str, Any]) -> str:
     """Build a canonical fingerprint for pending Sentinel L2 approvals (ignores randomized Fernet value_enc)."""
-    normalized = {k: v for k, v in (payload or {}).items() if k not in {"value_enc", "execution_result", "reason"}}
+    ignored = {"value_enc", "execution_result", "reason", "resume_depth", "provider_id", "source_msg_id", "task_id"}
+    normalized = {k: v for k, v in (payload or {}).items() if k not in ignored}
     if action_type == "pc_browser_act" and "value_enc" in (payload or {}):
         normalized["has_enc_value"] = True
     return json.dumps(normalized, ensure_ascii=False, sort_keys=True)
@@ -691,12 +701,19 @@ async def _create_l2_approval(
     uid = config.get_current_user_id()
     apr_id = new_id("apr")
     now = config.now_cst_iso()
+    enriched_payload = dict(payload)
+    if ctx.source_msg_id and not enriched_payload.get("source_msg_id"):
+        enriched_payload["source_msg_id"] = ctx.source_msg_id
+    if ctx.provider_id and not enriched_payload.get("provider_id"):
+        enriched_payload["provider_id"] = ctx.provider_id
+    if "resume_depth" not in enriched_payload:
+        enriched_payload["resume_depth"] = int(ctx.resume_depth or 0)
     with get_conn() as conn:
         dup_id = _find_pending_duplicate_approval(
             conn,
             action_type=action_type,
             space_id=space_id,
-            payload=payload,
+            payload=enriched_payload,
             user_id=uid,
         )
         if dup_id:
@@ -715,7 +732,7 @@ async def _create_l2_approval(
             INSERT INTO approvals (id, user_id, task_id, space_id, action_type, risk_reason, payload_json, status, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
-            (apr_id, uid, ctx.task_id, space_id, action_type, risk_reason, json.dumps(payload, ensure_ascii=False), now),
+            (apr_id, uid, ctx.task_id, space_id, action_type, risk_reason, json.dumps(enriched_payload, ensure_ascii=False), now),
         )
         conn.execute(
             "UPDATE tasks SET status = 'waiting_approval' WHERE id = ? AND user_id = ?",
@@ -796,7 +813,21 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
 
     if name == "read_artifact":
         art_id = str(args.get("artifact_id", "")).strip()
-        return read_artifact_text(art_id, max_chars=12000)
+        res = read_artifact_text(art_id, max_chars=12000)
+        if not res.get("is_text"):
+            rel_path = str(res.get("rel_path") or "")
+            fname = Path(rel_path.replace("\\", "/")).name
+            ext = Path(fname).suffix.lower()
+            res["filename"] = fname
+            res["sandbox_path"] = f"./files/{fname}" if fname else "./files/manifest.json"
+            res["sandbox_id_path"] = f"./files/by_id/{art_id}{ext}"
+            res["hint"] = (
+                "该文档为二进制/富文档格式，无法直接按纯文本读取。"
+                f"如需解析内容，请调用 run_cloud_sandbox，直接读取 `{res['sandbox_path']}` 或 `{res['sandbox_id_path']}`"
+                "（当前用户云盘文档已只读挂载在 `./files/`，完整索引见 `./files/manifest.json`；"
+                "解析 `.docx` 可直接使用 Python 标准库 `zipfile` + `xml.etree.ElementTree` 读取 `word/document.xml`，严禁全盘 glob 扫描）。"
+            )
+        return res
 
     if name == "save_artifact":
         target_space = args.get("space_id") or ctx.current_space_id

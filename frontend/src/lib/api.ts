@@ -1,5 +1,7 @@
 import type {
+  ActivityBadgeResponse,
   ActivityResponse,
+  ApprovalItem,
   ArtifactItem,
   AuthSessionResponse,
   AuthStatusResponse,
@@ -497,8 +499,15 @@ export const api = {
     request<{ ok: boolean }>(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   getActivity: () => request<ActivityResponse>("/api/activity"),
+  getActivityBadge: () => request<ActivityBadgeResponse>("/api/activity/badge"),
   resolveApproval: (id: string, decision: "approve" | "reject") =>
-    request<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(id)}/resolve`, {
+    request<{
+      ok: boolean;
+      approval?: ApprovalItem;
+      result?: Record<string, unknown>;
+      resumed_task_id?: string | null;
+      resume_skipped_reason?: string | null;
+    }>(`/api/approvals/${encodeURIComponent(id)}/resolve`, {
       method: "POST",
       body: JSON.stringify({ decision }),
     }),
@@ -641,7 +650,8 @@ export const api = {
 export async function subscribeTaskStream(
   taskId: string,
   onEvent: (event: string, data: Record<string, unknown>) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { onActivity?: () => void }
 ): Promise<void> {
   const token = getToken();
   const resp = await fetch(`${BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/stream`, {
@@ -659,32 +669,42 @@ export async function subscribeTaskStream(
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
 
+  const dispatchChunk = (chunk: string) => {
+    const lines = chunk.split("\n");
+    let event = "message";
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith(":") || !line.trim()) continue;
+      if (line.startsWith("event:")) {
+        event = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (!dataLines.length) return;
+    try {
+      const parsed = JSON.parse(dataLines.join("\n"));
+      onEvent(event, parsed);
+    } catch {
+      // skip malformed SSE chunk
+    }
+  };
+
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
+    options?.onActivity?.();
     buffer += decoder.decode(value, { stream: true });
     const chunks = buffer.split("\n\n");
     buffer = chunks.pop() || "";
 
     for (const chunk of chunks) {
-      const lines = chunk.split("\n");
-      let event = "message";
-      const dataLines: string[] = [];
-      for (const line of lines) {
-        if (line.startsWith(":") || !line.trim()) continue;
-        if (line.startsWith("event:")) {
-          event = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trim());
-        }
-      }
-      if (!dataLines.length) continue;
-      try {
-        const parsed = JSON.parse(dataLines.join("\n"));
-        onEvent(event, parsed);
-      } catch {
-        // skip malformed SSE chunk
-      }
+      dispatchChunk(chunk);
     }
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    dispatchChunk(buffer);
   }
 }
