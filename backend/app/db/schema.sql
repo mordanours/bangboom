@@ -8,17 +8,18 @@ CREATE TABLE IF NOT EXISTS system_settings (
 );
 
 CREATE TABLE IF NOT EXISTS llm_providers (
-    id            TEXT PRIMARY KEY,
-    name          TEXT NOT NULL,
-    protocol      TEXT NOT NULL CHECK(protocol IN ('openai', 'anthropic', 'ollama')),
-    base_url      TEXT NOT NULL,
-    api_key_enc   TEXT NOT NULL DEFAULT '',
-    fast_model    TEXT NOT NULL,
-    strong_model  TEXT NOT NULL,
-    is_default    INTEGER NOT NULL DEFAULT 0,
-    enabled       INTEGER NOT NULL DEFAULT 1,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    protocol        TEXT NOT NULL CHECK(protocol IN ('openai', 'anthropic', 'ollama')),
+    base_url        TEXT NOT NULL,
+    api_key_enc     TEXT NOT NULL DEFAULT '',
+    fast_model      TEXT NOT NULL,
+    strong_model    TEXT NOT NULL,
+    is_default      INTEGER NOT NULL DEFAULT 0,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    supports_vision INTEGER DEFAULT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS spaces (

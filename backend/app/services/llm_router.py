@@ -53,6 +53,318 @@ DeltaCallback = Callable[[str], Awaitable[None]]
 ReasoningCallback = Callable[[str], Awaitable[None]]
 ToolProgressCallback = Callable[[str, int], Awaitable[None]]
 
+# Multimodal screenshot assembly limits & placeholder labels
+MAX_SCREENSHOTS_PER_REQUEST = 2
+MAX_SCREENSHOT_BYTES = 600 * 1024  # Aligned with pc_companion SCREENSHOT_MAX_BYTES (600 KB)
+MAX_SCREENSHOT_B64_CHARS = ((MAX_SCREENSHOT_BYTES + 2) // 3) * 4  # 819,200 base64 chars
+IMAGE_FALLBACK_TOKEN_ESTIMATE = 1000
+
+SCREENSHOT_OMITTED_UNSUPPORTED_VISION = "截图已省略（当前模型不支持图像输入）"
+SCREENSHOT_OMITTED_HISTORY = "[截图已省略：历史轮次旧截图]"
+SCREENSHOT_OMITTED_COUNT_LIMIT = "[截图已省略：超出单次上限]"
+SCREENSHOT_OMITTED_SIZE_LIMIT = "[截图已省略：超出单张大小上限]"
+SCREENSHOT_OMITTED_UNSUPPORTED_MIME = "[截图已省略：不支持的图片格式]"
+
+_ALLOWED_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
+
+# Conservative vision capability heuristics (fail-closed: prefer text degradation over 400 errors)
+_VISION_TEXT_ONLY_RE = re.compile(
+    r"(?:"
+    r"(?:^|[/:-])deepseek-(?:chat|reasoner|r1|v[234]|coder|flash)(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])(?:gpt-3\.5|text-embedding|text-davinci|davinci|babbage|whisper|dall-e)(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])(?:o1-mini|o1-preview|o3-mini)(?:$|[-_:/])"
+    r"|(?:^|[/:-])(?:claude-2|claude-instant)(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])gemma-?3[:\-]1b(?:$|[-_:/])"
+    r"|(?:^|[/:-])gpt-4o-(?:audio|realtime|transcribe|tts)(?:$|[-_:/])"
+    r"|(?:^|[-_/:])(?:audio|tts|realtime|transcribe|embedding|embed|rerank)(?:$|[-_/:.\d])"
+    r")",
+    re.IGNORECASE,
+)
+_CLAUDE_VISION_RE = re.compile(
+    r"(?:^|[/:-])claude-(?:3(?:[.-]\d)?|4(?:[.-]\d)?|sonnet|opus|haiku)(?:$|[-_:/.\d])",
+    re.IGNORECASE,
+)
+_OPENAI_VISION_RE = re.compile(
+    r"(?:"
+    r"(?:^|[/:-])(?:chatgpt-)?gpt-4o(?:$|[-_:/])"
+    r"|(?:^|[/:-])gpt-4-(?:turbo|vision)(?:$|[-_:/])"
+    r"|(?:^|[/:-])gpt-4\.[15](?:$|[-_:/])"
+    r"|(?:^|[/:-])gpt-5(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])(?:o1|o3|o4-mini)(?:$|[-_:/])"
+    r"|(?:^|[/:-])claude-(?:3(?:[.-]\d)?|4(?:[.-]\d)?|sonnet|opus|haiku)(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])gemini-(?:1\.5|2(?:\.\d)?|3(?:\.\d)?|pro-vision)(?:$|[-_:/])"
+    r"|(?:^|[/:-])(?:qwen\d*(?:\.\d)?-?vl|qwen\d*(?:\.\d)?-?omni|qvq)(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])glm-?4(?:\.\d+)?v(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])deepseek-vl\d*(?:$|[-_:/])"
+    r"|(?:^|[/:-])llama-?3\.2(?:[-_:/][a-z0-9.]+)*-vision(?:$|[-_:/])"
+    r"|(?:^|[/:-])llama-?4(?:$|[-_:/])"
+    r"|(?:^|[/:-])gemma-?3[:\-](?:4|12|27)b(?:$|[-_:/])"
+    r"|(?:^|[/:-])(?:pixtral|internvl|minicpm-v|llava|bakllava|moondream|cogvlm|yi-vl|step-1v|step-1o|granite3\.2-vision)(?:$|[-_:/.\d])"
+    r"|(?:^|[-_/:])(?:vl|vision)(?:$|[-_/:.\d])"
+    r")",
+    re.IGNORECASE,
+)
+_OLLAMA_VISION_RE = re.compile(
+    r"(?:"
+    r"(?:^|[/:-])(?:llava|bakllava|moondream|minicpm-v|pixtral|internvl|granite3\.2-vision|deepseek-vl\d*)(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])llama-?3\.2(?:[-_:/][a-z0-9.]+)*-vision(?:$|[-_:/])"
+    r"|(?:^|[/:-])qwen\d*(?:\.\d)?-?vl(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])glm-?4(?:\.\d+)?v(?:$|[-_:/.\d])"
+    r"|(?:^|[/:-])gemma-?3:(?:4|12|27)b(?:$|[-_:/])"
+    r"|(?:^|[-_/:])(?:vl|vision)(?:$|[-_/:.\d])"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _parse_optional_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if not norm or norm == "auto":
+            return None
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    return None
+
+
+def supports_vision_input(provider: dict[str, Any] | None, model: str) -> bool:
+    """Pure conservative check for whether a provider+model supports multimodal image input.
+
+    Priority:
+    1. Explicit `provider["supports_vision"]` override (bool / int / "true"|"false").
+    2. Fail-closed heuristic by (protocol, model): known text-only models are rejected,
+       and only recognized vision-capable model families are enabled.
+    """
+    if isinstance(provider, dict):
+        explicit = _parse_optional_bool(provider.get("supports_vision"))
+        if explicit is not None:
+            return explicit
+
+    model_norm = str(model or "").strip().lower()
+    if not model_norm:
+        return False
+
+    if _VISION_TEXT_ONLY_RE.search(model_norm):
+        return False
+
+    protocol = str((provider or {}).get("protocol") or "").strip().lower()
+    if protocol == "anthropic":
+        return bool(_CLAUDE_VISION_RE.search(model_norm))
+    if protocol == "openai":
+        return bool(_OPENAI_VISION_RE.search(model_norm))
+    if protocol == "ollama":
+        return bool(_OLLAMA_VISION_RE.search(model_norm))
+    return False
+
+
+@dataclass(frozen=True)
+class _ExtractedScreenshot:
+    media_type: str
+    data_b64: str
+    tool_call_id: str = ""
+    url: str = ""
+    title: str = ""
+
+
+@dataclass(frozen=True)
+class _PreparedToolMessage:
+    text: str
+    image: _ExtractedScreenshot | None = None
+
+
+def _normalize_image_mime(raw_mime: Any) -> str | None:
+    mime = str(raw_mime or "").strip().lower()
+    if not mime:
+        return "image/jpeg"
+    if mime == "image/jpg":
+        return "image/jpeg"
+    return mime if mime in _ALLOWED_IMAGE_MIME_TYPES else None
+
+
+def _find_latest_tool_round_indices(messages: list[dict[str, Any]]) -> set[int]:
+    """Return indices of the active trailing tool-result round (no later assistant/user turn)."""
+    idx = len(messages) - 1
+    while idx >= 0 and messages[idx].get("role") == "system":
+        idx -= 1
+    latest: set[int] = set()
+    while idx >= 0 and messages[idx].get("role") == "tool":
+        latest.add(idx)
+        idx -= 1
+    return latest
+
+
+def _serialize_stripped_snapshot(
+    parsed: dict[str, Any],
+    *,
+    attached_as_image: bool,
+    omitted_reason: str | None = None,
+) -> str:
+    cleaned = dict(parsed)
+    shot = dict(parsed["screenshot"])
+    shot.pop("data_b64", None)
+    if attached_as_image:
+        shot["attached_as_image"] = True
+    elif omitted_reason:
+        shot["omitted_reason"] = omitted_reason
+    cleaned["screenshot"] = shot
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+def _prepare_multimodal_tool_messages(
+    messages: list[dict[str, Any]],
+    *,
+    supports_vision: bool,
+    max_images: int = MAX_SCREENSHOTS_PER_REQUEST,
+    max_b64_chars: int = MAX_SCREENSHOT_B64_CHARS,
+) -> dict[int, _PreparedToolMessage]:
+    """Inspect tool messages non-destructively and decide which screenshots attach vs degrade.
+
+    Returns a mapping only for tool message indices that contain a screenshot.data_b64 payload;
+    all other messages are absent so callers preserve their exact original content.
+    """
+    latest_tool_indices = _find_latest_tool_round_indices(messages)
+    prepared: dict[int, _PreparedToolMessage] = {}
+    candidates: list[tuple[int, dict[str, Any], _ExtractedScreenshot]] = []
+
+    for idx, msg in enumerate(messages):
+        if msg.get("role") != "tool":
+            continue
+        raw_content = msg.get("content")
+        if not isinstance(raw_content, str) or "data_b64" not in raw_content:
+            continue
+        try:
+            parsed = json.loads(raw_content)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        shot = parsed.get("screenshot")
+        if not isinstance(shot, dict):
+            continue
+        raw_b64 = shot.get("data_b64")
+        if not isinstance(raw_b64, str):
+            continue
+        cleaned_b64 = "".join(raw_b64.split())
+        if not cleaned_b64:
+            continue
+
+        if not supports_vision:
+            prepared[idx] = _PreparedToolMessage(
+                text=_serialize_stripped_snapshot(
+                    parsed,
+                    attached_as_image=False,
+                    omitted_reason=SCREENSHOT_OMITTED_UNSUPPORTED_VISION,
+                )
+            )
+            continue
+
+        if idx not in latest_tool_indices:
+            prepared[idx] = _PreparedToolMessage(
+                text=_serialize_stripped_snapshot(
+                    parsed,
+                    attached_as_image=False,
+                    omitted_reason=SCREENSHOT_OMITTED_HISTORY,
+                )
+            )
+            continue
+
+        media_type = _normalize_image_mime(shot.get("mime"))
+        if media_type is None:
+            prepared[idx] = _PreparedToolMessage(
+                text=_serialize_stripped_snapshot(
+                    parsed,
+                    attached_as_image=False,
+                    omitted_reason=SCREENSHOT_OMITTED_UNSUPPORTED_MIME,
+                )
+            )
+            continue
+
+        if len(cleaned_b64) > max_b64_chars:
+            prepared[idx] = _PreparedToolMessage(
+                text=_serialize_stripped_snapshot(
+                    parsed,
+                    attached_as_image=False,
+                    omitted_reason=SCREENSHOT_OMITTED_SIZE_LIMIT,
+                )
+            )
+            continue
+
+        extracted = _ExtractedScreenshot(
+            media_type=media_type,
+            data_b64=cleaned_b64,
+            tool_call_id=str(msg.get("tool_call_id") or ""),
+            url=str(parsed.get("url") or "").strip(),
+            title=str(parsed.get("title") or "").strip(),
+        )
+        candidates.append((idx, parsed, extracted))
+
+    # Enforce per-request screenshot cap: keep newest N candidates, degrade older ones.
+    cap = max(0, int(max_images))
+    keep_start = max(0, len(candidates) - cap)
+    for pos, (idx, parsed, extracted) in enumerate(candidates):
+        if pos < keep_start:
+            prepared[idx] = _PreparedToolMessage(
+                text=_serialize_stripped_snapshot(
+                    parsed,
+                    attached_as_image=False,
+                    omitted_reason=SCREENSHOT_OMITTED_COUNT_LIMIT,
+                )
+            )
+        else:
+            prepared[idx] = _PreparedToolMessage(
+                text=_serialize_stripped_snapshot(parsed, attached_as_image=True),
+                image=extracted,
+            )
+
+    return prepared
+
+
+def _format_screenshot_caption(img: _ExtractedScreenshot, index: int | None = None) -> str:
+    prefix = f"截图 {index}" if index is not None else "浏览器页面截图"
+    meta_parts: list[str] = []
+    if img.tool_call_id:
+        meta_parts.append(f"tool_call_id={img.tool_call_id}")
+    if img.title:
+        meta_parts.append(f"标题={img.title[:80]}")
+    if img.url:
+        meta_parts.append(f"URL={img.url[:160]}")
+    meta = f"（{'，'.join(meta_parts)}）" if meta_parts else ""
+    return f"附带{prefix}{meta}，请结合上方工具返回的 DOM 文本与元素引用 ref 一起分析："
+
+
+def _estimate_payload_tokens(obj: Any) -> int:
+    """Estimate tokens for assembled protocol payloads without inflating on base64 image data."""
+    if obj is None:
+        return 0
+    if isinstance(obj, str):
+        return estimate_tokens(obj)
+    if isinstance(obj, list):
+        return sum(_estimate_payload_tokens(item) for item in obj)
+    if isinstance(obj, dict):
+        btype = obj.get("type")
+        if btype == "image" and isinstance(obj.get("source"), dict):
+            return IMAGE_FALLBACK_TOKEN_ESTIMATE
+        if btype == "image_url":
+            return IMAGE_FALLBACK_TOKEN_ESTIMATE
+        total = 0
+        images = obj.get("images")
+        if isinstance(images, list) and images:
+            total += len(images) * IMAGE_FALLBACK_TOKEN_ESTIMATE
+        for k, v in obj.items():
+            if k == "images" and isinstance(v, list):
+                continue
+            total += _estimate_payload_tokens(v)
+        return total
+    return estimate_tokens(str(obj))
+
 
 def _streaming_timeout() -> httpx.Timeout:
     """Disable read timeout so large file/micro-app streams run until completion."""
@@ -233,19 +545,65 @@ def load_provider(provider_id: str | None = None) -> dict[str, Any]:
     return data
 
 
-def _messages_to_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _messages_to_openai(
+    messages: list[dict[str, Any]],
+    *,
+    supports_vision: bool = True,
+    max_images: int = MAX_SCREENSHOTS_PER_REQUEST,
+    max_b64_chars: int = MAX_SCREENSHOT_B64_CHARS,
+) -> list[dict[str, Any]]:
+    prepared = _prepare_multimodal_tool_messages(
+        messages,
+        supports_vision=supports_vision,
+        max_images=max_images,
+        max_b64_chars=max_b64_chars,
+    )
     converted: list[dict[str, Any]] = []
-    for msg in messages:
+    pending_images: list[_ExtractedScreenshot] = []
+
+    def _flush_pending_images() -> None:
+        if not pending_images:
+            return
+        blocks: list[dict[str, Any]] = []
+        multi = len(pending_images) > 1
+        for i, img in enumerate(pending_images, start=1):
+            blocks.append(
+                {
+                    "type": "text",
+                    "text": _format_screenshot_caption(img, index=i if multi else None),
+                }
+            )
+            blocks.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{img.media_type};base64,{img.data_b64}",
+                    },
+                }
+            )
+        converted.append({"role": "user", "content": blocks})
+        pending_images.clear()
+
+    for idx, msg in enumerate(messages):
         role = msg.get("role", "user")
         if role == "tool":
+            item = prepared.get(idx)
+            content_text = item.text if item is not None else str(msg.get("content", ""))
             converted.append(
                 {
                     "role": "tool",
                     "tool_call_id": msg.get("tool_call_id", "call_0"),
-                    "content": str(msg.get("content", "")),
+                    "content": content_text,
                 }
             )
-        elif role == "assistant" and msg.get("tool_calls"):
+            if item is not None and item.image is not None:
+                pending_images.append(item.image)
+            continue
+
+        # Flush after the full contiguous tool batch so tool_calls/tool pairing remains valid.
+        _flush_pending_images()
+
+        if role == "assistant" and msg.get("tool_calls"):
             converted.append(
                 {
                     "role": "assistant",
@@ -265,6 +623,8 @@ def _messages_to_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             )
         else:
             converted.append({"role": role, "content": str(msg.get("content", ""))})
+
+    _flush_pending_images()
     return converted
 
 
@@ -284,11 +644,23 @@ def _tools_to_openai(tools: list[ToolSpec] | None) -> list[dict[str, Any]]:
     ]
 
 
-def _messages_to_anthropic(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+def _messages_to_anthropic(
+    messages: list[dict[str, Any]],
+    *,
+    supports_vision: bool = True,
+    max_images: int = MAX_SCREENSHOTS_PER_REQUEST,
+    max_b64_chars: int = MAX_SCREENSHOT_B64_CHARS,
+) -> tuple[str, list[dict[str, Any]]]:
+    prepared = _prepare_multimodal_tool_messages(
+        messages,
+        supports_vision=supports_vision,
+        max_images=max_images,
+        max_b64_chars=max_b64_chars,
+    )
     system_parts: list[str] = []
     converted: list[dict[str, Any]] = []
 
-    for msg in messages:
+    for idx, msg in enumerate(messages):
         role = msg.get("role", "user")
         if role == "system":
             if msg.get("content"):
@@ -312,10 +684,28 @@ def _messages_to_anthropic(messages: list[dict[str, Any]]) -> tuple[str, list[di
             continue
 
         if role == "tool":
+            item = prepared.get(idx)
+            if item is not None and item.image is not None:
+                result_content: str | list[dict[str, Any]] = [
+                    {"type": "text", "text": item.text},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": item.image.media_type,
+                            "data": item.image.data_b64,
+                        },
+                    },
+                ]
+            elif item is not None:
+                result_content = item.text
+            else:
+                result_content = str(msg.get("content", ""))
+
             tool_result_block = {
                 "type": "tool_result",
                 "tool_use_id": msg.get("tool_call_id", "call_0"),
-                "content": str(msg.get("content", "")),
+                "content": result_content,
             }
             if converted and converted[-1]["role"] == "user" and isinstance(converted[-1]["content"], list):
                 converted[-1]["content"].append(tool_result_block)
@@ -364,9 +754,11 @@ class OpenAICompatibleAdapter:
         if provider.get("api_key"):
             headers["Authorization"] = f"Bearer {provider['api_key']}"
 
+        vision_enabled = supports_vision_input(provider, model)
+        openai_msgs = _messages_to_openai(messages, supports_vision=vision_enabled)
         payload: dict[str, Any] = {
             "model": model,
-            "messages": _messages_to_openai(messages),
+            "messages": openai_msgs,
             "stream": True,
             "temperature": temperature,
         }
@@ -456,7 +848,7 @@ class OpenAICompatibleAdapter:
             if buf["name"]
         ]
         if input_tokens == 0:
-            input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+            input_tokens = _estimate_payload_tokens(openai_msgs)
         if output_tokens == 0:
             output_tokens = estimate_tokens(final_content + final_reasoning + json.dumps([t.arguments for t in tool_calls], ensure_ascii=False))
 
@@ -491,7 +883,11 @@ class AnthropicAdapter:
             "anthropic-version": "2023-06-01",
             "x-api-key": provider.get("api_key", ""),
         }
-        system_prompt, anthropic_msgs = _messages_to_anthropic(messages)
+        vision_enabled = supports_vision_input(provider, model)
+        system_prompt, anthropic_msgs = _messages_to_anthropic(
+            messages,
+            supports_vision=vision_enabled,
+        )
         payload: dict[str, Any] = {
             "model": model,
             "max_tokens": 4096,
@@ -590,7 +986,7 @@ class AnthropicAdapter:
             if buf["name"]
         ]
         if input_tokens == 0:
-            input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+            input_tokens = _estimate_payload_tokens(system_prompt) + _estimate_payload_tokens(anthropic_msgs)
         if output_tokens == 0:
             output_tokens = estimate_tokens(final_content + final_reasoning)
 
@@ -613,13 +1009,49 @@ def _build_ollama_chat_payload(
     *,
     num_ctx: int | None = None,
     think: bool | None = None,
+    supports_vision: bool = False,
+    max_images: int = MAX_SCREENSHOTS_PER_REQUEST,
+    max_b64_chars: int = MAX_SCREENSHOT_B64_CHARS,
 ) -> dict[str, Any]:
+    prepared = _prepare_multimodal_tool_messages(
+        messages,
+        supports_vision=supports_vision,
+        max_images=max_images,
+        max_b64_chars=max_b64_chars,
+    )
     ollama_msgs: list[dict[str, Any]] = []
-    for msg in messages:
+    pending_images: list[_ExtractedScreenshot] = []
+
+    def _flush_pending_images() -> None:
+        if not pending_images:
+            return
+        multi = len(pending_images) > 1
+        captions = [
+            _format_screenshot_caption(img, index=i if multi else None)
+            for i, img in enumerate(pending_images, start=1)
+        ]
+        ollama_msgs.append(
+            {
+                "role": "user",
+                "content": "\n".join(captions),
+                "images": [img.data_b64 for img in pending_images],
+            }
+        )
+        pending_images.clear()
+
+    for idx, msg in enumerate(messages):
         role = msg.get("role", "user")
         if role == "tool":
-            ollama_msgs.append({"role": "tool", "content": str(msg.get("content", ""))})
-        elif role == "assistant" and msg.get("tool_calls"):
+            item = prepared.get(idx)
+            content_text = item.text if item is not None else str(msg.get("content", ""))
+            ollama_msgs.append({"role": "tool", "content": content_text})
+            if item is not None and item.image is not None:
+                pending_images.append(item.image)
+            continue
+
+        _flush_pending_images()
+
+        if role == "assistant" and msg.get("tool_calls"):
             ollama_msgs.append(
                 {
                     "role": "assistant",
@@ -632,6 +1064,8 @@ def _build_ollama_chat_payload(
             )
         else:
             ollama_msgs.append({"role": role, "content": str(msg.get("content", ""))})
+
+    _flush_pending_images()
 
     payload: dict[str, Any] = {
         "model": model,
@@ -761,7 +1195,7 @@ class OllamaAdapter:
         input_tokens = int(res_dict.get("input_tokens") or res_dict.get("prompt_eval_count") or 0)
         output_tokens = int(res_dict.get("output_tokens") or res_dict.get("eval_count") or 0)
         if input_tokens == 0:
-            input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+            input_tokens = _estimate_payload_tokens(payload.get("messages") or [])
         if output_tokens == 0:
             output_tokens = estimate_tokens(final_content or final_reasoning)
 
@@ -789,8 +1223,14 @@ class OllamaAdapter:
         transport: httpx.AsyncBaseTransport | None = None,
         think: bool | None = None,
     ) -> LLMResponse:
+        vision_enabled = supports_vision_input(provider, model)
         payload = _build_ollama_chat_payload(
-            model, messages, tools, temperature, think=think
+            model,
+            messages,
+            tools,
+            temperature,
+            think=think,
+            supports_vision=vision_enabled,
         )
         if is_bridge_ollama_url(provider["base_url"]):
             return await self._stream_via_bridge(
@@ -859,7 +1299,7 @@ class OllamaAdapter:
         final_content = "".join(content_parts)
         final_reasoning = "".join(reasoning_parts)
         if input_tokens == 0:
-            input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+            input_tokens = _estimate_payload_tokens(payload.get("messages") or [])
         if output_tokens == 0:
             output_tokens = estimate_tokens(final_content or final_reasoning)
 
