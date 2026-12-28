@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from app import config
@@ -11,9 +13,12 @@ from app.models.schemas import (
     SettingsUpdateRequest,
 )
 from app.services.llm_router import (
+    get_shared_provider_public_info,
     get_today_usage_summary,
+    get_user_quota_status,
     load_provider,
     ollama_reachability_hint,
+    parse_shared_user_ids,
     test_provider_connection,
 )
 from app.services.security import decrypt_secret, encrypt_secret, mask_secret, require_auth
@@ -27,9 +32,59 @@ from app.services.sft_logger import (
 router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_auth)])
 
 
-def _serialize_provider(row: dict) -> dict:
+def _normalize_share_config(
+    *,
+    is_admin: bool,
+    share_mode: str | None,
+    shared_user_ids: list[str] | None,
+    default_mode: str = "none",
+    default_user_ids: list[str] | None = None,
+) -> tuple[str, list[str]]:
+    if not is_admin:
+        if (share_mode is not None and share_mode != "none") or (
+            shared_user_ids is not None and len(shared_user_ids) > 0
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="仅管理员可配置共享 API",
+            )
+        return "none", []
+
+    mode = share_mode if share_mode is not None else default_mode
+    if mode not in {"none", "all", "selected"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="无效的共享模式",
+        )
+
+    raw_ids = shared_user_ids if shared_user_ids is not None else (default_user_ids or [])
+    cleaned_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_uid in raw_ids:
+        try:
+            valid_uid = config.validate_user_id(str(raw_uid).strip())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"无效的共享目标用户 ID: {raw_uid}",
+            ) from exc
+        if valid_uid == config.DEFAULT_ADMIN_USER_ID or valid_uid in seen:
+            continue
+        seen.add(valid_uid)
+        cleaned_ids.append(valid_uid)
+
+    if mode == "none":
+        cleaned_ids = []
+    return mode, cleaned_ids
+
+
+def _serialize_provider(row: dict, *, is_admin: bool = False) -> dict:
     plain_key = decrypt_secret(row.get("api_key_enc", ""))
     raw_vision = row.get("supports_vision")
+    share_mode = (row.get("share_mode") or "none") if is_admin else "none"
+    shared_user_ids = (
+        parse_shared_user_ids(row.get("shared_user_ids_json")) if is_admin else []
+    )
     return {
         "id": row["id"],
         "name": row["name"],
@@ -40,6 +95,8 @@ def _serialize_provider(row: dict) -> dict:
         "is_default": bool(row["is_default"]),
         "enabled": bool(row["enabled"]),
         "supports_vision": None if raw_vision is None else bool(raw_vision),
+        "share_mode": share_mode,
+        "shared_user_ids": shared_user_ids,
         "has_api_key": bool(plain_key),
         "api_key_masked": mask_secret(plain_key),
         "reachability_hint": ollama_reachability_hint(row["base_url"]) if row["protocol"] == "ollama" else None,
@@ -60,6 +117,7 @@ def _read_profile_md(user_id: str | None = None) -> str:
 @router.get("")
 async def get_settings(user: dict = Depends(require_auth)) -> dict:
     uid = user["user_id"]
+    is_admin = user.get("role") == "admin"
     raw = get_all_settings(user_id=uid)
     search_key = decrypt_secret(raw.get("search_api_key_enc", ""))
     feishu_secret = decrypt_secret(raw.get("feishu_secret_enc", ""))
@@ -73,8 +131,6 @@ async def get_settings(user: dict = Depends(require_auth)) -> dict:
         ).fetchall()
 
     return {
-        "daily_token_cap": int(raw.get("daily_token_cap", "500000") or 500000),
-        "max_tool_steps": int(raw.get("max_tool_steps", "8") or 8),
         "search_provider": raw.get("search_provider", "auto"),
         "has_search_key": bool(search_key),
         "search_key_masked": mask_secret(search_key),
@@ -85,11 +141,13 @@ async def get_settings(user: dict = Depends(require_auth)) -> dict:
         "has_bark_url": bool(bark_url),
         "bark_url_masked": mask_secret(bark_url),
         "timezone": raw.get("timezone", "Asia/Shanghai"),
-        "today_usage": get_today_usage_summary(),
+        "today_usage": get_today_usage_summary(user_id=uid),
+        "quota": get_user_quota_status(user_id=uid),
+        "shared_provider": get_shared_provider_public_info(user_id=uid),
         "sft_logging_enabled": is_sft_logging_enabled(),
         "sft_redact_pii": is_sft_redact_pii_enabled(),
         "sft_stats": get_sft_stats(),
-        "providers": [_serialize_provider(dict(r)) for r in provider_rows],
+        "providers": [_serialize_provider(dict(r), is_admin=is_admin) for r in provider_rows],
         "profile_md": _read_memory_doc(paths["profile_path"], user_id=uid),
         "persona_md": _read_memory_doc(paths["persona_path"], user_id=uid),
         "global_memory_md": _read_memory_doc(paths["global_memory_path"], user_id=uid),
@@ -103,10 +161,6 @@ async def update_settings(
     user: dict = Depends(require_auth),
 ) -> dict:
     uid = user["user_id"]
-    if body.daily_token_cap is not None:
-        set_setting("daily_token_cap", str(body.daily_token_cap), user_id=uid)
-    if body.max_tool_steps is not None:
-        set_setting("max_tool_steps", str(body.max_tool_steps), user_id=uid)
     if body.search_provider is not None:
         set_setting("search_provider", body.search_provider, user_id=uid)
     if body.searxng_base_url is not None:
@@ -214,6 +268,12 @@ async def update_global_memory(body: ProfileUpdateRequest, user: dict = Depends(
 @router.post("/providers")
 async def create_provider(body: ProviderCreateRequest, user: dict = Depends(require_auth)) -> dict:
     uid = user["user_id"]
+    is_admin = user.get("role") == "admin"
+    share_mode, shared_user_ids = _normalize_share_config(
+        is_admin=is_admin,
+        share_mode=body.share_mode,
+        shared_user_ids=body.shared_user_ids,
+    )
     now = config.now_cst_iso()
     pid = new_id("prov")
     api_key_enc = encrypt_secret(body.api_key.strip()) if body.api_key.strip() else ""
@@ -225,8 +285,8 @@ async def create_provider(body: ProviderCreateRequest, user: dict = Depends(requ
             """
             INSERT INTO llm_providers
             (id, user_id, name, protocol, base_url, api_key_enc, fast_model, strong_model,
-             is_default, enabled, supports_vision, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             is_default, enabled, supports_vision, share_mode, shared_user_ids_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pid,
@@ -240,6 +300,8 @@ async def create_provider(body: ProviderCreateRequest, user: dict = Depends(requ
                 1 if body.is_default else 0,
                 1 if body.enabled else 0,
                 supports_vision_db,
+                share_mode,
+                json.dumps(shared_user_ids, ensure_ascii=False),
                 now,
                 now,
             ),
@@ -248,7 +310,7 @@ async def create_provider(body: ProviderCreateRequest, user: dict = Depends(requ
             "SELECT * FROM llm_providers WHERE id = ? AND user_id = ?",
             (pid, uid),
         ).fetchone()
-    return _serialize_provider(dict(row))
+    return _serialize_provider(dict(row), is_admin=is_admin)
 
 
 @router.put("/providers/{provider_id}")
@@ -258,6 +320,7 @@ async def update_provider(
     user: dict = Depends(require_auth),
 ) -> dict:
     uid = user["user_id"]
+    is_admin = user.get("role") == "admin"
     now = config.now_cst_iso()
     with get_conn() as conn:
         existing = conn.execute(
@@ -268,6 +331,13 @@ async def update_provider(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="模型服务商不存在")
 
         current = dict(existing)
+        share_mode, shared_user_ids = _normalize_share_config(
+            is_admin=is_admin,
+            share_mode=body.share_mode,
+            shared_user_ids=body.shared_user_ids,
+            default_mode=current.get("share_mode") or "none",
+            default_user_ids=parse_shared_user_ids(current.get("shared_user_ids_json")),
+        )
         api_key_enc = current["api_key_enc"]
         if body.clear_api_key:
             api_key_enc = ""
@@ -295,6 +365,8 @@ async def update_provider(
                 is_default = ?,
                 enabled = ?,
                 supports_vision = ?,
+                share_mode = ?,
+                shared_user_ids_json = ?,
                 updated_at = ?
             WHERE id = ? AND user_id = ?
             """,
@@ -308,6 +380,8 @@ async def update_provider(
                 is_default,
                 int(body.enabled) if body.enabled is not None else current["enabled"],
                 supports_vision_db,
+                share_mode,
+                json.dumps(shared_user_ids, ensure_ascii=False),
                 now,
                 provider_id,
                 uid,
@@ -317,7 +391,7 @@ async def update_provider(
             "SELECT * FROM llm_providers WHERE id = ? AND user_id = ?",
             (provider_id, uid),
         ).fetchone()
-    return _serialize_provider(dict(row))
+    return _serialize_provider(dict(row), is_admin=is_admin)
 
 
 @router.delete("/providers/{provider_id}")

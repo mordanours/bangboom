@@ -1,12 +1,14 @@
 import { FormEvent, useEffect, useState } from "react";
-import { Check, Loader2, Plus, Trash2, X } from "lucide-react";
+import { Check, Loader2, Plus, Share2, Trash2, X } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatTokens } from "../../lib/format";
 import type {
   LLMProviderItem,
+  ManagedUserItem,
   ProtocolType,
   ProviderTestResult,
   SettingsResponse,
+  ShareModeType,
 } from "../../lib/types";
 import { ConfirmButton, InlineAlert, MoreInfo, SavedBadge, useSavedFlash } from "./shared";
 
@@ -16,19 +18,16 @@ const PROTOCOL_LABEL: Record<ProtocolType, string> = {
   ollama: "Ollama",
 };
 
-const BUDGET_PRESETS = [
-  { label: "50 万", val: 500_000 },
-  { label: "100 万", val: 1_000_000 },
-  { label: "200 万", val: 2_000_000 },
-  { label: "500 万", val: 5_000_000 },
-];
-
 function ProviderCard({
   provider,
+  isAdmin,
+  shareableUsers,
   onSaved,
   onDeleted,
 }: {
   provider: LLMProviderItem;
+  isAdmin: boolean;
+  shareableUsers: ManagedUserItem[];
   onSaved: () => Promise<void>;
   onDeleted: () => Promise<void>;
 }) {
@@ -37,11 +36,24 @@ function ProviderCard({
   const [apiKey, setApiKey] = useState("");
   const [fastModel, setFastModel] = useState(provider.fast_model);
   const [strongModel, setStrongModel] = useState(provider.strong_model);
+  const [shareMode, setShareMode] = useState<ShareModeType>(provider.share_mode || "none");
+  const [sharedUserIds, setSharedUserIds] = useState<string[]>(provider.shared_user_ids || []);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saved, flashSaved] = useSavedFlash();
   const [testRes, setTestRes] = useState<ProviderTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setShareMode(provider.share_mode || "none");
+    setSharedUserIds(provider.shared_user_ids || []);
+  }, [provider.share_mode, provider.shared_user_ids]);
+
+  const toggleSharedUser = (uid: string) => {
+    setSharedUserIds((prev) =>
+      prev.includes(uid) ? prev.filter((item) => item !== uid) : [...prev, uid]
+    );
+  };
 
   const save = async (makeDefault?: boolean) => {
     setSaving(true);
@@ -54,6 +66,12 @@ function ProviderCard({
         fast_model: fastModel,
         strong_model: strongModel,
         ...(makeDefault ? { is_default: true } : {}),
+        ...(isAdmin
+          ? {
+              share_mode: shareMode,
+              shared_user_ids: shareMode === "selected" ? sharedUserIds : [],
+            }
+          : {}),
       });
       setApiKey("");
       await onSaved();
@@ -88,7 +106,7 @@ function ProviderCard({
 
   return (
     <div
-      className={`rounded-[14px] border bg-oat p-4 space-y-3 ${
+      className={`space-y-3 rounded-[14px] border bg-oat p-4 ${
         provider.is_default ? "border-ink" : "border-line"
       }`}
     >
@@ -96,6 +114,12 @@ function ProviderCard({
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="truncate text-[14.5px] font-semibold text-ink">{provider.name}</span>
           {provider.is_default && <span className="chip is-solid">默认</span>}
+          {isAdmin && shareMode !== "none" && (
+            <span className="chip is-solid">
+              <Share2 className="h-3 w-3" />
+              {shareMode === "all" ? "全员共享" : `共享 ${sharedUserIds.length} 人`}
+            </span>
+          )}
           <span className="chip">{PROTOCOL_LABEL[provider.protocol]}</span>
         </div>
         <div className="flex items-center gap-1">
@@ -163,6 +187,61 @@ function ProviderCard({
         </div>
       </div>
 
+      {isAdmin && (
+        <div className="space-y-2 rounded-[10px] border border-line bg-canvas px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-charcoal">
+              <Share2 className="h-3.5 w-3.5 text-muted" />
+              <span>共享给成员</span>
+            </span>
+            <select
+              value={shareMode}
+              onChange={(e) => setShareMode(e.target.value as ShareModeType)}
+              className="field !min-h-[30px] !w-auto !bg-oat !px-2.5 text-[12.5px]"
+            >
+              <option value="none">不共享</option>
+              <option value="all">共享给所有成员</option>
+              <option value="selected">共享给指定成员</option>
+            </select>
+          </div>
+          {shareMode === "selected" && (
+            <div className="pt-0.5">
+              {shareableUsers.length === 0 ? (
+                <div className="hint">暂无普通成员，可在「成员」页生成邀请码。</div>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {shareableUsers.map((u) => {
+                    const checked = sharedUserIds.includes(u.id);
+                    return (
+                      <label
+                        key={u.id}
+                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition-colors ${
+                          checked
+                            ? "border-ink bg-ink text-canvas"
+                            : "border-line bg-oat text-ink hover:border-line-strong"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleSharedUser(u.id)}
+                          className="sr-only"
+                        />
+                        <span>{u.display_name || u.username}</span>
+                        <span className={`num text-[11px] ${checked ? "opacity-75" : "text-subtle"}`}>
+                          @{u.username}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="hint">仅服务端调用且受成员额度限制；成员配置自有密钥时优先使用自有密钥。</div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
         <input
           type="password"
@@ -219,17 +298,14 @@ function ProviderCard({
 
 export function ModelsBudgetTab({
   settings,
+  isAdmin,
   onRefresh,
 }: {
   settings: SettingsResponse;
+  isAdmin: boolean;
   onRefresh: () => Promise<void>;
 }) {
-  const [dailyCap, setDailyCap] = useState(settings.daily_token_cap);
-  const [maxSteps, setMaxSteps] = useState(settings.max_tool_steps);
-  const [savingBudget, setSavingBudget] = useState(false);
-  const [budgetError, setBudgetError] = useState<string | null>(null);
-  const [budgetSaved, flashBudgetSaved] = useSavedFlash();
-
+  const [shareableUsers, setShareableUsers] = useState<ManagedUserItem[]>([]);
   const [showAddProv, setShowAddProv] = useState(false);
   const [addingProv, setAddingProv] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
@@ -243,41 +319,15 @@ export function ModelsBudgetTab({
   });
 
   useEffect(() => {
-    setDailyCap(settings.daily_token_cap);
-    setMaxSteps(settings.max_tool_steps);
-  }, [settings.daily_token_cap, settings.max_tool_steps]);
-
-  const pct = Math.min(
-    100,
-    Math.round(
-      (settings.today_usage.total_tokens / Math.max(1, settings.today_usage.daily_token_cap)) * 100
-    )
-  );
-  const capReached = settings.today_usage.total_tokens >= settings.today_usage.daily_token_cap;
-
-  const saveBudget = async () => {
-    const nextCap = Math.round(dailyCap);
-    const nextSteps = Math.round(maxSteps);
-    if (!Number.isFinite(nextCap) || nextCap < 1000 || nextCap > 50_000_000) {
-      setBudgetError("每日上限需在 1,000 到 5,000 万之间");
+    if (!isAdmin) {
+      setShareableUsers([]);
       return;
     }
-    if (!Number.isFinite(nextSteps) || nextSteps < 1 || nextSteps > 20) {
-      setBudgetError("最大工具步数需在 1 到 20 之间");
-      return;
-    }
-    setSavingBudget(true);
-    setBudgetError(null);
-    try {
-      await api.updateSettings({ daily_token_cap: nextCap, max_tool_steps: nextSteps });
-      await onRefresh();
-      flashBudgetSaved();
-    } catch (err) {
-      setBudgetError(err instanceof Error ? err.message : "保存失败");
-    } finally {
-      setSavingBudget(false);
-    }
-  };
+    api
+      .listUsers()
+      .then((res) => setShareableUsers((res.users || []).filter((u) => u.role !== "admin")))
+      .catch(() => {});
+  }, [isAdmin]);
 
   const addProvider = async (e: FormEvent) => {
     e.preventDefault();
@@ -303,100 +353,120 @@ export function ModelsBudgetTab({
     }
   };
 
+  const quota = settings.quota;
+  const sharedProv = settings.shared_provider;
+  const quotaPct =
+    quota && !quota.unlimited
+      ? Math.min(
+          100,
+          quota.quota_cny && quota.quota_cny > 0
+            ? (quota.used_cny / quota.quota_cny) * 100
+            : quota.exceeded
+            ? 100
+            : 0
+        )
+      : 0;
+
   return (
     <div className="space-y-8">
-      {/* Daily Budget */}
-      <section className="space-y-4">
-        <div className="section-head">
-          <span className="name">每日额度</span>
-          <span className="num text-[12px] text-muted">
-            今日已用 {formatTokens(settings.today_usage.total_tokens)} /{" "}
-            {formatTokens(settings.today_usage.daily_token_cap)}
-          </span>
-        </div>
-
-        <div className="space-y-4 rounded-[14px] border border-line bg-oat p-4">
-          <div className="h-[3px] overflow-hidden rounded-full bg-oat-strong">
-            <div
-              className={`h-full transition-all ${capReached ? "bg-danger" : "bg-ink"}`}
-              style={{ width: `${pct}%` }}
-            />
+      {/* User API Quota & Shared Provider Status */}
+      {quota && (
+        <section className="space-y-4">
+          <div className="section-head">
+            <span className="name">额度与用量</span>
+            <span className="inline-flex items-center gap-1.5 text-[12px] text-muted">
+              {quota.unlimited ? (
+                <>
+                  <span className="dot is-ok" />
+                  <span>不限额</span>
+                </>
+              ) : quota.exceeded ? (
+                <>
+                  <span className="dot is-danger" />
+                  <span>额度已用完</span>
+                </>
+              ) : (
+                <span className="num">
+                  剩余 ¥{(quota.remaining_cny ?? 0).toFixed(4)} / ¥{(quota.quota_cny ?? 0).toFixed(2)}
+                </span>
+              )}
+            </span>
           </div>
 
-          {capReached && (
-            <InlineAlert>今日已达到 Token 上限，调高上限并保存后即可继续使用。</InlineAlert>
-          )}
-          {budgetError && <InlineAlert>{budgetError}</InlineAlert>}
+          <div className="space-y-3.5 rounded-[14px] border border-line bg-oat p-4">
+            {!quota.unlimited && (
+              <>
+                <div className="h-[3px] overflow-hidden rounded-full bg-oat-strong">
+                  <div
+                    className={`h-full transition-all ${quota.exceeded ? "bg-danger" : "bg-ink"}`}
+                    style={{ width: `${quotaPct}%` }}
+                  />
+                </div>
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="rounded-[10px] border border-line bg-canvas px-3.5 py-2.5">
+                    <div className="label">已用额度</div>
+                    <div className="num mt-0.5 text-[16px] font-semibold text-ink">
+                      ¥{quota.used_cny.toFixed(4)}
+                    </div>
+                  </div>
+                  <div className="rounded-[10px] border border-line bg-canvas px-3.5 py-2.5">
+                    <div className="label">剩余额度</div>
+                    <div className="num mt-0.5 text-[16px] font-semibold text-ink">
+                      ¥{(quota.remaining_cny ?? 0).toFixed(4)}
+                    </div>
+                  </div>
+                  <div className="rounded-[10px] border border-line bg-canvas px-3.5 py-2.5">
+                    <div className="label">总额度</div>
+                    <div className="num mt-0.5 text-[16px] font-semibold text-ink">
+                      ¥{(quota.quota_cny ?? 0).toFixed(2)}
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label htmlFor="daily-cap" className="field-label">
-                每日 Token 上限
-              </label>
-              <input
-                id="daily-cap"
-                type="number"
-                min={1000}
-                max={50000000}
-                step={50000}
-                value={Number.isFinite(dailyCap) ? dailyCap : ""}
-                onChange={(e) => {
-                  setDailyCap(e.target.value === "" ? 0 : Number(e.target.value));
-                  setBudgetError(null);
-                }}
-                className="field num !bg-canvas"
-              />
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-muted">
+              <span>
+                今日 <span className="num text-ink">¥{quota.today_cost_cny.toFixed(4)}</span> · 累计{" "}
+                <span className="num text-ink">{quota.total_calls}</span> 次 /{" "}
+                <span className="num text-ink">{formatTokens(quota.total_tokens)}</span> Token
+              </span>
+              {quota.unlimited && <span className="hint">仅统计用量，不拦截调用</span>}
             </div>
-            <div>
-              <label htmlFor="max-steps" className="field-label">
-                单次最大工具步数
-              </label>
-              <input
-                id="max-steps"
-                type="number"
-                min={1}
-                max={20}
-                value={Number.isFinite(maxSteps) ? maxSteps : ""}
-                onChange={(e) => {
-                  setMaxSteps(e.target.value === "" ? 1 : Number(e.target.value));
-                  setBudgetError(null);
-                }}
-                className="field num !bg-canvas"
-              />
-            </div>
-          </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {BUDGET_PRESETS.map((preset) => (
-                <button
-                  key={preset.val}
-                  type="button"
-                  onClick={() => {
-                    setDailyCap(preset.val);
-                    setBudgetError(null);
-                  }}
-                  className={dailyCap === preset.val ? "nav-pill-active" : "nav-pill"}
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-2.5">
-              <SavedBadge visible={budgetSaved} />
-              <button
-                type="button"
-                disabled={savingBudget}
-                onClick={() => void saveBudget()}
-                className="btn-primary"
-              >
-                {savingBudget ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                <span>保存</span>
-              </button>
-            </div>
+            {quota.exceeded && (
+              <InlineAlert>
+                共享额度已用完，请联系管理员调额或重置；也可在下方添加自有密钥（优先使用且不消耗共享额度）。
+              </InlineAlert>
+            )}
+
+            {sharedProv?.available && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-line bg-canvas px-3.5 py-2.5 text-[12.5px]">
+                <div className="min-w-0 text-ink">
+                  <span className="font-medium">
+                    {sharedProv.using_shared ? "当前使用共享服务：" : "已获共享服务："}
+                  </span>
+                  <span>{sharedProv.name}</span>
+                  {sharedProv.strong_model && (
+                    <span className="num ml-1.5 text-[11.5px] text-subtle">
+                      ({sharedProv.fast_model} / {sharedProv.strong_model})
+                    </span>
+                  )}
+                </div>
+                <span className={sharedProv.using_shared ? "chip is-solid" : "chip"}>
+                  {sharedProv.using_shared ? "共享生效中" : "自有密钥优先"}
+                </span>
+              </div>
+            )}
+
+            {!quota.unlimited && (
+              <MoreInfo summary="计费折算说明">
+                <p>按 DeepSeek 官方峰谷价折算人民币计费（工作日 9:00-12:00、14:00-18:00 为高峰价，其余时段半价）。</p>
+              </MoreInfo>
+            )}
           </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       {/* Model Providers */}
       <section className="space-y-4">
@@ -501,7 +571,11 @@ export function ModelsBudgetTab({
               <button type="button" onClick={() => setShowAddProv(false)} className="btn-ghost">
                 取消
               </button>
-              <button type="submit" disabled={addingProv || !newProv.name.trim()} className="btn-primary">
+              <button
+                type="submit"
+                disabled={addingProv || !newProv.name.trim()}
+                className="btn-primary"
+              >
                 {addingProv ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                 <span>添加服务商</span>
               </button>
@@ -511,7 +585,14 @@ export function ModelsBudgetTab({
 
         <div className="space-y-3">
           {settings.providers.map((p) => (
-            <ProviderCard key={p.id} provider={p} onSaved={onRefresh} onDeleted={onRefresh} />
+            <ProviderCard
+              key={p.id}
+              provider={p}
+              isAdmin={isAdmin}
+              shareableUsers={shareableUsers}
+              onSaved={onRefresh}
+              onDeleted={onRefresh}
+            />
           ))}
         </div>
       </section>

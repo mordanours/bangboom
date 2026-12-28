@@ -539,6 +539,136 @@ def memory_search(
     }
 
 
+_SOURCE_TYPE_LABEL: dict[str, str] = {
+    "lesson": "避坑经验",
+    "space_memory": "空间记忆",
+    "global_memory": "全局记忆",
+    "artifact": "历史文档",
+    "message": "历史对话",
+    "profile": "用户画像",
+}
+
+_SOURCE_TYPE_PRIORITY: dict[str, int] = {
+    "lesson": 0,
+    "space_memory": 1,
+    "global_memory": 2,
+    "artifact": 3,
+    "message": 4,
+    "profile": 5,
+}
+
+
+def retrieve_relevant_memories(
+    query: str,
+    *,
+    space_id: str | None = None,
+    exclude_msg_ids: set[str] | None = None,
+    max_tokens: int = 800,
+    limit: int = 6,
+    user_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Relevance-driven recall from FTS5 index for automatic context injection.
+
+    Excludes messages already present in the recent conversation window and skips `profile`
+    (which is always pinned in the system prompt). Respects a strict token ceiling.
+    """
+    q = (query or "").strip()
+    if len(q) < 2 or max_tokens <= 40:
+        return []
+
+    uid = _resolve_uid(user_id)
+    exclude = exclude_msg_ids or set()
+    # Keep retrieval focused on durable + historical sources (profile is already pinned).
+    candidate_types = ["lesson", "space_memory", "global_memory", "artifact", "message"]
+    fetch_cap = max(8, min(limit * 3, 20))
+
+    raw_hits: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _collect(res: dict[str, Any]) -> None:
+        if not res.get("ok"):
+            return
+        for item in res.get("results") or []:
+            st = str(item.get("source_type") or "")
+            sid = str(item.get("source_id") or "")
+            if st == "message" and sid in exclude:
+                continue
+            key = (st, sid)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            raw_hits.append(item)
+
+    if space_id:
+        # Inside a space: prioritize space-scoped memories/artifacts/messages plus global lessons & global memory.
+        _collect(
+            memory_search(
+                q,
+                space_id=space_id,
+                source_types=candidate_types,
+                limit=fetch_cap,
+                user_id=uid,
+            )
+        )
+        _collect(
+            memory_search(
+                q,
+                space_id="main",
+                source_types=["lesson", "global_memory"],
+                limit=6,
+                user_id=uid,
+            )
+        )
+    else:
+        _collect(
+            memory_search(
+                q,
+                space_id=None,
+                source_types=candidate_types,
+                limit=fetch_cap,
+                user_id=uid,
+            )
+        )
+
+    if not raw_hits:
+        return []
+
+    # Preserve FTS5 BM25 relevance while breaking ties in favor of high-signal durable sources.
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for rank_idx, item in enumerate(raw_hits):
+        st = str(item.get("source_type") or "message")
+        prio = _SOURCE_TYPE_PRIORITY.get(st, 5)
+        # Keep top BM25 matches near the top while nudging durable lessons/memories ahead of raw messages.
+        composite = rank_idx * 2 + prio
+        scored.append((composite, rank_idx, item))
+    scored.sort(key=lambda t: (t[0], t[1]))
+
+    selected: list[dict[str, Any]] = []
+    used_tokens = 0
+    for _comp, _idx, item in scored:
+        st = str(item.get("source_type") or "message")
+        label = _SOURCE_TYPE_LABEL.get(st, st)
+        title = str(item.get("title") or "").strip()[:80]
+        snippet = str(item.get("snippet") or "").strip()[:220]
+        sid = str(item.get("source_id") or "")
+        if not snippet:
+            continue
+        formatted = f"- [{label} | {sid}] {title}：{snippet}"
+        tok = max(1, int(len(formatted) / 1.6))
+        if used_tokens + tok > max_tokens:
+            if not selected and max_tokens >= 60:
+                avail_chars = max(40, int((max_tokens - used_tokens) * 1.4))
+                formatted = formatted[:avail_chars] + "…"
+                selected.append({**item, "formatted": formatted})
+            break
+        selected.append({**item, "formatted": formatted})
+        used_tokens += tok
+        if len(selected) >= limit:
+            break
+
+    return selected
+
+
 def _norm_for_dedup(text: str) -> str:
     return _NORM_DEDUP_RE.sub("", (text or "").lower())
 

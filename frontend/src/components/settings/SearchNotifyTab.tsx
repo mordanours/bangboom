@@ -34,8 +34,6 @@ export function SearchNotifyTab({
     setError(null);
     try {
       await api.updateSettings({
-        daily_token_cap: settings.daily_token_cap,
-        max_tool_steps: settings.max_tool_steps,
         search_provider: searchProvider,
         ...(searchKey.trim() ? { search_api_key: searchKey.trim() } : {}),
         searxng_base_url: searxngUrl,

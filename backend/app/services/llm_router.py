@@ -11,13 +11,18 @@ from urllib.parse import urlparse
 import httpx
 
 from app import config
-from app.db.database import get_conn, get_setting
+from app.db.database import get_conn, get_setting, new_id
 from app.services import pc_bridge
+from app.services.quota_pricing import CostBreakdown, DEFAULT_USER_QUOTA_CNY, calculate_cost
 from app.services.security import decrypt_secret
 
 
 class BudgetExceededError(RuntimeError):
     """Raised when daily token consumption hits configured cap."""
+
+
+class QuotaExceededError(BudgetExceededError):
+    """Raised when a user's CNY quota for shared API access is exhausted."""
 
 
 class ProviderNotConfiguredError(RuntimeError):
@@ -45,6 +50,7 @@ class LLMResponse:
     tool_calls: list[ToolCallItem] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_input_tokens: int = 0
     model: str = ""
     provider_id: str = ""
 
@@ -377,6 +383,37 @@ def estimate_tokens(text: str) -> int:
     return max(1, int(len(text) / 1.6))
 
 
+def estimate_messages_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[ToolSpec] | None = None,
+) -> int:
+    """Estimate total prompt tokens across messages + tool schemas without inflating on base64 images."""
+    total = 0
+    for msg in messages:
+        total += 4  # per-message framing overhead
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "tool" and isinstance(content, str) and "data_b64" in content:
+            try:
+                parsed = json.loads(content)
+                if isinstance(parsed, dict) and isinstance(parsed.get("screenshot"), dict) and "data_b64" in parsed["screenshot"]:
+                    stripped = dict(parsed)
+                    shot = dict(parsed["screenshot"])
+                    shot.pop("data_b64", None)
+                    stripped["screenshot"] = shot
+                    total += _estimate_payload_tokens(stripped) + IMAGE_FALLBACK_TOKEN_ESTIMATE
+                    continue
+            except json.JSONDecodeError:
+                pass
+        total += _estimate_payload_tokens(content)
+        if msg.get("tool_calls"):
+            total += _estimate_payload_tokens(msg["tool_calls"])
+    if tools:
+        for t in tools:
+            total += estimate_tokens(t.name) + estimate_tokens(t.description) + _estimate_payload_tokens(t.parameters) + 12
+    return total
+
+
 def _safe_parse_json(raw: str | dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
@@ -506,8 +543,8 @@ def check_daily_budget(user_id: str | None = None) -> None:
     usage = get_today_usage_summary(user_id=user_id)
     if usage["total_tokens"] >= usage["daily_token_cap"]:
         raise BudgetExceededError(
-            f"已触及今日 Token 防烧钱上限（{usage['total_tokens']} / {usage['daily_token_cap']}）。"
-            "请在「系统设置」中调高每日上限，或等待明日 00:00（东八区）自动重置。"
+            f"已触及今日 Token 上限（{usage['total_tokens']} / {usage['daily_token_cap']}），"
+            "将于明日 00:00（东八区）自动重置。"
         )
 
 
@@ -534,6 +571,262 @@ def record_token_usage(
         )
 
 
+def parse_shared_user_ids(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    return out
+
+
+def get_user_quota_status(user_id: str | None = None) -> dict[str, Any]:
+    uid = _resolve_uid(user_id)
+    today = get_today_cst()
+    with get_conn() as conn:
+        user_row = conn.execute(
+            "SELECT id, role, quota_cny, used_cny, quota_reset_at FROM users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+        agg = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_calls,
+                COALESCE(SUM(tokens), 0) AS total_tokens,
+                COALESCE(SUM(cost_cny), 0.0) AS lifetime_cost_cny
+            FROM usage_log
+            WHERE user_id = ?
+            """,
+            (uid,),
+        ).fetchone()
+        today_agg = conn.execute(
+            """
+            SELECT COALESCE(SUM(cost_cny), 0.0) AS today_cost_cny
+            FROM usage_log
+            WHERE user_id = ? AND SUBSTR(created_at, 1, 10) = ?
+            """,
+            (uid, today),
+        ).fetchone()
+
+    role = user_row["role"] if user_row else ("admin" if uid == config.DEFAULT_ADMIN_USER_ID else "user")
+    raw_quota = user_row["quota_cny"] if user_row else (None if role == "admin" else DEFAULT_USER_QUOTA_CNY)
+    used_cny = float(user_row["used_cny"] or 0.0) if user_row else 0.0
+    quota_reset_at = user_row["quota_reset_at"] if user_row else None
+
+    unlimited = role == "admin" or raw_quota is None
+    quota_cny = None if unlimited else float(raw_quota)
+    remaining_cny = None if unlimited else max(0.0, round(quota_cny - used_cny, 6))
+    exceeded = (not unlimited) and (used_cny >= quota_cny)
+
+    return {
+        "quota_cny": None if quota_cny is None else round(quota_cny, 4),
+        "used_cny": round(used_cny, 6),
+        "remaining_cny": None if remaining_cny is None else round(remaining_cny, 6),
+        "unlimited": unlimited,
+        "exceeded": exceeded,
+        "quota_reset_at": quota_reset_at,
+        "total_calls": int(agg["total_calls"] or 0) if agg else 0,
+        "total_tokens": int(agg["total_tokens"] or 0) if agg else 0,
+        "lifetime_cost_cny": round(float(agg["lifetime_cost_cny"] or 0.0), 6) if agg else 0.0,
+        "today_cost_cny": round(float(today_agg["today_cost_cny"] or 0.0), 6) if today_agg else 0.0,
+    }
+
+
+def check_user_quota(user_id: str | None = None) -> None:
+    uid = _resolve_uid(user_id)
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT role, quota_cny, used_cny FROM users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+    if not row:
+        return
+    if row["role"] == "admin" or row["quota_cny"] is None:
+        return
+    quota_cny = float(row["quota_cny"])
+    used_cny = float(row["used_cny"] or 0.0)
+    if used_cny >= quota_cny:
+        raise QuotaExceededError(
+            f"额度已用完，请联系管理员（已用 ¥{used_cny:.4f} / 总额度 ¥{quota_cny:.2f}）。"
+            "如需继续使用，请联系管理员调整额度或在「系统设置」配置自己的 API Key。"
+        )
+
+
+def record_usage_log(
+    *,
+    user_id: str | None = None,
+    provider_id: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_input_tokens: int = 0,
+    is_shared: bool = False,
+    deduct_quota: bool = False,
+) -> CostBreakdown:
+    uid = _resolve_uid(user_id)
+    now_dt = config.now_cst()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    breakdown = calculate_cost(
+        model=model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cached_input_tokens=cached_input_tokens,
+        at=now_dt,
+    )
+    log_id = new_id("usg")
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO usage_log
+            (id, user_id, provider_id, is_shared, model, pricing_tier, fallback_used, is_peak,
+             prompt_tokens, prompt_cache_hit_tokens, completion_tokens, tokens,
+             cost_usd, cost_cny, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                log_id,
+                uid,
+                provider_id,
+                1 if is_shared else 0,
+                breakdown.model,
+                breakdown.pricing_tier,
+                1 if breakdown.fallback_used else 0,
+                1 if breakdown.is_peak else 0,
+                breakdown.prompt_tokens,
+                breakdown.cached_input_tokens,
+                breakdown.completion_tokens,
+                breakdown.total_tokens,
+                breakdown.cost_usd,
+                breakdown.cost_cny,
+                now_iso,
+            ),
+        )
+        if deduct_quota and breakdown.cost_cny > 0:
+            conn.execute(
+                """
+                UPDATE users
+                SET used_cny = used_cny + ?, updated_at = ?
+                WHERE id = ? AND role != 'admin'
+                """,
+                (breakdown.cost_cny, now_iso, uid),
+            )
+    return breakdown
+
+
+def find_shared_provider_for_user(user_id: str | None = None) -> dict[str, Any] | None:
+    """Return an admin-shared usable provider available to `user_id`, or None."""
+    uid = _resolve_uid(user_id)
+    with get_conn() as conn:
+        user_row = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
+        if user_row and user_row["role"] == "admin":
+            return None
+        rows = conn.execute(
+            """
+            SELECT p.*
+            FROM llm_providers p
+            JOIN users u ON u.id = p.user_id
+            WHERE u.role = 'admin'
+              AND u.enabled = 1
+              AND p.enabled = 1
+              AND p.share_mode IN ('all', 'selected')
+            ORDER BY p.is_default DESC, p.updated_at DESC
+            """
+        ).fetchall()
+
+    selected_match: dict[str, Any] | None = None
+    all_match: dict[str, Any] | None = None
+
+    for row in rows:
+        data = dict(row)
+        api_key = decrypt_secret(data.get("api_key_enc", ""))
+        if data["protocol"] in {"openai", "anthropic"} and not api_key:
+            continue
+        data["api_key"] = api_key
+        data["is_shared"] = True
+        data["owner_user_id"] = data["user_id"]
+
+        mode = data.get("share_mode") or "none"
+        if mode == "selected":
+            allowed_ids = parse_shared_user_ids(data.get("shared_user_ids_json"))
+            if uid in allowed_ids and selected_match is None:
+                selected_match = data
+        elif mode == "all" and all_match is None:
+            all_match = data
+
+    return selected_match or all_match
+
+
+def _find_own_configured_provider(rows: list[Any]) -> dict[str, Any] | None:
+    """Return the user's own usable provider if configured (default first, then any keyed provider)."""
+    if not rows:
+        return None
+
+    first = dict(rows[0])
+    first_key = decrypt_secret(first.get("api_key_enc", ""))
+    if first["protocol"] == "ollama" and bool(first.get("is_default")):
+        first["api_key"] = first_key
+        first["is_shared"] = False
+        first["owner_user_id"] = first["user_id"]
+        return first
+    if first["protocol"] in {"openai", "anthropic"} and first_key:
+        first["api_key"] = first_key
+        first["is_shared"] = False
+        first["owner_user_id"] = first["user_id"]
+        return first
+
+    for row in rows[1:]:
+        data = dict(row)
+        api_key = decrypt_secret(data.get("api_key_enc", ""))
+        if data["protocol"] in {"openai", "anthropic"} and api_key:
+            data["api_key"] = api_key
+            data["is_shared"] = False
+            data["owner_user_id"] = data["user_id"]
+            return data
+    return None
+
+
+def get_shared_provider_public_info(user_id: str | None = None) -> dict[str, Any]:
+    """Return safe, key-free metadata describing whether a shared provider is available/active."""
+    uid = _resolve_uid(user_id)
+    shared = find_shared_provider_for_user(uid)
+    if not shared:
+        return {
+            "available": False,
+            "using_shared": False,
+            "name": None,
+            "protocol": None,
+            "fast_model": None,
+            "strong_model": None,
+        }
+    with get_conn() as conn:
+        own_rows = conn.execute(
+            "SELECT * FROM llm_providers WHERE enabled = 1 AND user_id = ? ORDER BY is_default DESC, created_at ASC",
+            (uid,),
+        ).fetchall()
+    has_own = _find_own_configured_provider(own_rows) is not None
+    return {
+        "available": True,
+        "using_shared": not has_own,
+        "name": shared["name"],
+        "protocol": shared["protocol"],
+        "fast_model": shared["fast_model"],
+        "strong_model": shared["strong_model"],
+    }
+
+
 def load_provider(provider_id: str | None = None, user_id: str | None = None) -> dict[str, Any]:
     uid = _resolve_uid(user_id)
     with get_conn() as conn:
@@ -542,16 +835,38 @@ def load_provider(provider_id: str | None = None, user_id: str | None = None) ->
                 "SELECT * FROM llm_providers WHERE id = ? AND user_id = ?",
                 (provider_id, uid),
             ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT * FROM llm_providers WHERE enabled = 1 AND user_id = ? ORDER BY is_default DESC, created_at ASC LIMIT 1",
-                (uid,),
-            ).fetchone()
-    if not row:
-        raise ProviderNotConfiguredError("未找到可用的模型服务商配置，请先在「系统设置」中添加。")
-    data = dict(row)
-    data["api_key"] = decrypt_secret(data.get("api_key_enc", ""))
-    return data
+            if not row:
+                raise ProviderNotConfiguredError("未找到可用的模型服务商配置，请先在「系统设置」中添加。")
+            data = dict(row)
+            data["api_key"] = decrypt_secret(data.get("api_key_enc", ""))
+            data["is_shared"] = False
+            data["owner_user_id"] = data["user_id"]
+            return data
+
+        own_rows = conn.execute(
+            "SELECT * FROM llm_providers WHERE enabled = 1 AND user_id = ? ORDER BY is_default DESC, created_at ASC",
+            (uid,),
+        ).fetchall()
+
+    # 1. User's own configured provider always takes priority.
+    own_configured = _find_own_configured_provider(own_rows)
+    if own_configured is not None:
+        return own_configured
+
+    # 2. Fall back to an admin-shared provider if available for this user.
+    shared = find_shared_provider_for_user(uid)
+    if shared is not None:
+        return shared
+
+    # 3. Preserve legacy error behavior by returning the unconfigured starter provider if present.
+    if own_rows:
+        data = dict(own_rows[0])
+        data["api_key"] = decrypt_secret(data.get("api_key_enc", ""))
+        data["is_shared"] = False
+        data["owner_user_id"] = data["user_id"]
+        return data
+
+    raise ProviderNotConfiguredError("未找到可用的模型服务商配置，请先在「系统设置」中添加。")
 
 
 def _messages_to_openai(
@@ -771,6 +1086,9 @@ class OpenAICompatibleAdapter:
             "stream": True,
             "temperature": temperature,
         }
+        host = (urlparse(url).hostname or "").lower()
+        if host.endswith("deepseek.com") or host.endswith("openai.com"):
+            payload["stream_options"] = {"include_usage": True}
         if tools:
             payload["tools"] = _tools_to_openai(tools)
             payload["tool_choice"] = "auto"
@@ -782,6 +1100,7 @@ class OpenAICompatibleAdapter:
         tool_last_reported: dict[int, int] = {}
         input_tokens = 0
         output_tokens = 0
+        cached_input_tokens = 0
 
         async with httpx.AsyncClient(timeout=_streaming_timeout(), transport=transport) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
@@ -807,6 +1126,13 @@ class OpenAICompatibleAdapter:
                     if isinstance(usage, dict):
                         input_tokens = max(input_tokens, int(usage.get("prompt_tokens") or 0))
                         output_tokens = max(output_tokens, int(usage.get("completion_tokens") or 0))
+                        raw_cache_hit = usage.get("prompt_cache_hit_tokens")
+                        if raw_cache_hit is None:
+                            details = usage.get("prompt_tokens_details")
+                            if isinstance(details, dict):
+                                raw_cache_hit = details.get("cached_tokens")
+                        if raw_cache_hit is not None:
+                            cached_input_tokens = max(cached_input_tokens, int(raw_cache_hit or 0))
 
                     choices = chunk.get("choices") or []
                     if not choices:
@@ -867,6 +1193,7 @@ class OpenAICompatibleAdapter:
             tool_calls=tool_calls,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
             model=model,
             provider_id=provider["id"],
         )
@@ -897,9 +1224,15 @@ class AnthropicAdapter:
             messages,
             supports_vision=vision_enabled,
         )
+        model_lower = (model or "").lower()
+        anthropic_max_tokens = (
+            8192
+            if any(k in model_lower for k in ("3-5", "3.5", "3-7", "3.7", "claude-4", "sonnet-4", "opus-4", "haiku-4"))
+            else 4096
+        )
         payload: dict[str, Any] = {
             "model": model,
-            "max_tokens": 4096,
+            "max_tokens": anthropic_max_tokens,
             "messages": anthropic_msgs,
             "stream": True,
             "temperature": temperature,
@@ -916,6 +1249,7 @@ class AnthropicAdapter:
         tool_last_reported: dict[int, int] = {}
         input_tokens = 0
         output_tokens = 0
+        cached_input_tokens = 0
 
         async with httpx.AsyncClient(timeout=_streaming_timeout(), transport=transport) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
@@ -938,7 +1272,11 @@ class AnthropicAdapter:
                     etype = evt.get("type")
                     if etype == "message_start":
                         usage = (evt.get("message") or {}).get("usage") or {}
-                        input_tokens = max(input_tokens, int(usage.get("input_tokens") or 0))
+                        raw_in = int(usage.get("input_tokens") or 0)
+                        raw_cache_read = int(usage.get("cache_read_input_tokens") or 0)
+                        raw_cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+                        input_tokens = max(input_tokens, raw_in + raw_cache_read + raw_cache_create)
+                        cached_input_tokens = max(cached_input_tokens, raw_cache_read)
                     elif etype == "message_delta":
                         usage = evt.get("usage") or {}
                         output_tokens = max(output_tokens, int(usage.get("output_tokens") or 0))
@@ -1005,6 +1343,7 @@ class AnthropicAdapter:
             tool_calls=tool_calls,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
             model=model,
             provider_id=provider["id"],
         )
@@ -1352,6 +1691,10 @@ async def stream_turn(
             check_daily_budget(user_id=uid)
 
         provider = provider_override if provider_override is not None else load_provider(provider_id, user_id=uid)
+        is_shared_provider = bool(provider.get("is_shared"))
+        if not skip_budget_check and is_shared_provider:
+            check_user_quota(user_id=uid)
+
         protocol = provider["protocol"]
         if protocol not in ADAPTERS:
             raise RuntimeError(f"不支持的模型协议: {protocol}")
@@ -1389,6 +1732,16 @@ async def stream_turn(
             response.output_tokens,
             tool_steps=tool_steps_delta,
             user_id=uid,
+        )
+        record_usage_log(
+            user_id=uid,
+            provider_id=provider["id"],
+            model=response.model or model,
+            prompt_tokens=response.input_tokens,
+            completion_tokens=response.output_tokens,
+            cached_input_tokens=response.cached_input_tokens,
+            is_shared=is_shared_provider,
+            deduct_quota=is_shared_provider and not skip_budget_check,
         )
         return response
 

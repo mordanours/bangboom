@@ -1,9 +1,11 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
-import { Check, Copy, Loader2, Plus, RefreshCw, Ticket, Trash2 } from "lucide-react";
+import { FormEvent, Fragment, useCallback, useEffect, useState } from "react";
+import { Check, Copy, Loader2, Plus, RefreshCw, RotateCcw, Ticket, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
-import { formatAgo, formatTokens } from "../../lib/format";
-import type { InviteCodeItem, ManagedUserItem } from "../../lib/types";
+import { formatAgo, formatTokens, formatWhen } from "../../lib/format";
+import type { InviteCodeItem, ManagedUserItem, UsageLogItem } from "../../lib/types";
 import { ConfirmButton, InlineAlert, SavedBadge, useSavedFlash } from "./shared";
+
+const QUOTA_PRESETS = [3, 5, 10, 20];
 
 export function MembersTab({ selfUserId }: { selfUserId: string }) {
   const [invites, setInvites] = useState<InviteCodeItem[]>([]);
@@ -11,6 +13,7 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [createdBadge, flashCreated] = useSavedFlash();
+  const [quotaSaved, flashQuotaSaved] = useSavedFlash();
 
   const [showCreate, setShowCreate] = useState(false);
   const [label, setLabel] = useState("");
@@ -20,6 +23,14 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busyInviteId, setBusyInviteId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+
+  // Quota editor & usage log state
+  const [editingQuotaUserId, setEditingQuotaUserId] = useState<string | null>(null);
+  const [quotaDraftValue, setQuotaDraftValue] = useState("3.00");
+  const [quotaDraftUnlimited, setQuotaDraftUnlimited] = useState(false);
+  const [expandedUsageUserId, setExpandedUsageUserId] = useState<string | null>(null);
+  const [usageLogsByUser, setUsageLogsByUser] = useState<Record<string, UsageLogItem[]>>({});
+  const [loadingUsageUserId, setLoadingUsageUserId] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -98,6 +109,72 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
       setError(err instanceof Error ? err.message : "更新成员状态失败");
     } finally {
       setBusyUserId(null);
+    }
+  };
+
+  const openQuotaEditor = (user: ManagedUserItem) => {
+    if (editingQuotaUserId === user.id) {
+      setEditingQuotaUserId(null);
+      return;
+    }
+    setEditingQuotaUserId(user.id);
+    setQuotaDraftUnlimited(user.unlimited);
+    setQuotaDraftValue(user.quota_cny !== null ? user.quota_cny.toFixed(2) : "3.00");
+  };
+
+  const handleSaveUserQuota = async (user: ManagedUserItem) => {
+    setBusyUserId(user.id);
+    setError(null);
+    try {
+      if (quotaDraftUnlimited) {
+        await api.updateUser(user.id, { unlimited_quota: true });
+      } else {
+        const parsed = Number(quotaDraftValue);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100000) {
+          setError("请输入有效的额度金额（0 ~ 100000 元）");
+          return;
+        }
+        await api.updateUser(user.id, { quota_cny: parsed, unlimited_quota: false });
+      }
+      setEditingQuotaUserId(null);
+      await loadData();
+      flashQuotaSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "调整额度失败");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleResetUserUsage = async (user: ManagedUserItem) => {
+    setBusyUserId(user.id);
+    setError(null);
+    try {
+      await api.resetUserUsage(user.id);
+      await loadData();
+      flashQuotaSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "重置已用额度失败");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleToggleUserUsageLogs = async (user: ManagedUserItem) => {
+    if (expandedUsageUserId === user.id) {
+      setExpandedUsageUserId(null);
+      return;
+    }
+    setExpandedUsageUserId(user.id);
+    setLoadingUsageUserId(user.id);
+    setError(null);
+    try {
+      const res = await api.getUserUsage(user.id, 30);
+      setUsageLogsByUser((prev) => ({ ...prev, [user.id]: res.logs || [] }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载用量明细失败");
+    } finally {
+      setLoadingUsageUserId(null);
     }
   };
 
@@ -262,74 +339,258 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
         )}
       </section>
 
-      {/* Registered Users */}
+      {/* Registered Users & Quota Management */}
       <section className="space-y-3">
         <div className="section-head">
           <span className="name">
-            成员
+            成员与额度
             {users.length > 0 && <span className="count">{users.length}</span>}
           </span>
+          <SavedBadge visible={quotaSaved} label="已更新" />
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left">
             <thead>
               <tr className="border-b border-line text-[12px] text-subtle">
-                <th className="py-2 pr-3 font-medium">用户名</th>
-                <th className="py-2 pr-3 font-medium">昵称</th>
-                <th className="py-2 pr-3 font-medium">角色</th>
-                <th className="py-2 pr-3 text-right font-medium">今日用量</th>
-                <th className="py-2 text-right font-medium">状态</th>
+                <th className="py-2 pr-3 font-medium">成员</th>
+                <th className="py-2 pr-3 font-medium">密钥</th>
+                <th className="py-2 pr-3 text-right font-medium">用量</th>
+                <th className="py-2 pr-3 text-right font-medium">额度</th>
+                <th className="py-2 text-right font-medium">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {users.map((u) => {
                 const isProtected = u.id === "usr_admin" || u.id === selfUserId;
                 const busy = busyUserId === u.id;
+                const isEditingQuota = editingQuotaUserId === u.id;
+                const isExpandedLogs = expandedUsageUserId === u.id;
+                const userLogs = usageLogsByUser[u.id] || [];
+
                 return (
-                  <tr key={u.id} className="text-[13.5px] text-ink">
-                    <td
-                      className="num py-2.5 pr-3 text-[13px] whitespace-nowrap"
-                      title={u.last_login_at ? `上次登录 ${formatAgo(u.last_login_at)}` : "尚未登录"}
-                    >
-                      {u.username}
-                    </td>
-                    <td className="py-2.5 pr-3 text-muted whitespace-nowrap">
-                      {u.display_name || "—"}
-                    </td>
-                    <td className="py-2.5 pr-3 whitespace-nowrap">
-                      <span className={u.role === "admin" ? "chip is-solid" : "chip"}>
-                        {u.role === "admin" ? "管理员" : "成员"}
-                      </span>
-                    </td>
-                    <td className="num py-2.5 pr-3 text-right text-[12.5px] text-muted whitespace-nowrap">
-                      {formatTokens(u.today_tokens || 0)}
-                    </td>
-                    <td className="py-2.5 text-right whitespace-nowrap">
-                      {isProtected ? (
-                        <span className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
-                          <span className="dot is-ok" />
-                          当前
-                        </span>
-                      ) : u.enabled ? (
-                        <ConfirmButton
-                          label="停用"
-                          confirmLabel="确认停用？"
-                          disabled={busy}
-                          onConfirm={() => handleSetUserEnabled(u, false)}
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleSetUserEnabled(u, true)}
-                          className="btn-small"
-                        >
-                          {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : "启用"}
-                        </button>
-                      )}
-                    </td>
-                  </tr>
+                  <Fragment key={u.id}>
+                    <tr className="text-[13px] text-ink">
+                      <td
+                        className="py-2.5 pr-3 whitespace-nowrap"
+                        title={u.last_login_at ? `上次登录 ${formatAgo(u.last_login_at)}` : "尚未登录"}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className="num text-[13px] font-medium">{u.username}</span>
+                          <span className={u.role === "admin" ? "chip is-solid" : "chip"}>
+                            {u.role === "admin" ? "管理员" : "成员"}
+                          </span>
+                        </div>
+                        {u.display_name && u.display_name !== u.username && (
+                          <div className="text-[11.5px] text-subtle">{u.display_name}</div>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 pr-3 whitespace-nowrap">
+                        <span className="chip">{u.has_own_api_key ? "自有" : "共享"}</span>
+                      </td>
+
+                      <td className="num py-2.5 pr-3 text-right text-[12px] text-muted whitespace-nowrap">
+                        <div>今日 {formatTokens(u.today_tokens || 0)}</div>
+                        <div className="text-[11px] text-subtle">
+                          累计 {u.total_calls || 0} 次 · {formatTokens(u.total_tokens || 0)}
+                        </div>
+                      </td>
+
+                      <td className="num py-2.5 pr-3 text-right text-[12px] whitespace-nowrap">
+                        {u.unlimited ? (
+                          <div>
+                            <span className="text-ink">不限额</span>
+                            <div className="text-[11px] text-subtle">
+                              累计 ¥{(u.lifetime_cost_cny || 0).toFixed(4)}
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="text-ink">
+                              ¥{(u.used_cny || 0).toFixed(4)} / ¥{(u.quota_cny ?? 0).toFixed(2)}
+                            </div>
+                            <div className="text-[11px] text-subtle">
+                              {u.exceeded ? (
+                                <span className="font-medium text-danger">已用完</span>
+                              ) : (
+                                `剩 ¥${(u.remaining_cny ?? 0).toFixed(4)}`
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          {u.role !== "admin" && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => openQuotaEditor(u)}
+                                className="btn-ghost !h-[26px] !px-2 !text-[12px]"
+                              >
+                                调额
+                              </button>
+                              <ConfirmButton
+                                label="重置"
+                                confirmLabel="确认清零？"
+                                disabled={busy}
+                                icon={<RotateCcw className="h-3 w-3" />}
+                                className="!h-[26px] !px-2 !text-[12px]"
+                                onConfirm={() => handleResetUserUsage(u)}
+                              />
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleUserUsageLogs(u)}
+                            className="btn-ghost !h-[26px] !px-2 !text-[12px]"
+                          >
+                            {isExpandedLogs ? "收起" : "明细"}
+                          </button>
+                          {isProtected ? (
+                            <span className="inline-flex items-center gap-1 px-1.5 text-[12px] text-subtle">
+                              <span className="dot is-ok" />
+                              当前
+                            </span>
+                          ) : u.enabled ? (
+                            <ConfirmButton
+                              label="停用"
+                              confirmLabel="确认停用？"
+                              disabled={busy}
+                              className="!h-[26px] !px-2 !text-[12px]"
+                              onConfirm={() => handleSetUserEnabled(u, false)}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleSetUserEnabled(u, true)}
+                              className="btn-small !h-[26px] !px-2.5 !text-[12px]"
+                            >
+                              {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : "启用"}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+
+                    {isEditingQuota && (
+                      <tr className="bg-oat">
+                        <td colSpan={5} className="px-3 py-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[12.5px] text-muted">
+                                {u.username} 额度：
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={100000}
+                                step={0.5}
+                                disabled={quotaDraftUnlimited}
+                                value={quotaDraftValue}
+                                onChange={(e) => setQuotaDraftValue(e.target.value)}
+                                className="field num !min-h-[30px] !w-[92px] !bg-canvas !px-2 text-[12.5px] disabled:opacity-45"
+                              />
+                              <span className="text-[12px] text-muted">元</span>
+                              {QUOTA_PRESETS.map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => {
+                                    setQuotaDraftUnlimited(false);
+                                    setQuotaDraftValue(preset.toFixed(2));
+                                  }}
+                                  className="nav-pill !h-[24px] !px-2 !text-[11.5px]"
+                                >
+                                  ¥{preset}
+                                </button>
+                              ))}
+                              <label className="ml-1 inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-ink">
+                                <input
+                                  type="checkbox"
+                                  checked={quotaDraftUnlimited}
+                                  onChange={(e) => setQuotaDraftUnlimited(e.target.checked)}
+                                  className="accent-ink"
+                                />
+                                <span>不限额</span>
+                              </label>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingQuotaUserId(null)}
+                                className="btn-ghost !h-[28px]"
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSaveUserQuota(u)}
+                                className="btn-primary !h-[28px] !rounded-[8px] !px-3 !text-[12.5px]"
+                              >
+                                保存
+                              </button>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+
+                    {isExpandedLogs && (
+                      <tr className="bg-oat">
+                        <td colSpan={5} className="px-3 py-2.5">
+                          {loadingUsageUserId === u.id ? (
+                            <div className="space-y-1.5 py-1">
+                              <div className="skeleton h-4 w-full" />
+                              <div className="skeleton h-4 w-3/4" />
+                            </div>
+                          ) : userLogs.length === 0 ? (
+                            <div className="hint">暂无调用计费记录</div>
+                          ) : (
+                            <div className="max-h-[200px] space-y-1 overflow-y-auto">
+                              <div className="label mb-1">最近 {userLogs.length} 条调用</div>
+                              {userLogs.map((log) => (
+                                <div
+                                  key={log.id}
+                                  className="num flex flex-wrap items-center justify-between gap-2 border-b border-line py-1 text-[11.5px] text-muted last:border-b-0"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-subtle">{formatWhen(log.created_at)}</span>
+                                    <span className="text-ink">{log.model}</span>
+                                    <span className="chip !h-[18px] !text-[10.5px]">
+                                      {log.is_peak ? "高峰" : "低谷"} · {log.pricing_tier}
+                                    </span>
+                                    {log.is_shared && (
+                                      <span className="chip is-solid !h-[18px] !text-[10.5px]">
+                                        共享
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div>
+                                    <span>
+                                      入 {log.prompt_tokens}
+                                      {log.prompt_cache_hit_tokens > 0
+                                        ? ` (命中 ${log.prompt_cache_hit_tokens})`
+                                        : ""}{" "}
+                                      · 出 {log.completion_tokens}
+                                    </span>
+                                    <span className="ml-2 font-medium text-ink">
+                                      ¥{log.cost_cny.toFixed(6)}
+                                    </span>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
                 );
               })}
               {users.length === 0 && (

@@ -12,7 +12,7 @@ SCHEMA_SQL_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 DEFAULT_SETTINGS = {
     "daily_token_cap": "500000",
-    "max_tool_steps": "8",
+    "max_tool_steps": "12",
     "search_provider": "auto",
     "search_api_key_enc": "",
     "searxng_base_url": "",
@@ -187,6 +187,8 @@ _REBUILD_DDL: dict[str, tuple[str, list[str]]] = {
 _MULTI_TENANT_INDEX_SQL = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username))",
     "CREATE INDEX IF NOT EXISTS idx_llm_providers_user ON llm_providers(user_id, is_default, enabled)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_providers_share ON llm_providers(share_mode, enabled)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_log_user_time ON usage_log(user_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_spaces_user_status ON spaces(user_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_messages_user_scope_time ON messages(user_id, space_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_user_space ON artifacts(user_id, space_id)",
@@ -293,6 +295,19 @@ def _migrate_multi_tenant(conn: sqlite3.Connection) -> None:
     provider_cols = _table_columns(conn, "llm_providers")
     if "supports_vision" not in provider_cols:
         conn.execute("ALTER TABLE llm_providers ADD COLUMN supports_vision INTEGER DEFAULT NULL")
+    if "share_mode" not in provider_cols:
+        conn.execute("ALTER TABLE llm_providers ADD COLUMN share_mode TEXT NOT NULL DEFAULT 'none'")
+    if "shared_user_ids_json" not in provider_cols:
+        conn.execute("ALTER TABLE llm_providers ADD COLUMN shared_user_ids_json TEXT NOT NULL DEFAULT '[]'")
+
+    user_cols = _table_columns(conn, "users")
+    if "quota_cny" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN quota_cny REAL DEFAULT 3.0")
+        conn.execute("UPDATE users SET quota_cny = NULL WHERE role = 'admin'")
+    if "used_cny" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN used_cny REAL NOT NULL DEFAULT 0.0")
+    if "quota_reset_at" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN quota_reset_at TEXT")
 
     for table in _TENANT_TABLES:
         if "user_id" not in _table_columns(conn, table):
@@ -355,15 +370,20 @@ def _seed_admin_user(conn: sqlite3.Connection, now: str) -> None:
         conn.execute(
             """
             INSERT INTO users
-            (id, username, display_name, password_hash, role, enabled, created_at, updated_at)
-            VALUES (?, 'admin', '管理员', ?, 'admin', 1, ?, ?)
+            (id, username, display_name, password_hash, role, enabled, quota_cny, used_cny, created_at, updated_at)
+            VALUES (?, 'admin', '管理员', ?, 'admin', 1, NULL, 0.0, ?, ?)
             """,
             (config.DEFAULT_ADMIN_USER_ID, admin_pw_hash, now, now),
         )
-    elif admin_pw_hash and existing["password_hash"] != admin_pw_hash:
+    else:
+        if admin_pw_hash and existing["password_hash"] != admin_pw_hash:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (admin_pw_hash, now, config.DEFAULT_ADMIN_USER_ID),
+            )
         conn.execute(
-            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
-            (admin_pw_hash, now, config.DEFAULT_ADMIN_USER_ID),
+            "UPDATE users SET quota_cny = NULL WHERE id = ? AND quota_cny IS NOT NULL",
+            (config.DEFAULT_ADMIN_USER_ID,),
         )
 
 

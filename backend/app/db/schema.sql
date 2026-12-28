@@ -8,6 +8,9 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash  TEXT NOT NULL DEFAULT '',
     role           TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
     enabled        INTEGER NOT NULL DEFAULT 1,
+    quota_cny      REAL DEFAULT 3.0,
+    used_cny       REAL NOT NULL DEFAULT 0.0,
+    quota_reset_at TEXT,
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     last_login_at  TEXT
@@ -40,19 +43,21 @@ CREATE TABLE IF NOT EXISTS system_settings (
 );
 
 CREATE TABLE IF NOT EXISTS llm_providers (
-    id              TEXT PRIMARY KEY,
-    user_id         TEXT NOT NULL DEFAULT 'usr_admin',
-    name            TEXT NOT NULL,
-    protocol        TEXT NOT NULL CHECK(protocol IN ('openai', 'anthropic', 'ollama')),
-    base_url        TEXT NOT NULL,
-    api_key_enc     TEXT NOT NULL DEFAULT '',
-    fast_model      TEXT NOT NULL,
-    strong_model    TEXT NOT NULL,
-    is_default      INTEGER NOT NULL DEFAULT 0,
-    enabled         INTEGER NOT NULL DEFAULT 1,
-    supports_vision INTEGER DEFAULT NULL,
-    created_at      TEXT NOT NULL,
-    updated_at      TEXT NOT NULL
+    id                   TEXT PRIMARY KEY,
+    user_id              TEXT NOT NULL DEFAULT 'usr_admin',
+    name                 TEXT NOT NULL,
+    protocol             TEXT NOT NULL CHECK(protocol IN ('openai', 'anthropic', 'ollama')),
+    base_url             TEXT NOT NULL,
+    api_key_enc          TEXT NOT NULL DEFAULT '',
+    fast_model           TEXT NOT NULL,
+    strong_model         TEXT NOT NULL,
+    is_default           INTEGER NOT NULL DEFAULT 0,
+    enabled              INTEGER NOT NULL DEFAULT 1,
+    supports_vision      INTEGER DEFAULT NULL,
+    share_mode           TEXT NOT NULL DEFAULT 'none' CHECK(share_mode IN ('none', 'all', 'selected')),
+    shared_user_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS spaces (
@@ -166,6 +171,26 @@ CREATE TABLE IF NOT EXISTS token_usage_daily (
     tool_steps     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (date_cst, user_id, provider_id)
 );
+
+CREATE TABLE IF NOT EXISTS usage_log (
+    id                      TEXT PRIMARY KEY,
+    user_id                 TEXT NOT NULL,
+    provider_id             TEXT NOT NULL DEFAULT '',
+    is_shared               INTEGER NOT NULL DEFAULT 0,
+    model                   TEXT NOT NULL,
+    pricing_tier            TEXT NOT NULL DEFAULT 'flash',
+    fallback_used           INTEGER NOT NULL DEFAULT 0,
+    is_peak                 INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens           INTEGER NOT NULL DEFAULT 0,
+    prompt_cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens       INTEGER NOT NULL DEFAULT 0,
+    tokens                  INTEGER NOT NULL DEFAULT 0,
+    cost_usd                REAL NOT NULL DEFAULT 0.0,
+    cost_cny                REAL NOT NULL DEFAULT 0.0,
+    created_at              TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_log_user_time ON usage_log(user_id, created_at);
 
 CREATE TABLE IF NOT EXISTS progress_plans (
     id           TEXT PRIMARY KEY,

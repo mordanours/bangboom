@@ -165,7 +165,7 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
         <div className="min-w-0 flex-1 overflow-y-auto px-5 py-6 pb-12 sm:px-8">
           <div className="anim-fade mx-auto max-w-[720px]" key={currentGroup}>
             {currentGroup === "models" && (
-              <ModelsBudgetTab settings={settings} onRefresh={onRefresh} />
+              <ModelsBudgetTab settings={settings} isAdmin={isAdmin} onRefresh={onRefresh} />
             )}
             {currentGroup === "network" && (
               <SearchNotifyTab settings={settings} onRefresh={onRefresh} />
