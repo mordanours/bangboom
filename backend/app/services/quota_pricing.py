@@ -16,6 +16,7 @@ except ZoneInfoNotFoundError:
 # Configurable pricing & quota constants
 USD_TO_CNY_RATE: float = 7.2
 DEFAULT_USER_QUOTA_CNY: float = 3.0
+SHARED_WEB_SEARCH_COST_CNY: float = 0.01
 TOKENS_PER_MILLION: float = 1_000_000.0
 OFF_PEAK_MULTIPLIER: float = 0.5
 # DeepSeek prompt cache hit is billed at 10% of cache-miss input price.
@@ -158,4 +159,36 @@ def calculate_cost(
         usd_to_cny_rate=rate,
         cost_usd=total_cost_usd,
         cost_cny=total_cost_cny,
+    )
+
+
+def calculate_web_search_cost(
+    *,
+    provider: str = "deepseek",
+    cost_cny: float = SHARED_WEB_SEARCH_COST_CNY,
+    at: datetime | None = None,
+    usd_to_cny_rate: float = USD_TO_CNY_RATE,
+) -> CostBreakdown:
+    """Compute per-call CNY/USD cost for a shared web_search invocation."""
+    peak = is_peak_time(at)
+    rate = float(usd_to_cny_rate)
+    safe_cny = max(0.0, float(cost_cny))
+    safe_usd = safe_cny / rate if rate > 0 else 0.0
+    provider_norm = (provider or "deepseek").strip().lower() or "deepseek"
+    return CostBreakdown(
+        model=f"web_search:{provider_norm}",
+        pricing_tier="web_search",
+        fallback_used=False,
+        is_peak=peak,
+        prompt_tokens=0,
+        cached_input_tokens=0,
+        uncached_input_tokens=0,
+        completion_tokens=0,
+        total_tokens=0,
+        input_rate_usd_per_m=0.0,
+        cached_input_rate_usd_per_m=0.0,
+        output_rate_usd_per_m=0.0,
+        usd_to_cny_rate=rate,
+        cost_usd=safe_usd,
+        cost_cny=safe_cny,
     )

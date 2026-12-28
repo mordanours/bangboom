@@ -16,6 +16,7 @@ DEFAULT_SETTINGS = {
     "search_provider": "auto",
     "search_api_key_enc": "",
     "searxng_base_url": "",
+    "shared_search_enabled": "false",
     "feishu_webhook_url": "",
     "feishu_secret_enc": "",
     "bark_url_enc": "",

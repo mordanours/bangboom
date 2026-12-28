@@ -305,6 +305,7 @@ export interface SettingsResponse {
   has_search_key: boolean;
   search_key_masked: string;
   searxng_base_url: string;
+  shared_search_enabled?: boolean;
   feishu_webhook_url: string;
   has_feishu_secret: boolean;
   feishu_secret_masked: string;

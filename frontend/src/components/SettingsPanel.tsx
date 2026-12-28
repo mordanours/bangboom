@@ -168,7 +168,7 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
               <ModelsBudgetTab settings={settings} isAdmin={isAdmin} onRefresh={onRefresh} />
             )}
             {currentGroup === "network" && (
-              <SearchNotifyTab settings={settings} onRefresh={onRefresh} />
+              <SearchNotifyTab settings={settings} isAdmin={isAdmin} onRefresh={onRefresh} />
             )}
             {currentGroup === "connectors" && <ConnectorsTab />}
             {currentGroup === "memory" && (

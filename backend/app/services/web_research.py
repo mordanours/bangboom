@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import ipaddress
+import logging
 import re
 import socket
 from typing import Any
@@ -13,7 +14,14 @@ from bs4 import BeautifulSoup, Tag, UnicodeDammit
 
 from app import config
 from app.db.database import get_conn, get_setting
+from app.services.llm_router import (
+    QuotaExceededError,
+    check_user_quota,
+    record_shared_search_usage,
+)
 from app.services.security import decrypt_secret
+
+logger = logging.getLogger("mini-muse.web_research")
 
 _BLOCKED_NETWORKS = [
     ipaddress.ip_network("100.64.0.0/10"),      # CGNAT / Alibaba Cloud metadata 100.100.100.200
@@ -930,12 +938,94 @@ def _load_provider_key_by_host(
 
 def _load_fallback_deepseek_key(user_id: str | None = None) -> str:
     """Reuse the encrypted API key saved under the active user's DeepSeek BYOK provider."""
-    return _load_provider_key_by_host("api.deepseek.com", preferred_id="prov_deepseek", user_id=user_id)
+    return _load_provider_key_by_host("deepseek.com", preferred_id="prov_deepseek", user_id=user_id)
 
 
 def _load_fallback_zhipu_key(user_id: str | None = None) -> str:
     """Reuse the encrypted API key saved under the active user's Zhipu BYOK provider."""
     return _load_provider_key_by_host("open.bigmodel.cn", preferred_id="prov_zhipu", user_id=user_id)
+
+
+def _is_admin_user(user_id: str | None = None) -> bool:
+    uid = _resolve_uid(user_id)
+    try:
+        with get_conn() as conn:
+            row = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
+        if row:
+            return row["role"] == "admin"
+    except Exception:
+        pass
+    return uid == config.DEFAULT_ADMIN_USER_ID
+
+
+def _is_shared_search_enabled() -> bool:
+    try:
+        raw = get_setting("shared_search_enabled", "false", user_id=config.DEFAULT_ADMIN_USER_ID)
+    except TypeError:
+        raw = get_setting("shared_search_enabled", "false")
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _load_user_deepseek_provider(user_id: str | None = None) -> dict[str, Any] | None:
+    """Return a user's own DeepSeek provider (base_url matching deepseek.com, non-empty api_key_enc)."""
+    uid = _resolve_uid(user_id)
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, base_url, api_key_enc, enabled, is_default
+                FROM llm_providers
+                WHERE user_id = ? AND api_key_enc != ''
+                ORDER BY enabled DESC, is_default DESC, updated_at DESC
+                """,
+                (uid,),
+            ).fetchall()
+        for row in rows:
+            if _host_matches(row["base_url"] or "", "deepseek.com"):
+                key = (decrypt_secret(row["api_key_enc"]) or "").strip()
+                if key:
+                    return {
+                        "id": row["id"],
+                        "user_id": row["user_id"],
+                        "api_key": key,
+                    }
+    except Exception:
+        return None
+    return None
+
+
+def _load_admin_deepseek_provider() -> dict[str, Any] | None:
+    """Return an enabled admin's DeepSeek provider (base_url matching deepseek.com, non-empty api_key_enc)."""
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.id, p.user_id, p.base_url, p.api_key_enc, p.enabled, p.is_default
+                FROM llm_providers p
+                JOIN users u ON u.id = p.user_id
+                WHERE u.role = 'admin'
+                  AND u.enabled = 1
+                  AND p.api_key_enc != ''
+                ORDER BY
+                  CASE WHEN p.user_id = ? THEN 0 ELSE 1 END,
+                  p.enabled DESC,
+                  p.is_default DESC,
+                  p.updated_at DESC
+                """,
+                (config.DEFAULT_ADMIN_USER_ID,),
+            ).fetchall()
+        for row in rows:
+            if _host_matches(row["base_url"] or "", "deepseek.com"):
+                key = (decrypt_secret(row["api_key_enc"]) or "").strip()
+                if key:
+                    return {
+                        "id": row["id"],
+                        "user_id": row["user_id"],
+                        "api_key": key,
+                    }
+    except Exception:
+        return None
+    return None
 
 
 async def web_search(
@@ -954,6 +1044,8 @@ async def _web_search_scoped(
     max_results: int = 5,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
+    uid = config.get_current_user_id()
+    is_admin = _is_admin_user(uid)
     configured_provider = (get_setting("search_provider", "auto") or "auto").lower().strip()
     api_key = decrypt_secret(get_setting("search_api_key_enc", ""))
     searxng_url = (get_setting("searxng_base_url", "") or "").strip().rstrip("/")
@@ -962,6 +1054,103 @@ async def _web_search_scoped(
     auto_mode = configured_provider == "auto"
     provider = configured_provider
     auto_matched_key = ""
+
+    def _try_resolve_shared_deepseek() -> dict[str, Any] | None:
+        if is_admin or not _is_shared_search_enabled():
+            return None
+        return _load_admin_deepseek_provider()
+
+    async def _execute_deepseek_search(
+        *,
+        ds_key: str,
+        routed_from: str | None = None,
+        shared_provider_id: str = "",
+    ) -> dict[str, Any]:
+        if routed_from == "shared":
+            try:
+                check_user_quota(user_id=uid)
+            except QuotaExceededError as exc:
+                msg = f"共享搜索额度不足：{exc}"
+                logger.info("web_search blocked by quota user_id=%s routed_from=shared", uid)
+                return {
+                    "ok": False,
+                    "configured": True,
+                    "provider": "deepseek",
+                    "routed_from": "shared",
+                    "quota_exceeded": True,
+                    "results": [],
+                    "error": msg,
+                    "message": msg,
+                    "fallback_hint": _SEARCH_FALLBACK_HINT,
+                }
+
+        try:
+            async with httpx.AsyncClient(timeout=20.0, transport=transport) as client:
+                resp = await client.post(
+                    "https://api.deepseek.com/v1/tools/search",
+                    headers={"Authorization": f"Bearer {ds_key}", "Content-Type": "application/json"},
+                    json={"query": query, "count": count},
+                )
+            if resp.status_code >= 400:
+                err = _search_error_result("deepseek", f"DeepSeek 搜索返回 HTTP {resp.status_code}: {resp.text[:300]}")
+                if routed_from:
+                    err["routed_from"] = routed_from
+                return err
+            data = resp.json()
+        except httpx.HTTPError as exc:
+            err = _search_error_result("deepseek", f"DeepSeek 搜索请求失败: {exc}")
+            if routed_from:
+                err["routed_from"] = routed_from
+            return err
+        except ValueError as exc:
+            err = _search_error_result("deepseek", f"DeepSeek 搜索响应解析失败: {exc}")
+            if routed_from:
+                err["routed_from"] = routed_from
+            return err
+
+        results = [
+            {
+                "title": item.get("title", ""),
+                "url": item.get("url", ""),
+                "snippet": item.get("summary") or item.get("content") or item.get("snippet", ""),
+                "site": item.get("site_name") or urlparse(item.get("url", "")).netloc,
+                **({"date": item["date"]} if item.get("date") else {}),
+            }
+            for item in (data.get("results") or [])[:count]
+            if isinstance(item, dict)
+        ]
+
+        if routed_from == "shared":
+            breakdown = record_shared_search_usage(
+                user_id=uid,
+                provider_id=shared_provider_id,
+                search_provider="deepseek",
+                deduct_quota=True,
+            )
+            logger.info(
+                "web_search succeeded user_id=%s provider=deepseek routed_from=shared cost_cny=%.4f results=%d",
+                uid,
+                breakdown.cost_cny,
+                len(results),
+            )
+        elif routed_from:
+            logger.info(
+                "web_search succeeded user_id=%s provider=deepseek routed_from=%s results=%d",
+                uid,
+                routed_from,
+                len(results),
+            )
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "configured": True,
+            "provider": "deepseek",
+            "query": query,
+            "results": results,
+        }
+        if routed_from:
+            payload["routed_from"] = routed_from
+        return payload
 
     if auto_mode:
         active = _load_default_llm_provider()
@@ -973,6 +1162,21 @@ async def _web_search_scoped(
                 provider = "deepseek"
                 auto_matched_key = active_key
                 if not auto_matched_key:
+                    if is_admin:
+                        own_ds = _load_user_deepseek_provider(uid)
+                        if own_ds:
+                            return await _execute_deepseek_search(
+                                ds_key=own_ds["api_key"],
+                                routed_from="auto",
+                            )
+                    else:
+                        shared_ds = _try_resolve_shared_deepseek()
+                        if shared_ds:
+                            return await _execute_deepseek_search(
+                                ds_key=shared_ds["api_key"],
+                                routed_from="shared",
+                                shared_provider_id=shared_ds["id"],
+                            )
                     return {
                         "ok": False,
                         "configured": False,
@@ -986,6 +1190,13 @@ async def _web_search_scoped(
                 provider = "zhipu"
                 auto_matched_key = active_key
                 if not auto_matched_key:
+                    shared_ds = _try_resolve_shared_deepseek()
+                    if shared_ds:
+                        return await _execute_deepseek_search(
+                            ds_key=shared_ds["api_key"],
+                            routed_from="shared",
+                            shared_provider_id=shared_ds["id"],
+                        )
                     return {
                         "ok": False,
                         "configured": False,
@@ -998,6 +1209,21 @@ async def _web_search_scoped(
             elif searxng_url:
                 provider = "searxng"
             else:
+                if is_admin:
+                    own_ds = _load_user_deepseek_provider(uid)
+                    if own_ds:
+                        return await _execute_deepseek_search(
+                            ds_key=own_ds["api_key"],
+                            routed_from="auto",
+                        )
+                else:
+                    shared_ds = _try_resolve_shared_deepseek()
+                    if shared_ds:
+                        return await _execute_deepseek_search(
+                            ds_key=shared_ds["api_key"],
+                            routed_from="shared",
+                            shared_provider_id=shared_ds["id"],
+                        )
                 return {
                     "ok": False,
                     "configured": False,
@@ -1013,6 +1239,21 @@ async def _web_search_scoped(
         elif searxng_url:
             provider = "searxng"
         else:
+            if is_admin:
+                own_ds = _load_user_deepseek_provider(uid)
+                if own_ds:
+                    return await _execute_deepseek_search(
+                        ds_key=own_ds["api_key"],
+                        routed_from="auto",
+                    )
+            else:
+                shared_ds = _try_resolve_shared_deepseek()
+                if shared_ds:
+                    return await _execute_deepseek_search(
+                        ds_key=shared_ds["api_key"],
+                        routed_from="shared",
+                        shared_provider_id=shared_ds["id"],
+                    )
             return {
                 "ok": False,
                 "configured": False,
@@ -1029,6 +1270,13 @@ async def _web_search_scoped(
         # In auto mode strictly reuse the active provider's own key; in manual mode prefer this user's DeepSeek key.
         ds_key = auto_matched_key if auto_mode else (_load_fallback_deepseek_key() or api_key)
         if not ds_key:
+            shared_ds = _try_resolve_shared_deepseek()
+            if shared_ds:
+                return await _execute_deepseek_search(
+                    ds_key=shared_ds["api_key"],
+                    routed_from="shared",
+                    shared_provider_id=shared_ds["id"],
+                )
             return {
                 "ok": False,
                 "configured": False,
@@ -1037,40 +1285,21 @@ async def _web_search_scoped(
                 "message": "未找到可用的 DeepSeek API Key。请先在「系统设置 → BYOK 服务商」填写 DeepSeek Key，或在联网搜索框中单独填写。",
                 "fallback_hint": _SEARCH_FALLBACK_HINT,
             }
-        try:
-            async with httpx.AsyncClient(timeout=20.0, transport=transport) as client:
-                resp = await client.post(
-                    "https://api.deepseek.com/v1/tools/search",
-                    headers={"Authorization": f"Bearer {ds_key}", "Content-Type": "application/json"},
-                    json={"query": query, "count": count},
-                )
-            if resp.status_code >= 400:
-                return _search_error_result("deepseek", f"DeepSeek 搜索返回 HTTP {resp.status_code}: {resp.text[:300]}")
-            data = resp.json()
-        except httpx.HTTPError as exc:
-            return _search_error_result("deepseek", f"DeepSeek 搜索请求失败: {exc}")
-        except ValueError as exc:
-            return _search_error_result("deepseek", f"DeepSeek 搜索响应解析失败: {exc}")
-
-        results = [
-            {
-                "title": item.get("title", ""),
-                "url": item.get("url", ""),
-                "snippet": item.get("summary") or item.get("content") or item.get("snippet", ""),
-                "site": item.get("site_name") or urlparse(item.get("url", "")).netloc,
-                **({"date": item["date"]} if item.get("date") else {}),
-            }
-            for item in (data.get("results") or [])[:count]
-            if isinstance(item, dict)
-        ]
-        payload: dict[str, Any] = {"ok": True, "configured": True, "provider": "deepseek", "query": query, "results": results}
-        if auto_mode:
-            payload["routed_from"] = "auto"
-        return payload
+        return await _execute_deepseek_search(
+            ds_key=ds_key,
+            routed_from="auto" if auto_mode else None,
+        )
 
     if provider == "zhipu":
         zp_key = auto_matched_key if auto_mode else (_load_fallback_zhipu_key() or api_key)
         if not zp_key:
+            shared_ds = _try_resolve_shared_deepseek()
+            if shared_ds:
+                return await _execute_deepseek_search(
+                    ds_key=shared_ds["api_key"],
+                    routed_from="shared",
+                    shared_provider_id=shared_ds["id"],
+                )
             return {
                 "ok": False,
                 "configured": False,
@@ -1113,6 +1342,13 @@ async def _web_search_scoped(
 
     if provider == "bocha":
         if not api_key:
+            shared_ds = _try_resolve_shared_deepseek()
+            if shared_ds:
+                return await _execute_deepseek_search(
+                    ds_key=shared_ds["api_key"],
+                    routed_from="shared",
+                    shared_provider_id=shared_ds["id"],
+                )
             return {
                 "ok": False,
                 "configured": False,
@@ -1150,6 +1386,13 @@ async def _web_search_scoped(
 
     if provider == "tavily":
         if not api_key:
+            shared_ds = _try_resolve_shared_deepseek()
+            if shared_ds:
+                return await _execute_deepseek_search(
+                    ds_key=shared_ds["api_key"],
+                    routed_from="shared",
+                    shared_provider_id=shared_ds["id"],
+                )
             return {
                 "ok": False,
                 "configured": False,
@@ -1185,6 +1428,13 @@ async def _web_search_scoped(
 
     if provider == "searxng":
         if not searxng_url:
+            shared_ds = _try_resolve_shared_deepseek()
+            if shared_ds:
+                return await _execute_deepseek_search(
+                    ds_key=shared_ds["api_key"],
+                    routed_from="shared",
+                    shared_provider_id=shared_ds["id"],
+                )
             return {
                 "ok": False,
                 "configured": False,

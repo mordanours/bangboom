@@ -398,6 +398,8 @@ async def test_web_search_auto_routing_and_zhipu(monkeypatch):
     monkeypatch.setattr(web_research, "get_setting", lambda k, default="": state.get(k, default))
     monkeypatch.setattr(web_research, "decrypt_secret", lambda v: v)
     monkeypatch.setattr(web_research, "_load_default_llm_provider", lambda: active_holder["provider"])
+    monkeypatch.setattr(web_research, "_load_user_deepseek_provider", lambda *_a, **_k: None)
+    monkeypatch.setattr(web_research, "_load_admin_deepseek_provider", lambda *_a, **_k: None)
     monkeypatch.setattr(web_research, "_load_fallback_deepseek_key", lambda: "sk-should-not-borrow")
     monkeypatch.setattr(web_research, "_load_fallback_zhipu_key", lambda: "zp-manual-byok")
 

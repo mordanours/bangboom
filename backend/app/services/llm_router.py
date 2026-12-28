@@ -13,7 +13,13 @@ import httpx
 from app import config
 from app.db.database import get_conn, get_setting, new_id
 from app.services import pc_bridge
-from app.services.quota_pricing import CostBreakdown, DEFAULT_USER_QUOTA_CNY, calculate_cost
+from app.services.quota_pricing import (
+    CostBreakdown,
+    DEFAULT_USER_QUOTA_CNY,
+    SHARED_WEB_SEARCH_COST_CNY,
+    calculate_cost,
+    calculate_web_search_cost,
+)
 from app.services.security import decrypt_secret
 
 
@@ -711,6 +717,57 @@ def record_usage_log(
                 breakdown.cached_input_tokens,
                 breakdown.completion_tokens,
                 breakdown.total_tokens,
+                breakdown.cost_usd,
+                breakdown.cost_cny,
+                now_iso,
+            ),
+        )
+        if deduct_quota and breakdown.cost_cny > 0:
+            conn.execute(
+                """
+                UPDATE users
+                SET used_cny = used_cny + ?, updated_at = ?
+                WHERE id = ? AND role != 'admin'
+                """,
+                (breakdown.cost_cny, now_iso, uid),
+            )
+    return breakdown
+
+
+def record_shared_search_usage(
+    *,
+    user_id: str | None = None,
+    provider_id: str = "",
+    search_provider: str = "deepseek",
+    cost_cny: float = SHARED_WEB_SEARCH_COST_CNY,
+    deduct_quota: bool = True,
+) -> CostBreakdown:
+    """Record a shared web_search call in usage_log and deduct per-call cost from non-admin quota."""
+    uid = _resolve_uid(user_id)
+    now_dt = config.now_cst()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    breakdown = calculate_web_search_cost(
+        provider=search_provider,
+        cost_cny=cost_cny,
+        at=now_dt,
+    )
+    log_id = new_id("usg")
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO usage_log
+            (id, user_id, provider_id, is_shared, model, pricing_tier, fallback_used, is_peak,
+             prompt_tokens, prompt_cache_hit_tokens, completion_tokens, tokens,
+             cost_usd, cost_cny, created_at)
+            VALUES (?, ?, ?, 1, ?, ?, 0, ?, 0, 0, 0, 0, ?, ?, ?)
+            """,
+            (
+                log_id,
+                uid,
+                provider_id,
+                breakdown.model,
+                breakdown.pricing_tier,
+                1 if breakdown.is_peak else 0,
                 breakdown.cost_usd,
                 breakdown.cost_cny,
                 now_iso,

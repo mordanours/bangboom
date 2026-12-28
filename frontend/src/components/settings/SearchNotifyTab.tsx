@@ -6,14 +6,20 @@ import { InlineAlert, MoreInfo, SavedBadge, useSavedFlash } from "./shared";
 
 export function SearchNotifyTab({
   settings,
+  isAdmin = false,
   onRefresh,
 }: {
   settings: SettingsResponse;
+  isAdmin?: boolean;
   onRefresh: () => Promise<void>;
 }) {
   const [searchProvider, setSearchProvider] = useState<SearchProviderType>(settings.search_provider);
   const [searchKey, setSearchKey] = useState("");
   const [searxngUrl, setSearxngUrl] = useState(settings.searxng_base_url);
+  const [sharedSearchEnabled, setSharedSearchEnabled] = useState(
+    Boolean(settings.shared_search_enabled)
+  );
+  const [togglingSharedSearch, setTogglingSharedSearch] = useState(false);
   const [feishuWebhook, setFeishuWebhook] = useState(settings.feishu_webhook_url);
   const [feishuSecret, setFeishuSecret] = useState("");
   const [barkUrl, setBarkUrl] = useState("");
@@ -26,8 +32,31 @@ export function SearchNotifyTab({
   useEffect(() => {
     setSearchProvider(settings.search_provider);
     setSearxngUrl(settings.searxng_base_url);
+    setSharedSearchEnabled(Boolean(settings.shared_search_enabled));
     setFeishuWebhook(settings.feishu_webhook_url);
-  }, [settings.search_provider, settings.searxng_base_url, settings.feishu_webhook_url]);
+  }, [
+    settings.search_provider,
+    settings.searxng_base_url,
+    settings.shared_search_enabled,
+    settings.feishu_webhook_url,
+  ]);
+
+  const handleToggleSharedSearch = async (next: boolean) => {
+    if (!isAdmin) return;
+    setTogglingSharedSearch(true);
+    setError(null);
+    setSharedSearchEnabled(next);
+    try {
+      await api.updateSettings({ shared_search_enabled: next });
+      await onRefresh();
+      flashSaved();
+    } catch (err) {
+      setSharedSearchEnabled(!next);
+      setError(err instanceof Error ? err.message : "更新共享搜索开关失败");
+    } finally {
+      setTogglingSharedSearch(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -37,6 +66,7 @@ export function SearchNotifyTab({
         search_provider: searchProvider,
         ...(searchKey.trim() ? { search_api_key: searchKey.trim() } : {}),
         searxng_base_url: searxngUrl,
+        ...(isAdmin ? { shared_search_enabled: sharedSearchEnabled } : {}),
         feishu_webhook_url: feishuWebhook,
         ...(feishuSecret.trim() ? { feishu_secret: feishuSecret.trim() } : {}),
         ...(barkUrl.trim() ? { bark_url: barkUrl.trim() } : {}),
@@ -135,6 +165,32 @@ export function SearchNotifyTab({
             )}
           </div>
         </div>
+
+        {isAdmin && (
+          <div className="border-t border-line pt-1">
+            <div className="list-row justify-between py-2.5">
+              <div className="min-w-0 pr-3">
+                <div className="text-[14px] font-medium text-ink">
+                  允许成员借用我的 DeepSeek 搜索
+                </div>
+                <div className="hint">
+                  开启后，未自配搜索密钥的成员将自动借用你的 DeepSeek Key 联网搜索，按次估算（约 ¥0.01/次）计入其共享额度；管理员本人不扣费
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={sharedSearchEnabled}
+                aria-label="允许成员借用我的 DeepSeek 搜索"
+                disabled={saving || togglingSharedSearch}
+                onClick={() => void handleToggleSharedSearch(!sharedSearchEnabled)}
+                className="switch shrink-0"
+              >
+                <span />
+              </button>
+            </div>
+          </div>
+        )}
 
         <MoreInfo summary="搜索源选择说明">
           <p>自动模式下，DeepSeek / 智谱会直接调用各自的官方搜索接口，不会跨模型借用密钥。</p>

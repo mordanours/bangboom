@@ -5,7 +5,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from app import config
-from app.db.database import get_all_settings, get_conn, new_id, set_setting
+from app.db.database import get_all_settings, get_conn, get_setting, new_id, set_setting
 from app.models.schemas import (
     ProfileUpdateRequest,
     ProviderCreateRequest,
@@ -105,6 +105,12 @@ def _serialize_provider(row: dict, *, is_admin: bool = False) -> dict:
     }
 
 
+def _parse_bool_setting(raw: str | None, fallback: bool = False) -> bool:
+    if raw is None or not str(raw).strip():
+        return fallback
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _read_memory_doc(path, user_id: str | None = None) -> str:
     config.ensure_user_dirs(user_id)
     return path.read_text(encoding="utf-8")
@@ -130,7 +136,7 @@ async def get_settings(user: dict = Depends(require_auth)) -> dict:
             (uid,),
         ).fetchall()
 
-    return {
+    resp: dict = {
         "search_provider": raw.get("search_provider", "auto"),
         "has_search_key": bool(search_key),
         "search_key_masked": mask_secret(search_key),
@@ -153,6 +159,12 @@ async def get_settings(user: dict = Depends(require_auth)) -> dict:
         "global_memory_md": _read_memory_doc(paths["global_memory_path"], user_id=uid),
         "memory_files_dir": str(paths["memory_dir"]),
     }
+    if is_admin:
+        resp["shared_search_enabled"] = _parse_bool_setting(
+            get_setting("shared_search_enabled", "false", user_id=config.DEFAULT_ADMIN_USER_ID),
+            False,
+        )
+    return resp
 
 
 @router.put("")
@@ -161,6 +173,18 @@ async def update_settings(
     user: dict = Depends(require_auth),
 ) -> dict:
     uid = user["user_id"]
+    is_admin = user.get("role") == "admin"
+    if body.shared_search_enabled is not None:
+        if not is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="仅管理员可修改共享搜索设置",
+            )
+        set_setting(
+            "shared_search_enabled",
+            "true" if body.shared_search_enabled else "false",
+            user_id=config.DEFAULT_ADMIN_USER_ID,
+        )
     if body.search_provider is not None:
         set_setting("search_provider", body.search_provider, user_id=uid)
     if body.searxng_base_url is not None:

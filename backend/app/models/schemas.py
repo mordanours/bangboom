@@ -73,6 +73,7 @@ class SettingsUpdateRequest(BaseModel):
     search_api_key: str | None = None
     clear_search_api_key: bool = False
     searxng_base_url: str | None = None
+    shared_search_enabled: bool | None = None
     feishu_webhook_url: str | None = None
     feishu_secret: str | None = None
     clear_feishu_secret: bool = False
