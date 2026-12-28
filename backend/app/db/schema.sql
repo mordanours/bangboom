@@ -136,17 +136,19 @@ CREATE TABLE IF NOT EXISTS reminders (
 CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, trigger_at);
 
 CREATE TABLE IF NOT EXISTS tasks (
-    id           TEXT PRIMARY KEY,
-    user_id      TEXT NOT NULL DEFAULT 'usr_admin',
-    space_id     TEXT REFERENCES spaces(id) ON DELETE SET NULL,
-    title        TEXT NOT NULL,
-    kind         TEXT NOT NULL CHECK(kind IN ('chat_agent', 'space_promote', 'scheduled_job')),
-    status       TEXT NOT NULL CHECK(status IN ('running', 'waiting_approval', 'succeeded', 'failed', 'cancelled')),
-    steps_json   TEXT NOT NULL DEFAULT '[]',
-    error_text   TEXT,
-    token_total  INTEGER NOT NULL DEFAULT 0,
-    created_at   TEXT NOT NULL,
-    finished_at  TEXT
+    id             TEXT PRIMARY KEY,
+    user_id        TEXT NOT NULL DEFAULT 'usr_admin',
+    space_id       TEXT REFERENCES spaces(id) ON DELETE SET NULL,
+    parent_task_id TEXT,
+    root_task_id   TEXT,
+    title          TEXT NOT NULL,
+    kind           TEXT NOT NULL CHECK(kind IN ('chat_agent', 'space_promote', 'scheduled_job')),
+    status         TEXT NOT NULL CHECK(status IN ('running', 'waiting_approval', 'succeeded', 'failed', 'cancelled')),
+    steps_json     TEXT NOT NULL DEFAULT '[]',
+    error_text     TEXT,
+    token_total    INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL,
+    finished_at    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -161,6 +163,18 @@ CREATE TABLE IF NOT EXISTS approvals (
     created_at   TEXT NOT NULL,
     resolved_at  TEXT
 );
+
+CREATE TABLE IF NOT EXISTS task_chain_grants (
+    id                 TEXT PRIMARY KEY,
+    user_id            TEXT NOT NULL DEFAULT 'usr_admin',
+    chain_id           TEXT NOT NULL,
+    action_type        TEXT NOT NULL,
+    source_approval_id TEXT,
+    created_at         TEXT NOT NULL,
+    UNIQUE(user_id, chain_id, action_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_chain_grants_lookup ON task_chain_grants(user_id, chain_id, action_type);
 
 CREATE TABLE IF NOT EXISTS token_usage_daily (
     date_cst       TEXT NOT NULL,

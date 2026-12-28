@@ -26,7 +26,13 @@ from app.services.llm_router import estimate_messages_tokens, load_provider, str
 from app.services.progress_store import build_snapshot as build_progress_snapshot
 from app.services.sft_logger import record_sft_trajectory
 from app.services.space_app_store import get_space_app, save_space_app
-from app.services.tools import TOOL_SPECS, ToolExecContext, execute_tool, scrub_sensitive_data
+from app.services.tools import (
+    TOOL_SPECS,
+    ToolExecContext,
+    execute_tool,
+    resolve_task_chain_id,
+    scrub_sensitive_data,
+)
 from app.services.web_research import web_fetch
 
 logger = logging.getLogger("mini-muse.agent")
@@ -661,6 +667,9 @@ async def _run_agent_task_scoped(
     bus = get_or_create_bus(task_id, user_id=effective_uid)
     max_steps = max(1, min(int(get_setting("max_tool_steps", "12", user_id=effective_uid) or 12), 20))
     resume_depth = int((resume_context or {}).get("resume_depth") or 0)
+    task_chain_id = str((resume_context or {}).get("task_chain_id") or "").strip() or resolve_task_chain_id(
+        task_id, user_id=effective_uid
+    )
     ctx = ToolExecContext(
         task_id=task_id,
         current_space_id=space_id,
@@ -668,6 +677,7 @@ async def _run_agent_task_scoped(
         provider_id=provider_id,
         transport=transport,
         resume_depth=resume_depth,
+        task_chain_id=task_chain_id,
     )
 
     steps_log: list[dict[str, Any]] = []
@@ -958,7 +968,7 @@ async def _run_agent_task_scoped(
                     step_entry["summary"] = str(result.get("message") or result.get("title") or result.get("error") or "完成")[:140]
                     if tc.name in {"save_space_app", "patch_space_app"} and result.get("ok", True):
                         saved_space_app_via_tool = True
-                    if result.get("intercepted_by_sentinel"):
+                    if result.get("intercepted_by_sentinel") and not result.get("deduplicated"):
                         waiting_approval = True
                 except Exception as exc:
                     result = {"ok": False, "error": str(exc)}
@@ -1202,9 +1212,16 @@ async def _run_agent_task_scoped(
 
         now = config.now_cst_iso()
         assistant_msg_id = new_id("msg")
-        final_status = "waiting_approval" if waiting_approval else "succeeded"
 
         with get_conn() as conn:
+            if waiting_approval:
+                still_pending = conn.execute(
+                    "SELECT COUNT(*) AS c FROM approvals WHERE task_id = ? AND user_id = ? AND status = 'pending'",
+                    (task_id, effective_uid),
+                ).fetchone()["c"]
+                final_status = "waiting_approval" if still_pending > 0 else "succeeded"
+            else:
+                final_status = "succeeded"
             conn.execute(
                 """
                 INSERT INTO messages

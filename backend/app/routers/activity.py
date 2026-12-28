@@ -12,7 +12,14 @@ from app.services import agent_runner, pc_bridge, sandbox_runner
 from app.services.artifacts_store import delete_artifact_hard
 from app.services.llm_router import ProviderNotConfiguredError, QuotaExceededError, check_user_quota, load_provider
 from app.services.security import decrypt_secret, require_auth
-from app.services.tools import _validate_http_url, scrub_sensitive_data, scrub_sensitive_text
+from app.services.tools import (
+    TASK_GRANTABLE_ACTION_TYPES,
+    _validate_http_url,
+    grant_task_chain_action,
+    resolve_task_chain_id,
+    scrub_sensitive_data,
+    scrub_sensitive_text,
+)
 from app.services.vault import get_vault_credential_masked
 
 router = APIRouter(prefix="/api", tags=["activity"], dependencies=[Depends(require_auth)])
@@ -274,23 +281,199 @@ def _serialize_approval_row(row: Any) -> dict[str, Any]:
     raw_json = item.pop("payload_json", "{}")
     payload = json.loads(raw_json or "{}")
     item["payload"] = _mask_approval_payload_for_view(item["action_type"], payload)
+    item["supports_task_grant"] = item["action_type"] in TASK_GRANTABLE_ACTION_TYPES
     return item
+
+
+def _strip_resume_prefix(title: Any) -> str:
+    text = str(title or "").strip()
+    while text.startswith("续跑：") or text.startswith("续跑:"):
+        text = text[3:].strip()
+    return text
+
+
+def _reconcile_orphaned_waiting_tasks(conn, uid: str) -> None:
+    """Close waiting_approval tasks that no longer have any pending approvals."""
+    orphans = conn.execute(
+        """
+        SELECT id FROM tasks
+        WHERE user_id = ?
+          AND status = 'waiting_approval'
+          AND NOT EXISTS (
+              SELECT 1 FROM approvals a
+              WHERE a.task_id = tasks.id
+                AND a.user_id = tasks.user_id
+                AND a.status = 'pending'
+          )
+        """,
+        (uid,),
+    ).fetchall()
+    if not orphans:
+        return
+    now = config.now_cst_iso()
+    orphan_ids = [r["id"] for r in orphans]
+    placeholders = ",".join("?" for _ in orphan_ids)
+    conn.execute(
+        f"""
+        UPDATE tasks
+        SET status = 'succeeded', finished_at = COALESCE(finished_at, ?)
+        WHERE user_id = ? AND id IN ({placeholders})
+        """,
+        (now, uid, *orphan_ids),
+    )
+
+
+def _deserialize_task_row(row: Any) -> dict[str, Any]:
+    item = dict(row)
+    item["steps"] = json.loads(item.get("steps_json") or "[]")
+    return item
+
+
+def _group_tasks_by_chain(
+    raw_tasks: list[dict[str, Any]],
+    pending_by_task: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Merge approval-resumed child tasks into their root task chain so the log stays clean."""
+    chronological = sorted(raw_tasks, key=lambda t: (t.get("created_at") or "", t.get("id") or ""))
+    roots_by_id: dict[str, dict[str, Any]] = {}
+    root_order: list[str] = []
+    children_by_root: dict[str, list[dict[str, Any]]] = {}
+    deferred_children: list[dict[str, Any]] = []
+
+    # Pass 1: register all explicit root tasks first so same-second child IDs never precede their root.
+    for t in chronological:
+        tid = str(t["id"])
+        raw_root = str(t.get("root_task_id") or "").strip()
+        raw_title = str(t.get("title") or "").strip()
+        is_explicit_child = bool(raw_root and raw_root != tid)
+        is_legacy_child = not raw_root and (raw_title.startswith("续跑：") or raw_title.startswith("续跑:"))
+        if is_explicit_child or is_legacy_child:
+            deferred_children.append(t)
+            continue
+        roots_by_id[tid] = t
+        root_order.append(tid)
+        children_by_root[tid] = []
+
+    # Pass 2: attach explicit children and legacy "续跑：" rows to their root task.
+    for t in deferred_children:
+        tid = str(t["id"])
+        raw_root = str(t.get("root_task_id") or "").strip()
+        raw_title = str(t.get("title") or "").strip()
+
+        if raw_root and raw_root != tid:
+            if raw_root in roots_by_id:
+                children_by_root[raw_root].append(t)
+                continue
+            # Missing root (e.g. older than window or deleted): promote as standalone chain root with clean title.
+            roots_by_id[tid] = t
+            root_order.append(tid)
+            children_by_root[tid] = []
+            continue
+
+        # Legacy resumed rows created before root_task_id existed: title starts with "续跑："
+        base_title = _strip_resume_prefix(raw_title)
+        matched_root_id: str | None = None
+        if base_title:
+            for cand_id in reversed(root_order):
+                cand = roots_by_id[cand_id]
+                if cand.get("space_id") != t.get("space_id"):
+                    continue
+                if (cand.get("created_at") or "") > (t.get("created_at") or ""):
+                    continue
+                cand_title = _strip_resume_prefix(cand.get("title"))
+                if cand_title == base_title or cand_title.startswith(base_title) or base_title.startswith(cand_title[:48]):
+                    matched_root_id = cand_id
+                    break
+        if matched_root_id:
+            children_by_root[matched_root_id].append(t)
+            continue
+
+        roots_by_id[tid] = t
+        root_order.append(tid)
+        children_by_root[tid] = []
+
+    merged: list[dict[str, Any]] = []
+    for root_id in root_order:
+        root = roots_by_id[root_id]
+        children = children_by_root.get(root_id, [])
+        all_members = [root, *children]
+        chain_task_ids = [str(m["id"]) for m in all_members]
+        pending_ids = [
+            str(a["id"])
+            for member_id in chain_task_ids
+            for a in pending_by_task.get(member_id, [])
+        ]
+
+        latest = all_members[-1]
+        if any(m.get("status") == "running" for m in all_members):
+            agg_status = "running"
+        elif pending_ids:
+            agg_status = "waiting_approval"
+        else:
+            agg_status = str(latest.get("status") or "succeeded")
+            if agg_status == "waiting_approval":
+                agg_status = "succeeded"
+
+        total_tokens = sum(int(m.get("token_total") or 0) for m in all_members)
+        latest_activity_at = max(str(m.get("created_at") or "") for m in all_members)
+        finished_at = None if agg_status in {"running", "waiting_approval"} else latest.get("finished_at")
+        error_text = latest.get("error_text") or root.get("error_text")
+
+        resumed_items = [
+            {
+                "id": str(c["id"]),
+                "parent_task_id": c.get("parent_task_id") or root_id,
+                "root_task_id": root_id,
+                "status": "succeeded"
+                if (c.get("status") == "waiting_approval" and not pending_by_task.get(str(c["id"])))
+                else c.get("status"),
+                "steps": c.get("steps") or [],
+                "error_text": c.get("error_text"),
+                "token_total": int(c.get("token_total") or 0),
+                "created_at": c.get("created_at"),
+                "finished_at": c.get("finished_at"),
+                "resume_index": idx,
+            }
+            for idx, c in enumerate(children, start=1)
+        ]
+
+        clean_root_title = _strip_resume_prefix(root.get("title")) or "后台任务"
+        entry = {
+            **root,
+            "title": clean_root_title,
+            "parent_task_id": None,
+            "root_task_id": root_id,
+            "chain_id": root_id,
+            "chain_task_ids": chain_task_ids,
+            "pending_approval_ids": pending_ids,
+            "status": agg_status,
+            "error_text": error_text,
+            "token_total": total_tokens,
+            "finished_at": finished_at,
+            "resumed_tasks": resumed_items,
+            "latest_activity_at": latest_activity_at,
+        }
+        merged.append(entry)
+
+    merged.sort(key=lambda item: (item.get("latest_activity_at") or "", item.get("id") or ""), reverse=True)
+    return merged[:40]
 
 
 @router.get("/activity/badge")
 async def get_activity_badge(user: dict = Depends(require_auth)) -> dict:
     uid = user["user_id"]
     with get_conn() as conn:
+        _reconcile_orphaned_waiting_tasks(conn, uid)
         pending_approvals = conn.execute(
             "SELECT COUNT(*) AS c FROM approvals WHERE user_id = ? AND status = 'pending'",
             (uid,),
         ).fetchone()["c"]
         running_tasks = conn.execute(
-            "SELECT COUNT(*) AS c FROM tasks WHERE user_id = ? AND status = 'running'",
+            "SELECT COUNT(DISTINCT COALESCE(root_task_id, id)) AS c FROM tasks WHERE user_id = ? AND status = 'running'",
             (uid,),
         ).fetchone()["c"]
         waiting_approval_tasks = conn.execute(
-            "SELECT COUNT(*) AS c FROM tasks WHERE user_id = ? AND status = 'waiting_approval'",
+            "SELECT COUNT(DISTINCT COALESCE(root_task_id, id)) AS c FROM tasks WHERE user_id = ? AND status = 'waiting_approval'",
             (uid,),
         ).fetchone()["c"]
     return {
@@ -304,6 +487,7 @@ async def get_activity_badge(user: dict = Depends(require_auth)) -> dict:
 async def get_activity(user: dict = Depends(require_auth)) -> dict:
     uid = user["user_id"]
     with get_conn() as conn:
+        _reconcile_orphaned_waiting_tasks(conn, uid)
         approvals = [
             _serialize_approval_row(r)
             for r in conn.execute(
@@ -311,13 +495,31 @@ async def get_activity(user: dict = Depends(require_auth)) -> dict:
                 (uid,),
             ).fetchall()
         ]
-        tasks = [
-            {**dict(r), "steps": json.loads(r["steps_json"] or "[]")}
-            for r in conn.execute(
-                "SELECT * FROM tasks WHERE user_id = ? ORDER BY created_at DESC LIMIT 40",
-                (uid,),
+        pending_approvals_total = conn.execute(
+            "SELECT COUNT(*) AS c FROM approvals WHERE user_id = ? AND status = 'pending'",
+            (uid,),
+        ).fetchone()["c"]
+        raw_task_rows = conn.execute(
+            "SELECT * FROM tasks WHERE user_id = ? ORDER BY created_at DESC LIMIT 80",
+            (uid,),
+        ).fetchall()
+        raw_tasks = [_deserialize_task_row(r) for r in raw_task_rows]
+        fetched_ids = {str(t["id"]) for t in raw_tasks}
+        missing_roots = sorted(
+            {
+                str(t["root_task_id"])
+                for t in raw_tasks
+                if t.get("root_task_id") and str(t["root_task_id"]) not in fetched_ids
+            }
+        )
+        if missing_roots:
+            placeholders = ",".join("?" for _ in missing_roots)
+            extra_rows = conn.execute(
+                f"SELECT * FROM tasks WHERE user_id = ? AND id IN ({placeholders})",
+                (uid, *missing_roots),
             ).fetchall()
-        ]
+            raw_tasks.extend(_deserialize_task_row(r) for r in extra_rows)
+
         reminders = [
             {**dict(r), "channels": json.loads(r["channels_json"] or "[]")}
             for r in conn.execute(
@@ -325,10 +527,15 @@ async def get_activity(user: dict = Depends(require_auth)) -> dict:
                 (uid,),
             ).fetchall()
         ]
+    pending_by_task: dict[str, list[dict[str, Any]]] = {}
+    for apr in approvals:
+        if apr["status"] == "pending":
+            pending_by_task.setdefault(str(apr["task_id"]), []).append(apr)
+    tasks = _group_tasks_by_chain(raw_tasks, pending_by_task)
+
     from app.services.scheduled_jobs import list_scheduled_jobs
 
     scheduled_jobs = list_scheduled_jobs()
-    pending_approvals_count = sum(1 for a in approvals if a["status"] == "pending")
     pending_reminders_count = sum(1 for r in reminders if r["status"] == "pending")
     active_jobs_count = sum(1 for j in scheduled_jobs if j["enabled"])
     return {
@@ -337,9 +544,10 @@ async def get_activity(user: dict = Depends(require_auth)) -> dict:
         "reminders": reminders,
         "scheduled_jobs": scheduled_jobs,
         "counts": {
-            "pending_approvals": pending_approvals_count,
+            "pending_approvals": int(pending_approvals_total),
             "pending_reminders": pending_reminders_count,
             "running_tasks": sum(1 for t in tasks if t["status"] == "running"),
+            "waiting_approval_tasks": sum(1 for t in tasks if t["status"] == "waiting_approval"),
             "active_jobs": active_jobs_count,
         },
     }
@@ -383,6 +591,13 @@ async def resolve_approval(
         had_val = bool(persisted_payload.pop("value_enc", None)) or bool(persisted_payload.get("value"))
         if had_val:
             persisted_payload["value"] = "***"
+    effective_grant_scope: str | None = None
+    if body.decision == "approve":
+        if body.grant_scope == "task" and apr["action_type"] in TASK_GRANTABLE_ACTION_TYPES:
+            effective_grant_scope = "task"
+        else:
+            effective_grant_scope = "once"
+        persisted_payload["grant_scope"] = effective_grant_scope
     updated_payload = _mask_approval_payload_for_view(apr["action_type"], persisted_payload)
     target_space_id = apr.get("space_id") or payload.get("space_id") or None
     if target_space_id == "main":
@@ -390,6 +605,7 @@ async def resolve_approval(
 
     resumed_task_id: str | None = None
     resume_skipped_reason: str | None = None
+    task_chain_id = str(payload.get("task_chain_id") or "").strip()
     resume_source_msg_id = str(payload.get("source_msg_id") or "").strip()
     resume_provider_id = (str(payload.get("provider_id") or "").strip()) or None
     prev_resume_depth = int(payload.get("resume_depth") or 0)
@@ -408,6 +624,16 @@ async def resolve_approval(
         should_check_resume = False
 
     with get_conn() as conn:
+        if not task_chain_id:
+            task_chain_id = resolve_task_chain_id(apr["task_id"], user_id=uid, conn=conn)
+        if effective_grant_scope == "task":
+            grant_task_chain_action(
+                chain_id=task_chain_id,
+                action_type=apr["action_type"],
+                source_approval_id=approval_id,
+                user_id=uid,
+                conn=conn,
+            )
         if target_space_id:
             owns_space = conn.execute(
                 "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
@@ -481,19 +707,28 @@ async def resolve_approval(
                         if orig_user_row:
                             resume_source_msg_id = str(orig_user_row["id"])
 
-                    orig_task_row = conn.execute(
+                    root_task_row = conn.execute(
                         "SELECT title FROM tasks WHERE id = ? AND user_id = ?",
-                        (apr["task_id"], uid),
+                        (task_chain_id, uid),
                     ).fetchone()
-                    raw_title = str((orig_task_row["title"] if orig_task_row else "") or apr.get("risk_reason") or "审批续跑").strip()
-                    clean_title = raw_title[3:].strip() if raw_title.startswith("续跑：") else raw_title
+                    orig_task_row = (
+                        root_task_row
+                        if root_task_row
+                        else conn.execute(
+                            "SELECT title FROM tasks WHERE id = ? AND user_id = ?",
+                            (apr["task_id"], uid),
+                        ).fetchone()
+                    )
+                    raw_title = str((orig_task_row["title"] if orig_task_row else "") or apr.get("risk_reason") or "后台任务").strip()
+                    clean_title = _strip_resume_prefix(raw_title) or "后台任务"
                     resumed_task_id = new_id("tsk")
                     conn.execute(
                         """
-                        INSERT INTO tasks (id, user_id, space_id, title, kind, status, steps_json, created_at)
-                        VALUES (?, ?, ?, ?, 'chat_agent', 'running', '[]', ?)
+                        INSERT INTO tasks
+                        (id, user_id, space_id, parent_task_id, root_task_id, title, kind, status, steps_json, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, 'chat_agent', 'running', '[]', ?)
                         """,
-                        (resumed_task_id, uid, target_space_id, f"续跑：{clean_title[:52]}", now),
+                        (resumed_task_id, uid, target_space_id, apr["task_id"], task_chain_id, clean_title[:60], now),
                     )
 
         updated = conn.execute(
@@ -514,16 +749,20 @@ async def resolve_approval(
                 "payload": updated_payload,
                 "execution_result": exec_result,
                 "resume_depth": prev_resume_depth + 1,
+                "task_chain_id": task_chain_id,
             },
         )
 
     approval_out = {k: v for k, v in dict(updated).items() if k != "payload_json"}
     approval_out["payload"] = updated_payload
+    approval_out["supports_task_grant"] = approval_out["action_type"] in TASK_GRANTABLE_ACTION_TYPES
 
     return {
         "ok": True,
         "approval": approval_out,
         "result": exec_result,
+        "grant_scope": effective_grant_scope,
+        "task_chain_id": task_chain_id,
         "resumed_task_id": resumed_task_id,
         "resume_skipped_reason": resume_skipped_reason,
     }

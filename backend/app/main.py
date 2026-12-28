@@ -26,6 +26,21 @@ def _cleanup_stranded_tasks() -> None:
             """,
             (now,),
         )
+        conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'succeeded',
+                finished_at = COALESCE(finished_at, ?)
+            WHERE status = 'waiting_approval'
+              AND NOT EXISTS (
+                  SELECT 1 FROM approvals a
+                  WHERE a.task_id = tasks.id
+                    AND a.user_id = tasks.user_id
+                    AND a.status = 'pending'
+              )
+            """,
+            (now,),
+        )
 
 
 @asynccontextmanager

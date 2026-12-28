@@ -623,7 +623,7 @@ async def run_scheduled_job(
                             "summary": str(tool_res.get("message") or tool_res.get("error") or "完成")[:140],
                         }
                         steps_log.append(step_entry)
-                        if tool_res.get("intercepted_by_sentinel"):
+                        if tool_res.get("intercepted_by_sentinel") and not tool_res.get("deduplicated"):
                             waiting_approval = True
                         messages.append(
                             {
@@ -706,6 +706,14 @@ async def run_scheduled_job(
                 notified = True
 
             with get_conn() as conn:
+                if task_status == "waiting_approval":
+                    still_pending = conn.execute(
+                        "SELECT COUNT(*) AS c FROM approvals WHERE task_id = ? AND user_id = ? AND status = 'pending'",
+                        (task_id, job_owner_uid),
+                    ).fetchone()["c"]
+                    if still_pending == 0:
+                        task_status = "succeeded"
+                        job_status = "succeeded"
                 conn.execute(
                     """
                     UPDATE tasks

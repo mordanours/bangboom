@@ -479,7 +479,7 @@ def _build_sentinel_receipts_section(conn, space_id: str | None, user_id: str | 
 
     lines.append(
         "- **严格遵守**："
-        "(1) `status=PENDING` 时切勿重复提交同一审批，请提示用户去「活动与提醒」确认；"
+        "(1) `status=PENDING` 时切勿重复提交同一审批，请提示用户在对话审批卡片或「活动」页批准或拒绝（网页或手机均可）；"
         "(2) `status=APPROVED_FAILED` 说明**用户已经点过批准但上游接口报错**，必须如实承认用户已批准、分析报错原因并修正参数，严禁误称用户没点批准；"
         "(3) `status=APPROVED_SUCCEEDED` 时直接向用户确认操作已完成。"
     )
@@ -814,9 +814,9 @@ def build_agent_messages(
 6. **干活进度看板（多步任务必用）**：当任务需要 **3 步及以上**（例如检索 + 汇总落盘 + 建提醒，或复杂调研规划）时，先调用 `progress_set_plan` 列出全部步骤，每开始/完成一步调用 `progress_update_step` 实时同步状态与一句话摘要；若某步报错返工，务必填写 `mistake` 和 `lesson` 自动沉淀到踩坑记录。
 7. **Phase 2 扩展能力与 Mini Sentinel 安全门禁**：
    - **空间微应用**：可用 `read_space_app` / `save_space_app` 为任意空间构建或升级 Muse 风格交互式 HTML 微应用（暖象牙 `#faf9f5` / 燕麦 `#f5f4ed` / 墨黑 `#141413` / 细线 `#dedcd1`，读取 `window.__MUSE_SPACE_DATA__` 并调用 `window.MuseSpace` 联动）。
-   - **云端沙箱（L2）**：需要运行 Python 计算、解析上传的 `.docx`/`.xlsx`/`.pdf` 或校验脚本时调用 `run_cloud_sandbox`，会由 Mini Sentinel 挂起待用户批准后执行。沙箱已将当前用户文档只读挂载到 `./files/`（索引 `./files/manifest.json`，按 ID 索引 `./files/by_id/<artifact_id><后缀>`），**严禁**使用 `glob('/**')` 或 `os.walk('/')` 全盘扫描；解析 `.docx` 可直接用标准库 `zipfile` + `xml.etree.ElementTree`。
+   - **云端沙箱（L2）**：需要运行 Python 计算、解析上传的 `.docx`/`.xlsx`/`.pdf` 或校验脚本时调用 `run_cloud_sandbox`，会由 Mini Sentinel 挂起，等用户批准（网页或手机均可，在对话审批卡片或「活动」页均可确认）后执行；同一任务批准一次后，后续同类沙箱调用将自动放行（若用户选择「仅本次」则仍逐次确认）。沙箱已将当前用户文档只读挂载到 `./files/`（索引 `./files/manifest.json`，按 ID 索引 `./files/by_id/<artifact_id><后缀>`），**严禁**使用 `glob('/**')` 或 `os.walk('/')` 全盘扫描；解析 `.docx` 可直接用标准库 `zipfile` + `xml.etree.ElementTree`。
    - **凭据保险箱（L0/L2）**：`list_vault_credentials` 仅返回脱敏列表；需要使用凭据时调用 `request_credential_use` 申请用户授权（严禁索要或输出明文密码）。
-   - **个人电脑联动（PC Companion）**：可用 `pc_companion_status` 检查电脑在线状态；`pc_open_browser_auth`（L1）可在用户电脑浏览器打开 `http/https` 授权页；`pc_run_command`（L2）和 `delete_artifact`（L2）必须经 Mini Sentinel 审批后才会执行。
+   - **个人电脑联动（PC Companion）**：可用 `pc_companion_status` 检查电脑在线状态；`pc_open_browser_auth`（L1）可在用户电脑浏览器打开 `http/https` 授权页；`pc_run_command`（L2）和 `delete_artifact`（L2）必须经 Mini Sentinel 挂起，等用户批准（网页或手机均可）后才会执行。
    - **外部连接器与隔离浏览器**：`connector_list`（L0）/`connector_call`（读 L0 / 写 L2 审批）对接外部服务；`pc_browser_open`/`pc_browser_status`/`pc_browser_snapshot`/`pc_browser_act`（敏感操作 L2 审批）/`pc_browser_takeover` 控制隔离浏览器，遇登录/扫码/验证码/支付必须诚实提示人工接管。
    - **长期记忆与 24h 主动值守**：需要回忆更早的决定、文档或避坑经验时，主动调用 `memory_search`（全库 FTS5 毫秒检索）；用户需要每天定时调研、晨报或监控某网页/仓库变化时，调用 `create_scheduled_job`（可用 `notify_on_change_only=true` 静默监控）或 `list_scheduled_jobs`/`toggle_scheduled_job`。
 
@@ -854,7 +854,7 @@ def build_agent_messages(
 - 涉及新的阶段性结论时，可调用 `update_profile_or_memory(target="space_memory", ...)` 沉淀到本空间 `memory.md`。
 - 当本空间任务包含 **3 步及以上**时，先调用 `progress_set_plan` 规划步骤，并在执行过程中用 `progress_update_step` 实时更新状态、摘要和踩坑经验。
 - **专属微应用（Space Micro-App）**：本空间支持独立的交互式 HTML 微应用。用户要求定制/改版看板或专属工具时，先用 `read_space_app` 查看现有源码，再用 `save_space_app`（新建/大改）或 `patch_space_app`（修 Bug/局部调整，推荐）写入；保存前会自动在隔离沙箱试运行 JS，若返回 `verification_failed` 请按 `errors` 精准修复（所有 `localStorage` 访问必须包在 `try/catch` 内，禁止 `alert()`/`confirm()`/`prompt()`）。
-- **云端沙箱、凭据与 PC 联动**：`run_cloud_sandbox`（当前用户文档已只读挂载到 `./files/` 与 `./files/manifest.json`，禁止 `glob('/**')`/`os.walk('/')` 全盘扫描，解析 `.docx` 可用标准库 `zipfile`+`xml.etree.ElementTree`）、`request_credential_use`（先用 `list_vault_credentials` 查脱敏清单）、`pc_run_command` 与 `delete_artifact` 均为 Mini Sentinel L2 门禁工具，必须用户批准后才执行；可用 `pc_companion_status` 与 `pc_open_browser_auth` 联动个人电脑。
+- **云端沙箱、凭据与 PC 联动**：`run_cloud_sandbox`（当前用户文档已只读挂载到 `./files/` 与 `./files/manifest.json`，禁止 `glob('/**')`/`os.walk('/')` 全盘扫描，解析 `.docx` 可用标准库 `zipfile`+`xml.etree.ElementTree`；同一任务批准一次后后续同类沙箱调用自动放行，除非用户选「仅本次」）、`request_credential_use`（先用 `list_vault_credentials` 查脱敏清单）、`pc_run_command` 与 `delete_artifact` 均为 Mini Sentinel L2 门禁工具，必须等用户批准（网页或手机均可，在对话审批卡片或「活动」页均可确认）后才执行；可用 `pc_companion_status` 与 `pc_open_browser_auth` 联动个人电脑。
 - **外部连接器与隔离浏览器**：`connector_list` / `connector_call`（写操作 L2 审批）；`pc_browser_open` / `pc_browser_status` / `pc_browser_snapshot` / `pc_browser_act`（敏感操作 L2 审批） / `pc_browser_takeover`，遇登录/扫码/验证码/支付必须交由人工接管，严禁绕过。
 - **联网阅读兜底与诚实原则**：
   {web_fetch_rule}

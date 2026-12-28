@@ -70,6 +70,7 @@ _TENANT_TABLES = (
     "reminders",
     "tasks",
     "approvals",
+    "task_chain_grants",
     "token_usage_daily",
     "progress_plans",
     "progress_lessons",
@@ -195,7 +196,9 @@ _MULTI_TENANT_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_artifacts_user_space ON artifacts(user_id, space_id)",
     "CREATE INDEX IF NOT EXISTS idx_reminders_user_due ON reminders(user_id, status, trigger_at)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_user_created ON tasks(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_user_root ON tasks(user_id, root_task_id)",
     "CREATE INDEX IF NOT EXISTS idx_approvals_user_status ON approvals(user_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_task_chain_grants_lookup ON task_chain_grants(user_id, chain_id, action_type)",
     "CREATE INDEX IF NOT EXISTS idx_progress_plans_user_space ON progress_plans(user_id, space_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_progress_lessons_user_space ON progress_lessons(user_id, space_id, scope)",
     "CREATE INDEX IF NOT EXISTS idx_credential_vault_user ON credential_vault(user_id)",
@@ -309,6 +312,12 @@ def _migrate_multi_tenant(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN used_cny REAL NOT NULL DEFAULT 0.0")
     if "quota_reset_at" not in user_cols:
         conn.execute("ALTER TABLE users ADD COLUMN quota_reset_at TEXT")
+
+    task_cols = _table_columns(conn, "tasks")
+    if "parent_task_id" not in task_cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT")
+    if "root_task_id" not in task_cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN root_task_id TEXT")
 
     for table in _TENANT_TABLES:
         if "user_id" not in _table_columns(conn, table):

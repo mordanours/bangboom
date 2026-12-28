@@ -130,6 +130,7 @@ export interface MessageAttachment {
   reason?: string;
   status?: string;
   action_type?: string;
+  supports_task_grant?: boolean;
   synced_messages?: number;
   synced_artifacts?: number;
   synced_reminders?: number;
@@ -221,13 +222,35 @@ export interface ToolStep {
   ts?: string;
 }
 
+export type ApprovalGrantScope = "task" | "once";
+
+export interface ResumedTaskItem {
+  id: string;
+  parent_task_id?: string | null;
+  root_task_id?: string | null;
+  status: "running" | "waiting_approval" | "succeeded" | "failed" | "cancelled";
+  steps: ToolStep[];
+  error_text?: string | null;
+  token_total: number;
+  created_at: string;
+  finished_at?: string | null;
+  resume_index: number;
+}
+
 export interface TaskItem {
   id: string;
   space_id: string | null;
+  parent_task_id?: string | null;
+  root_task_id?: string | null;
+  chain_id?: string;
+  chain_task_ids?: string[];
+  pending_approval_ids?: string[];
   title: string;
   kind: "chat_agent" | "space_promote" | "scheduled_job";
   status: "running" | "waiting_approval" | "succeeded" | "failed" | "cancelled";
   steps: ToolStep[];
+  resumed_tasks?: ResumedTaskItem[];
+  latest_activity_at?: string;
   error_text?: string | null;
   token_total: number;
   created_at: string;
@@ -241,6 +264,7 @@ export interface ApprovalItem {
   action_type: string;
   risk_reason: string;
   payload: Record<string, unknown>;
+  supports_task_grant?: boolean;
   status: "pending" | "approved" | "rejected" | "expired";
   created_at: string;
   resolved_at?: string | null;
@@ -278,6 +302,7 @@ export interface ActivityBadgeResponse {
 export interface ApprovalResolveResult {
   status: "approved" | "rejected" | "expired";
   alreadyResolved?: boolean;
+  grantScope?: ApprovalGrantScope | null;
   resumedTaskId?: string | null;
   resumeSkippedReason?: string | null;
 }
@@ -291,6 +316,7 @@ export interface ActivityResponse {
     pending_approvals: number;
     pending_reminders: number;
     running_tasks: number;
+    waiting_approval_tasks?: number;
     active_jobs?: number;
   };
 }

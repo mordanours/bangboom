@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Loader2, Play, Plus, Shield } from "lucide-react";
+import { ChevronDown, ChevronRight, Play, Plus, Shield } from "lucide-react";
 import { api } from "../lib/api";
 import { describeCron } from "../lib/cronSchedule";
 import {
@@ -22,172 +22,31 @@ import {
 } from "../lib/jobValidation";
 import type {
   ActivityResponse,
-  ApprovalItem,
+  ApprovalGrantScope,
   ApprovalResolveResult,
   SpaceItem,
+  ToolStep,
 } from "../lib/types";
+import { ApprovalActionCard, useApprovalResolver } from "./ApprovalActionCard";
 import { SchedulePicker } from "./SchedulePicker";
 import { SegmentedControl } from "./SegmentedControl";
-
-const APPROVAL_ACTION_LABEL: Record<string, string> = {
-  connector_call: "云端连接器写操作",
-  pc_browser_act: "本机隔离浏览器敏感操作",
-  pc_run_command: "个人电脑命令执行",
-  delete_artifact: "删除产物文件",
-  credential_use: "使用保险箱凭据",
-  request_credential_use: "使用保险箱凭据",
-};
-
-const SENSITIVE_KEY_RE =
-  /(password|passwd|pwd|secret|token|api[_-]?key|otp|pin|cvv|cvc|card|cookie|authorization|验证码|密码|口令|卡号)/i;
-const SENSITIVE_TARGET_RE =
-  /(password|passwd|pwd|otp|pin|cvv|cvc|card|secret|token|验证码|密码|口令|银行卡|卡号)/i;
-
-function truncatePreview(text: string, maxLen = 180): string {
-  return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text;
-}
-
-function sanitizePreviewValue(key: string, value: unknown): unknown {
-  if (value === null || value === undefined) return value;
-  if (SENSITIVE_KEY_RE.test(key)) {
-    return typeof value === "string" && value === "" ? "" : "••••••";
-  }
-  if (typeof value === "string") {
-    return truncatePreview(value, 160);
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, 8).map((item) => sanitizePreviewValue(key, item));
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 12)) {
-      out[k] = sanitizePreviewValue(k, v);
-    }
-    return out;
-  }
-  return value;
-}
-
-function sanitizeUrlForPreview(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      if (SENSITIVE_KEY_RE.test(key) || /^(code|state|sig|signature|key)$/i.test(key)) {
-        parsed.searchParams.set(key, "***");
-      }
-    }
-    return truncatePreview(parsed.toString(), 200);
-  } catch {
-    return truncatePreview(rawUrl, 200);
-  }
-}
-
-function formatApprovalPayload(apr: ApprovalItem) {
-  const payload = apr.payload || {};
-
-  if (apr.action_type === "connector_call") {
-    const provider = typeof payload.provider === "string" ? payload.provider : "";
-    const label = typeof payload.label === "string" ? payload.label : "";
-    const action = typeof payload.action === "string" ? payload.action : "";
-    const rawParams = payload.params;
-    const sanitizedParams =
-      rawParams && typeof rawParams === "object"
-        ? sanitizePreviewValue("params", rawParams)
-        : rawParams;
-    const paramsJson =
-      sanitizedParams !== undefined && sanitizedParams !== null
-        ? JSON.stringify(sanitizedParams, null, 2)
-        : "";
-
-    return (
-      <div className="rounded-[8px] bg-oat border border-line px-3 py-2 space-y-2 text-[12px]">
-        <div className="flex flex-wrap items-center gap-2">
-          {provider && (
-            <span className="chip num">
-              {provider}
-            </span>
-          )}
-          {label && <span className="font-medium text-ink">{label}</span>}
-          {action && (
-            <span className="code-chip">
-              {action}
-            </span>
-          )}
-        </div>
-        {paramsJson && paramsJson !== "{}" && (
-          <pre className="m-0 num text-[11.5px] leading-[1.5] text-muted max-h-[140px] overflow-auto whitespace-pre-wrap break-all">
-            {truncatePreview(paramsJson, 600)}
-          </pre>
-        )}
-      </div>
-    );
-  }
-
-  if (apr.action_type === "pc_browser_act") {
-    const action = typeof payload.action === "string" ? payload.action : "";
-    const targetLabel = typeof payload.target_label === "string" ? payload.target_label : "";
-    const ref = typeof payload.ref === "string" ? payload.ref : "";
-    const direction = typeof payload.direction === "string" ? payload.direction : "";
-    const url = typeof payload.url === "string" ? payload.url : "";
-    const hasValue = payload.value !== undefined && payload.value !== null && String(payload.value) !== "";
-    const isSensitiveInput =
-      SENSITIVE_TARGET_RE.test(targetLabel) ||
-      SENSITIVE_TARGET_RE.test(ref) ||
-      SENSITIVE_TARGET_RE.test(action);
-    const displayValue = hasValue
-      ? isSensitiveInput
-        ? "••••••"
-        : truncatePreview(String(payload.value), 120)
-      : "";
-
-    return (
-      <div className="rounded-[8px] bg-oat border border-line px-3 py-2 space-y-1.5 text-[12px]">
-        <div className="flex flex-wrap items-center gap-2">
-          {action && (
-            <span className="chip num">
-              {action}
-            </span>
-          )}
-          {(targetLabel || ref) && (
-            <span className="text-ink">
-              {targetLabel || "目标元素"}
-              {ref && (
-                <span className="num text-[11px] text-subtle ml-1.5">[{ref}]</span>
-              )}
-            </span>
-          )}
-          {direction && (
-            <span className="num text-[11px] text-subtle">方向：{direction}</span>
-          )}
-        </div>
-        {url && (
-          <div className="num text-[11.5px] text-subtle break-all">
-            地址：{sanitizeUrlForPreview(url)}
-          </div>
-        )}
-        {hasValue && (
-          <div className="num text-[11.5px] text-muted break-all">
-            内容：{displayValue}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  return null;
-}
 
 type HubView = "todo" | "jobs" | "log";
 
 /** Chinese names for known tool ids; unknown ids stay raw. */
 const TOOL_LABEL: Record<string, string> = {
+  run_cloud_sandbox: "云端沙箱",
   connector_call: "云端连接器",
   pc_browser_act: "本机浏览器操作",
   pc_run_command: "本机命令",
   delete_artifact: "删除文件",
+  use_vault_credential: "使用凭据",
   credential_use: "使用凭据",
   request_credential_use: "使用凭据",
   web_search: "联网搜索",
+  web_fetch: "读取网页",
+  read_artifact: "读取文档",
+  save_artifact: "保存文档",
   progress_set_plan: "规划进度",
   progress_update_step: "更新进度",
 };
@@ -200,14 +59,33 @@ const TASK_STATUS: Record<string, { label: string; cls: string; textCls: string 
   cancelled: { label: "已取消", cls: "", textCls: "text-subtle" },
 };
 
-const APPROVAL_STATUS_META: Record<
-  "approved" | "rejected" | "expired",
-  { label: string; dotCls: string; textCls: string }
-> = {
-  approved: { label: "已批准", dotCls: "is-ok", textCls: "text-ok" },
-  rejected: { label: "已拒绝", dotCls: "is-danger", textCls: "text-danger" },
-  expired: { label: "已过期", dotCls: "", textCls: "text-subtle" },
-};
+function renderStepRows(steps: ToolStep[], keyPrefix: string) {
+  if (steps.length === 0) {
+    return <div className="text-[12px] text-subtle">无工具调用</div>;
+  }
+  return steps.map((s, idx) => {
+    const zh = TOOL_LABEL[s.tool];
+    const sd =
+      s.status === "error"
+        ? "is-danger"
+        : s.status === "running"
+          ? "is-live"
+          : s.status === "waiting_approval"
+            ? "is-warn"
+            : "is-ok";
+    return (
+      <div key={`${keyPrefix}_${s.step}_${idx}`} className="text-[12px] flex items-center gap-2">
+        <span className={`dot ${sd}`} />
+        {zh ? (
+          <span className="text-ink shrink-0">{zh}</span>
+        ) : (
+          <span className="num text-ink shrink-0">{s.tool}</span>
+        )}
+        <span className="text-muted flex-1 truncate">{s.summary || ""}</span>
+      </div>
+    );
+  });
+}
 
 const REMINDER_STATUS: Record<string, { label: string; cls: string }> = {
   pending: { label: "待触发", cls: "is-live" },
@@ -286,7 +164,8 @@ interface Props {
   onRefresh: () => Promise<void>;
   onResolveApproval: (
     id: string,
-    decision: "approve" | "reject"
+    decision: "approve" | "reject",
+    grantScope?: ApprovalGrantScope
   ) => Promise<ApprovalResolveResult>;
   onCreateReminder: (payload: {
     title: string;
@@ -326,10 +205,12 @@ export function ActivityHub({
   const [remCronError, setRemCronError] = useState<string | null>(null);
   const [spaceId, setSpaceId] = useState("");
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
-  const [busyDecisions, setBusyDecisions] = useState<Record<string, "approve" | "reject">>({});
-  const [resolvedMap, setResolvedMap] = useState<Record<string, ApprovalResolveResult>>({});
-  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
-  const inFlightApprovalsRef = useRef<Set<string>>(new Set());
+  const {
+    busyActions: busyDecisions,
+    resolvedMap,
+    errorMap: approvalErrors,
+    resolve,
+  } = useApprovalResolver(onResolveApproval);
   const [logLimit, setLogLimit] = useState(LOG_PAGE);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -351,10 +232,22 @@ export function ActivityHub({
     (a) => a.status === "pending" || Boolean(resolvedMap[a.id])
   );
   const tasks = activity?.tasks || [];
-  const activeTasks = tasks.filter(
-    (t) => t.status === "running" || t.status === "waiting_approval"
-  );
+  const runningTasks = tasks.filter((t) => t.status === "running");
+  const pendingApprovalTaskIds = new Set(pendingApprovals.map((a) => a.task_id));
+  const getTaskChainIds = (t: (typeof tasks)[number]) =>
+    t.chain_task_ids && t.chain_task_ids.length > 0
+      ? t.chain_task_ids
+      : [t.id, ...(t.resumed_tasks || []).map((r) => r.id)];
+  const activeTasks = tasks.filter((t) => {
+    if (t.status === "running") return true;
+    if (t.status === "waiting_approval") {
+      return getTaskChainIds(t).some((cid) => pendingApprovalTaskIds.has(cid));
+    }
+    return false;
+  });
   const hasActiveTasks = activeTasks.length > 0;
+  const logBadgeCount = runningTasks.length + pendingApprovals.length;
+  const hasLogBadge = logBadgeCount > 0;
   const reminders = activity?.reminders || [];
   const scheduledJobs = activity?.scheduled_jobs || [];
 
@@ -447,34 +340,6 @@ export function ActivityHub({
     } else {
       setView("todo");
       setShowNewRem(true);
-    }
-  };
-
-  const resolve = async (id: string, decision: "approve" | "reject") => {
-    if (inFlightApprovalsRef.current.has(id)) return;
-    inFlightApprovalsRef.current.add(id);
-    setBusyDecisions((prev) => ({ ...prev, [id]: decision }));
-    setApprovalErrors((prev) => {
-      if (!(id in prev)) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    try {
-      const outcome = await onResolveApproval(id, decision);
-      setResolvedMap((prev) => ({ ...prev, [id]: outcome }));
-    } catch (err) {
-      setApprovalErrors((prev) => ({
-        ...prev,
-        [id]: err instanceof Error && err.message ? err.message : "操作失败，请稍后重试",
-      }));
-    } finally {
-      inFlightApprovalsRef.current.delete(id);
-      setBusyDecisions((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
     }
   };
 
@@ -755,15 +620,13 @@ export function ActivityHub({
             onClick={() => setView("log")}
             className="inline-flex items-center gap-1.5"
           >
-            {hasActiveTasks && (
+            {hasLogBadge && (
               <span
-                className={`dot ${
-                  activeTasks.some((t) => t.status === "running") ? "is-live" : "is-warn-live"
-                }`}
+                className={`dot ${runningTasks.length > 0 ? "is-live" : "is-warn-live"}`}
               />
             )}
             后台记录
-            {hasActiveTasks && <span className="num text-[11px] opacity-75">{activeTasks.length}</span>}
+            {hasLogBadge && <span className="num text-[11px] opacity-75">{logBadgeCount}</span>}
           </button>
         </SegmentedControl>
 
@@ -844,81 +707,21 @@ export function ActivityHub({
                   )}
                 </div>
                 <div className="divide-y divide-line">
-                  {visibleApprovals.map((apr) => {
-                    const actionLabel = APPROVAL_ACTION_LABEL[apr.action_type] || apr.action_type;
-                    const busyDecision = busyDecisions[apr.id];
-                    const busy = Boolean(busyDecision);
-                    const localOutcome = resolvedMap[apr.id];
-                    const resolvedStatus =
-                      apr.status !== "pending" ? apr.status : localOutcome?.status;
-                    const statusMeta = resolvedStatus
-                      ? APPROVAL_STATUS_META[resolvedStatus]
-                      : null;
-                    const errMsg = approvalErrors[apr.id];
-                    return (
-                      <div key={apr.id} className="py-3 first:pt-0 last:pb-0 space-y-2">
-                        <div className="text-[14px] font-semibold text-ink">{apr.risk_reason}</div>
-                        <div className="flex flex-wrap items-center gap-2 text-[12px] text-subtle">
-                          <span className="chip">{actionLabel}</span>
-                          <span>{formatAgo(apr.created_at)}</span>
-                        </div>
-                        {formatApprovalPayload(apr)}
-                        {errMsg && (
-                          <div role="alert" className="text-[12px] text-danger">
-                            {errMsg}
-                          </div>
-                        )}
-                        <div className="flex items-center justify-end gap-2">
-                          {statusMeta ? (
-                            <span
-                              className={`inline-flex items-center gap-1.5 text-[12.5px] font-medium ${statusMeta.textCls}`}
-                            >
-                              <span className={`dot ${statusMeta.dotCls}`} />
-                              <span>{statusMeta.label}</span>
-                              {localOutcome?.alreadyResolved && (
-                                <span className="text-[11.5px] font-normal text-subtle">
-                                  （已同步最新状态）
-                                </span>
-                              )}
-                            </span>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void resolve(apr.id, "reject")}
-                                className="btn-small"
-                              >
-                                {busyDecision === "reject" ? (
-                                  <>
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                    <span>处理中…</span>
-                                  </>
-                                ) : (
-                                  "拒绝"
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void resolve(apr.id, "approve")}
-                                className="btn-small-dark"
-                              >
-                                {busyDecision === "approve" ? (
-                                  <>
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                    <span>处理中…</span>
-                                  </>
-                                ) : (
-                                  "允许"
-                                )}
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {visibleApprovals.map((apr) => (
+                    <ApprovalActionCard
+                      key={apr.id}
+                      variant="detail"
+                      approvalId={apr.id}
+                      actionType={apr.action_type}
+                      title={apr.risk_reason}
+                      createdAt={apr.created_at}
+                      approval={apr}
+                      busyAction={busyDecisions[apr.id]}
+                      localOutcome={resolvedMap[apr.id]}
+                      errorMessage={approvalErrors[apr.id]}
+                      onResolve={resolve}
+                    />
+                  ))}
                 </div>
               </section>
             )}
@@ -1141,16 +944,31 @@ export function ActivityHub({
               <div>
                 {tasks.slice(0, logLimit).map((t) => {
                   const expanded = expandedTaskId === t.id;
-                  const st = TASK_STATUS[t.status] || {
-                    label: t.status,
+                  const chainIds = new Set(getTaskChainIds(t));
+                  const taskApprovals = allApprovals.filter(
+                    (a) =>
+                      chainIds.has(a.task_id) &&
+                      (a.status === "pending" || Boolean(resolvedMap[a.id]))
+                  );
+                  const pendingTaskApprovals = taskApprovals.filter((a) => a.status === "pending");
+                  const effectiveStatus =
+                    t.status === "waiting_approval" && pendingTaskApprovals.length === 0
+                      ? "succeeded"
+                      : t.status;
+                  const st = TASK_STATUS[effectiveStatus] || {
+                    label: effectiveStatus,
                     cls: "",
                     textCls: "text-subtle",
                   };
                   const firstLine = (t.title || "").split("\n")[0].trim() || "（无标题）";
-                  const isLive = t.status === "running" || t.status === "waiting_approval";
+                  const isLive =
+                    effectiveStatus === "running" || effectiveStatus === "waiting_approval";
                   const elapsed = isLive
                     ? elapsedSecondsBetween(t.created_at, null, nowMs)
                     : elapsedSecondsBetween(t.created_at, t.finished_at, nowMs);
+                  const resumedList = t.resumed_tasks || [];
+                  const totalStepsCount =
+                    t.steps.length + resumedList.reduce((acc, r) => acc + r.steps.length, 0);
                   return (
                     <div key={t.id} className="border-b border-line">
                       <button
@@ -1161,20 +979,23 @@ export function ActivityHub({
                       >
                         <span className={`dot ${st.cls}`} title={st.label} aria-label={st.label} />
                         <span className="min-w-0 flex-1 text-[14px] text-ink truncate">{firstLine}</span>
+                        {resumedList.length > 0 && (
+                          <span className="chip shrink-0">含 {resumedList.length} 次续跑</span>
+                        )}
                         {t.kind === "scheduled_job" && <span className="chip">定时</span>}
                         <span className={`text-[12px] font-medium shrink-0 ${st.textCls}`}>
                           {st.label}
                         </span>
                         {isLive && elapsed !== null ? (
                           <span className="num text-[12px] text-muted shrink-0">
-                            {t.status === "waiting_approval" ? "等待" : "已运行"}{" "}
+                            {effectiveStatus === "waiting_approval" ? "等待" : "已运行"}{" "}
                             {formatElapsedSec(elapsed)}
                           </span>
                         ) : (
                           <span className="text-[12px] text-subtle shrink-0">
                             {t.finished_at && elapsed !== null
-                              ? `${formatElapsedSec(elapsed)} · ${formatAgo(t.created_at)}`
-                              : formatAgo(t.created_at)}
+                              ? `${formatElapsedSec(elapsed)} · ${formatAgo(t.latest_activity_at || t.created_at)}`
+                              : formatAgo(t.latest_activity_at || t.created_at)}
                           </span>
                         )}
                         {expanded ? (
@@ -1184,47 +1005,98 @@ export function ActivityHub({
                         )}
                       </button>
                       {expanded && (
-                        <div className="anim-fade pb-3 pl-5 space-y-1.5">
-                          <div className="text-[12px] text-subtle flex flex-wrap items-center gap-x-1.5">
-                            <span className={`font-medium ${st.textCls}`}>{st.label}</span>
-                            {isLive && elapsed !== null && (
-                              <span className="num">· 已运行 {formatElapsedSec(elapsed)}</span>
-                            )}
-                            <span>· {t.steps.length} 步</span>
-                            {t.token_total > 0 && (
-                              <span>· 消耗 {formatTokens(t.token_total)} Token</span>
-                            )}
-                          </div>
-                          {t.error_text && (
-                            <div className="text-[13px] text-ink bg-oat border border-line px-3 py-1.5 rounded-[8px]">
-                              {t.error_text}
+                        <div className="anim-fade pb-3 pl-5 space-y-2.5">
+                          {taskApprovals.length > 0 && (
+                            <div className="space-y-2">
+                              {taskApprovals.map((apr) => (
+                                <ApprovalActionCard
+                                  key={apr.id}
+                                  variant="task"
+                                  approvalId={apr.id}
+                                  actionType={apr.action_type}
+                                  title={apr.risk_reason}
+                                  createdAt={apr.created_at}
+                                  approval={apr}
+                                  busyAction={busyDecisions[apr.id]}
+                                  localOutcome={resolvedMap[apr.id]}
+                                  errorMessage={approvalErrors[apr.id]}
+                                  onResolve={resolve}
+                                />
+                              ))}
                             </div>
                           )}
-                          {t.steps.length === 0 ? (
-                            <div className="text-[12px] text-subtle">无工具调用</div>
-                          ) : (
-                            t.steps.map((s, idx) => {
-                              const zh = TOOL_LABEL[s.tool];
-                              const sd =
-                                s.status === "error"
-                                  ? "is-danger"
-                                  : s.status === "running"
-                                    ? "is-live"
-                                    : s.status === "waiting_approval"
-                                      ? "is-warn"
-                                      : "is-ok";
-                              return (
-                                <div key={`${s.step}_${idx}`} className="text-[12px] flex items-center gap-2">
-                                  <span className={`dot ${sd}`} />
-                                  {zh ? (
-                                    <span className="text-ink shrink-0">{zh}</span>
-                                  ) : (
-                                    <span className="num text-ink shrink-0">{s.tool}</span>
-                                  )}
-                                  <span className="text-muted flex-1 truncate">{s.summary || ""}</span>
-                                </div>
-                              );
-                            })
+
+                          <div className="space-y-1.5">
+                            <div className="text-[12px] text-subtle flex flex-wrap items-center gap-x-1.5">
+                              <span className={`font-medium ${st.textCls}`}>{st.label}</span>
+                              {isLive && elapsed !== null && (
+                                <span className="num">· 已运行 {formatElapsedSec(elapsed)}</span>
+                              )}
+                              <span>· 共 {totalStepsCount} 步</span>
+                              {resumedList.length > 0 && (
+                                <span>· 含 {resumedList.length} 次审批后续跑</span>
+                              )}
+                              {t.token_total > 0 && (
+                                <span>· 消耗 {formatTokens(t.token_total)} Token</span>
+                              )}
+                            </div>
+                            {t.error_text && (
+                              <div className="text-[13px] text-ink bg-oat border border-line px-3 py-1.5 rounded-[8px]">
+                                {t.error_text}
+                              </div>
+                            )}
+                            {renderStepRows(t.steps, t.id)}
+                          </div>
+
+                          {resumedList.length > 0 && (
+                            <div className="space-y-1.5 border-l border-line pl-3 pt-0.5">
+                              {resumedList.map((rt) => {
+                                const rSt = TASK_STATUS[rt.status] || {
+                                  label: rt.status,
+                                  cls: "",
+                                  textCls: "text-subtle",
+                                };
+                                const rIsLive =
+                                  rt.status === "running" || rt.status === "waiting_approval";
+                                const rElapsed = rIsLive
+                                  ? elapsedSecondsBetween(rt.created_at, null, nowMs)
+                                  : elapsedSecondsBetween(rt.created_at, rt.finished_at, nowMs);
+                                return (
+                                  <details
+                                    key={rt.id}
+                                    open={rIsLive || rt.status === "failed"}
+                                    className="text-[12px]"
+                                  >
+                                    <summary className="cursor-pointer select-none flex flex-wrap items-center gap-2 py-0.5 text-muted hover:text-ink">
+                                      <span className={`dot ${rSt.cls}`} />
+                                      <span className="font-medium text-ink">
+                                        审批后续跑 #{rt.resume_index}
+                                      </span>
+                                      <span className={rSt.textCls}>{rSt.label}</span>
+                                      <span className="text-subtle">· {rt.steps.length} 步</span>
+                                      {rElapsed !== null && (
+                                        <span className="num text-subtle">
+                                          · {formatElapsedSec(rElapsed)}
+                                        </span>
+                                      )}
+                                      {rt.token_total > 0 && (
+                                        <span className="num text-subtle">
+                                          · {formatTokens(rt.token_total)} Token
+                                        </span>
+                                      )}
+                                    </summary>
+                                    <div className="mt-1.5 pl-3 space-y-1.5">
+                                      {rt.error_text && (
+                                        <div className="text-[12px] text-ink bg-oat border border-line px-2.5 py-1 rounded-[6px]">
+                                          {rt.error_text}
+                                        </div>
+                                      )}
+                                      {renderStepRows(rt.steps, rt.id)}
+                                    </div>
+                                  </details>
+                                );
+                              })}
+                            </div>
                           )}
                         </div>
                       )}

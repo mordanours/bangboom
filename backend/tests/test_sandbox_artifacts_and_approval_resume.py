@@ -430,9 +430,14 @@ async def test_sandbox_error_feeds_back_for_retry_and_respects_loop_limit(isolat
 
     monkeypatch.setattr(agent_runner, "_RESUME_TRANSPORT_OVERRIDE", httpx.MockTransport(llm_fix_script))
 
-    r_bad = client.post("/api/approvals/apr_retry_bad/resolve", headers=headers, json={"decision": "approve"})
+    r_bad = client.post(
+        "/api/approvals/apr_retry_bad/resolve",
+        headers=headers,
+        json={"decision": "approve", "grant_scope": "once"},
+    )
     assert r_bad.status_code == 200, r_bad.text
     bad_body = r_bad.json()
+    assert bad_body["grant_scope"] == "once"
     assert bad_body["result"]["ok"] is False
     resumed_1 = bad_body["resumed_task_id"]
     assert resumed_1

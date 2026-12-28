@@ -1,6 +1,7 @@
 import type {
   ActivityBadgeResponse,
   ActivityResponse,
+  ApprovalGrantScope,
   ApprovalItem,
   ArtifactItem,
   AuthSessionResponse,
@@ -500,16 +501,25 @@ export const api = {
 
   getActivity: () => request<ActivityResponse>("/api/activity"),
   getActivityBadge: () => request<ActivityBadgeResponse>("/api/activity/badge"),
-  resolveApproval: (id: string, decision: "approve" | "reject") =>
+  resolveApproval: (
+    id: string,
+    decision: "approve" | "reject",
+    grantScope?: ApprovalGrantScope
+  ) =>
     request<{
       ok: boolean;
       approval?: ApprovalItem;
       result?: Record<string, unknown>;
+      grant_scope?: ApprovalGrantScope | null;
+      task_chain_id?: string | null;
       resumed_task_id?: string | null;
       resume_skipped_reason?: string | null;
     }>(`/api/approvals/${encodeURIComponent(id)}/resolve`, {
       method: "POST",
-      body: JSON.stringify({ decision }),
+      body: JSON.stringify({
+        decision,
+        ...(grantScope ? { grant_scope: grantScope } : {}),
+      }),
     }),
 
   getSettings: () => request<SettingsResponse>("/api/settings"),

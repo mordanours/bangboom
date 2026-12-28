@@ -23,6 +23,7 @@ import {
 import { ApiError, api, subscribeTaskStream } from "../lib/api";
 import { formatBytes, formatClock, formatDuration, formatWhen } from "../lib/format";
 import type {
+  ApprovalGrantScope,
   ApprovalItem,
   ApprovalResolveResult,
   ChatMessage,
@@ -31,6 +32,11 @@ import type {
   SpaceItem,
   ToolStep,
 } from "../lib/types";
+import {
+  ApprovalActionCard,
+  getApprovalCardMeta,
+  useApprovalResolver,
+} from "./ApprovalActionCard";
 
 interface Props {
   space: SpaceItem | null;
@@ -43,7 +49,8 @@ interface Props {
   onSpaceOrDataMutated: () => void;
   onResolveApproval: (
     approvalId: string,
-    decision: "approve" | "reject"
+    decision: "approve" | "reject",
+    grantScope?: ApprovalGrantScope
   ) => Promise<ApprovalResolveResult>;
   approvals?: ApprovalItem[];
   onRefreshMessages?: () => Promise<void> | void;
@@ -110,23 +117,6 @@ const MAIN_SUGGESTIONS = [
   "帮我调研一个新主题并存成文档",
   "围绕刚才聊的内容派生一个空间",
 ];
-
-function getApprovalMeta(att: MessageAttachment): { title: string; detail: string } {
-  const actionType = att.action_type || "";
-  const reason = att.reason || att.detail || att.description || "";
-  switch (actionType) {
-    case "delete_artifact":
-      return { title: att.title ? `删除文档「${att.title}」` : "删除文档", detail: reason };
-    case "run_cloud_sandbox":
-      return { title: "在云端沙箱运行代码", detail: reason || att.title || "" };
-    case "pc_run_command":
-      return { title: "在电脑上运行命令", detail: reason || att.title || "" };
-    case "use_vault_credential":
-      return { title: att.title ? `使用凭据「${att.title}」` : "使用凭据", detail: reason };
-    default:
-      return { title: att.title || "高风险操作", detail: reason };
-  }
-}
 
 /** One quiet line per turn: "用了 3 个工具" + chevron; expands to a plain list. */
 function ToolStepsLine({ steps }: { steps: ToolStep[] }) {
@@ -228,9 +218,6 @@ export function ChatWorkspace({
   const [uploading, setUploading] = useState(false);
   const [recording, setRecording] = useState(false);
   const [stepsExpanded, setStepsExpanded] = useState(false);
-  const [busyApprovals, setBusyApprovals] = useState<Record<string, "approve" | "reject">>({});
-  const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, ApprovalResolveResult>>({});
-  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
   const [dismissedPlanId, setDismissedPlanId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
@@ -247,7 +234,6 @@ export function ChatWorkspace({
   const streamStepsRef = useRef<ToolStep[]>([]);
   const copyTimerRef = useRef<number | null>(null);
   const lastStreamActivityRef = useRef<number>(0);
-  const inFlightApprovalsRef = useRef<Set<string>>(new Set());
 
   // Detect stalled SSE stream (>45s without any byte/heartbeat; server sends heartbeat every 20s) or browser offline.
   useEffect(() => {
@@ -590,36 +576,16 @@ export function ChatWorkspace({
     await sendMessageText(input, true);
   };
 
-  const resolveApproval = async (approvalId: string, decision: "approve" | "reject") => {
-    if (inFlightApprovalsRef.current.has(approvalId)) return;
-    inFlightApprovalsRef.current.add(approvalId);
-    setBusyApprovals((prev) => ({ ...prev, [approvalId]: decision }));
-    setApprovalErrors((prev) => {
-      if (!(approvalId in prev)) return prev;
-      const next = { ...prev };
-      delete next[approvalId];
-      return next;
-    });
-    try {
-      const outcome = await onResolveApproval(approvalId, decision);
-      setResolvedApprovals((prev) => ({ ...prev, [approvalId]: outcome }));
-      if (decision === "approve" && outcome.resumedTaskId && !sending) {
-        void attachTaskStream(outcome.resumedTaskId);
-      }
-    } catch (err) {
-      setApprovalErrors((prev) => ({
-        ...prev,
-        [approvalId]: err instanceof Error && err.message ? err.message : "操作失败，请稍后重试",
-      }));
-    } finally {
-      inFlightApprovalsRef.current.delete(approvalId);
-      setBusyApprovals((prev) => {
-        const next = { ...prev };
-        delete next[approvalId];
-        return next;
-      });
+  const {
+    busyActions: busyApprovals,
+    resolvedMap: resolvedApprovals,
+    errorMap: approvalErrors,
+    resolve: resolveApproval,
+  } = useApprovalResolver(onResolveApproval, (_id, decision, outcome) => {
+    if (decision === "approve" && outcome.resumedTaskId && !sending) {
+      void attachTaskStream(outcome.resumedTaskId);
     }
-  };
+  });
 
   const renderAttachmentCard = (att: MessageAttachment, key: string) => {
     if (att.card_type === "artifact_created" || att.card_type === "artifact_ref") {
@@ -696,94 +662,24 @@ export function ChatWorkspace({
 
     if (att.card_type === "approval_created" && att.approval_id) {
       const approvalId = att.approval_id;
-      const meta = getApprovalMeta(att);
-      const local = resolvedApprovals[approvalId];
-      const liveApproval = approvals?.find((a) => a.id === approvalId);
-      const statusText = liveApproval?.status || att.status || "";
-      const finalStatus: "approved" | "rejected" | "expired" | null =
-        local?.status ||
-        (statusText === "approved" || statusText === "succeeded"
-          ? "approved"
-          : statusText === "rejected"
-          ? "rejected"
-          : statusText === "expired"
-          ? "expired"
-          : null);
-      if (finalStatus) {
-        const label =
-          finalStatus === "approved"
-            ? "已批准"
-            : finalStatus === "expired"
-            ? "已过期"
-            : "已拒绝";
-        const dotCls =
-          finalStatus === "approved"
-            ? "is-ok"
-            : finalStatus === "rejected"
-            ? "is-danger"
-            : "";
-        return (
-          <div key={key} className="flex items-center gap-2 text-[13px] text-subtle min-w-0">
-            <span className={`dot ${dotCls}`} />
-            <span className="truncate">
-              {label} · {meta.title}
-            </span>
-          </div>
-        );
-      }
-      const busyDecision = busyApprovals[approvalId];
-      const busy = Boolean(busyDecision);
-      const errMsg = approvalErrors[approvalId];
+      const meta = getApprovalCardMeta(att);
+      const liveApproval = approvals?.find((a) => a.id === approvalId) || null;
       return (
-        <div
+        <ApprovalActionCard
           key={key}
-          className="rounded-xl bg-oat border border-line px-4 py-3 space-y-2"
-        >
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <Shield className="w-4 h-4 text-muted shrink-0" aria-hidden />
-            <div className="min-w-0 flex-1 basis-48">
-              <div className="text-[14px] font-medium text-ink truncate">{meta.title}</div>
-              {meta.detail && <div className="text-[12.5px] text-subtle truncate">{meta.detail}</div>}
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void resolveApproval(approvalId, "reject")}
-                className="btn-small"
-              >
-                {busyDecision === "reject" ? (
-                  <>
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                    <span>处理中…</span>
-                  </>
-                ) : (
-                  "拒绝"
-                )}
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void resolveApproval(approvalId, "approve")}
-                className="btn-small-dark"
-              >
-                {busyDecision === "approve" ? (
-                  <>
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                    <span>处理中…</span>
-                  </>
-                ) : (
-                  "允许"
-                )}
-              </button>
-            </div>
-          </div>
-          {errMsg && (
-            <div role="alert" className="text-[12px] text-danger">
-              {errMsg}
-            </div>
-          )}
-        </div>
+          variant="chat"
+          approvalId={approvalId}
+          actionType={att.action_type}
+          title={meta.title}
+          detail={meta.detail}
+          approval={liveApproval}
+          statusHint={att.status}
+          supportsTaskGrantFlag={att.supports_task_grant}
+          busyAction={busyApprovals[approvalId]}
+          localOutcome={resolvedApprovals[approvalId]}
+          errorMessage={approvalErrors[approvalId]}
+          onResolve={resolveApproval}
+        />
       );
     }
 

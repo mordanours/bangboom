@@ -225,11 +225,14 @@ def build_snapshot(user_id: str | None = None) -> dict[str, Any]:
             steps = raw_steps if isinstance(raw_steps, list) else []
         except json.JSONDecodeError:
             steps = []
+        raw_title = str(td["title"] or "").strip()
+        while raw_title.startswith("续跑：") or raw_title.startswith("续跑:"):
+            raw_title = raw_title[3:].strip()
         runtime_tasks.append(
             {
                 "id": td["id"],
                 "space_id": td.get("space_id"),
-                "title": td["title"],
+                "title": raw_title or "后台任务",
                 "kind": td["kind"],
                 "status": td["status"],
                 "steps": steps,

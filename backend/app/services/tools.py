@@ -154,6 +154,90 @@ def _takeover_guidance(reason: str = "") -> str:
     )
 
 
+TASK_GRANTABLE_ACTION_TYPES = frozenset({"run_cloud_sandbox"})
+
+
+def resolve_task_chain_id(task_id: str, user_id: str | None = None, conn=None) -> str:
+    """Resolve the canonical task chain root ID for a task (or task_id itself if root)."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return ""
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    if conn is not None:
+        row = conn.execute(
+            "SELECT root_task_id FROM tasks WHERE id = ? AND user_id = ?",
+            (tid, uid),
+        ).fetchone()
+    else:
+        with get_conn() as local_conn:
+            row = local_conn.execute(
+                "SELECT root_task_id FROM tasks WHERE id = ? AND user_id = ?",
+                (tid, uid),
+            ).fetchone()
+    if row and row["root_task_id"]:
+        return str(row["root_task_id"])
+    return tid
+
+
+def has_task_chain_grant(
+    *,
+    chain_id: str,
+    action_type: str,
+    user_id: str | None = None,
+    conn=None,
+) -> bool:
+    """Return True iff action_type is allowlisted and already granted for (user_id, chain_id)."""
+    if action_type not in TASK_GRANTABLE_ACTION_TYPES:
+        return False
+    cid = str(chain_id or "").strip()
+    if not cid:
+        return False
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    if conn is not None:
+        row = conn.execute(
+            "SELECT 1 FROM task_chain_grants WHERE user_id = ? AND chain_id = ? AND action_type = ? LIMIT 1",
+            (uid, cid, action_type),
+        ).fetchone()
+    else:
+        with get_conn() as local_conn:
+            row = local_conn.execute(
+                "SELECT 1 FROM task_chain_grants WHERE user_id = ? AND chain_id = ? AND action_type = ? LIMIT 1",
+                (uid, cid, action_type),
+            ).fetchone()
+    return row is not None
+
+
+def grant_task_chain_action(
+    *,
+    chain_id: str,
+    action_type: str,
+    source_approval_id: str | None = None,
+    user_id: str | None = None,
+    conn=None,
+) -> bool:
+    """Persist a task-chain grant for allowlisted action types only (e.g. run_cloud_sandbox)."""
+    if action_type not in TASK_GRANTABLE_ACTION_TYPES:
+        return False
+    cid = str(chain_id or "").strip()
+    if not cid:
+        return False
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    now = config.now_cst_iso()
+    gid = new_id("grt")
+    sql = """
+        INSERT INTO task_chain_grants (id, user_id, chain_id, action_type, source_approval_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, chain_id, action_type) DO NOTHING
+    """
+    params = (gid, uid, cid, action_type, source_approval_id, now)
+    if conn is not None:
+        conn.execute(sql, params)
+    else:
+        with get_conn() as local_conn:
+            local_conn.execute(sql, params)
+    return True
+
+
 @dataclass
 class ToolExecContext:
     task_id: str
@@ -165,6 +249,7 @@ class ToolExecContext:
     events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     space_dev_spec_injected: bool = False
     resume_depth: int = 0
+    task_chain_id: str | None = None
 
 
 TOOL_SPECS: list[ToolSpec] = [
@@ -275,7 +360,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="delete_artifact",
-        description="【L2 高危拦截】请求删除云盘中的某个文档。由 Mini Sentinel 强制挂起，必须等用户在手机上批准后才会真正执行。",
+        description="【L2 高危拦截】请求删除云盘中的某个文档。由 Mini Sentinel 强制挂起，必须等用户批准（网页或手机均可）后才会真正执行。",
         parameters={
             "type": "object",
             "properties": {
@@ -418,7 +503,7 @@ TOOL_SPECS: list[ToolSpec] = [
             "并生成索引 `./files/manifest.json`（含 `artifact_id`、`title`、`filename`、`path`、`id_path`）与 `./files/by_id/<artifact_id><后缀>`。"
             "读取上传的 `.docx`/`.xlsx`/`.pdf` 等文件时请直接从 `./files/` 读取（解析 `.docx` 可直接使用 Python 标准库 `zipfile` + `xml.etree.ElementTree` 读取 `word/document.xml`）；"
             "**严禁全盘扫描**（禁止 `glob.glob('/**', recursive=True)`、`os.walk('/')`、`Path('/').rglob(...)` 等根目录扫描）。"
-            "由 Mini Sentinel 强制挂起，必须等用户在手机上批准后才会执行，执行完成后系统会自动回传输出继续当前任务。"
+            "由 Mini Sentinel 强制挂起，必须等用户批准（网页或手机均可）后才会执行；批准后系统会自动回传输出继续当前任务，同一任务内后续同类沙箱执行将自动放行（用户选「仅本次」则仍需逐次确认）。"
         ),
         parameters={
             "type": "object",
@@ -443,7 +528,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="request_credential_use",
-        description="【L2 高危拦截】向用户申请授权使用凭据保险箱中的某条凭据（不会向模型暴露明文密码）。由 Mini Sentinel 挂起审批。",
+        description="【L2 高危拦截】向用户申请授权使用凭据保险箱中的某条凭据（不会向模型暴露明文密码）。由 Mini Sentinel 挂起，等用户批准（网页或手机均可）后才可使用。",
         parameters={
             "type": "object",
             "properties": {
@@ -463,7 +548,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_run_command",
-        description="【L2 高危拦截】请求在已连接的个人电脑（PC Companion）工作区内执行终端命令。由 Mini Sentinel 强制挂起，必须等用户批准后才会下发执行。",
+        description="【L2 高危拦截】请求在已连接的个人电脑（PC Companion）工作区内执行终端命令。由 Mini Sentinel 强制挂起，必须等用户批准（网页或手机均可）后才会下发执行。",
         parameters={
             "type": "object",
             "properties": {
@@ -496,7 +581,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ToolSpec(
         name="connector_call",
         description=(
-            "【L0 读 / L2 写拦截】调用已连接的外部服务（如 GitHub / Notion / Feishu）动作。读操作立即执行；写操作或未知动作由 Mini Sentinel 强制挂起，经用户批准后才执行。\n"
+            "【L0 读 / L2 写拦截】调用已连接的外部服务（如 GitHub / Notion / Feishu）动作。读操作立即执行；写操作或未知动作由 Mini Sentinel 强制挂起，等用户批准（网页或手机均可）后才执行。\n"
             "注意：飞书 `send_message` 的 `params` 只需传 `receive_id` 与 `text`（或 `content`），系统会自动将纯文本包装为 JSON `{\"text\":...}`。"
             "若返回 `intercepted_by_sentinel: true`，说明审批单已生成，请勿在当前轮或用户未处理前重复发起同一操作。"
         ),
@@ -556,7 +641,7 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_browser_act",
-        description="【L1 常规 / L2 敏感拦截】在个人电脑隔离浏览器中执行交互（click/fill/select/scroll/back/navigate）。涉及密码、验证码、OTP、支付、结算、下单、删除、转账、确认等敏感操作时由 Mini Sentinel 强制挂起审批；遇人工接管门禁会停止并提示用户接管。",
+        description="【L1 常规 / L2 敏感拦截】在个人电脑隔离浏览器中执行交互（click/fill/select/scroll/back/navigate）。涉及密码、验证码、OTP、支付、结算、下单、删除、转账、确认等敏感操作时由 Mini Sentinel 强制挂起，等用户批准（网页或手机均可）后执行；遇人工接管门禁会停止并提示用户接管。",
         parameters={
             "type": "object",
             "properties": {
@@ -647,7 +732,17 @@ TOOL_SPECS: list[ToolSpec] = [
 
 def _approval_dedup_fingerprint(action_type: str, payload: dict[str, Any]) -> str:
     """Build a canonical fingerprint for pending Sentinel L2 approvals (ignores randomized Fernet value_enc)."""
-    ignored = {"value_enc", "execution_result", "reason", "resume_depth", "provider_id", "source_msg_id", "task_id"}
+    ignored = {
+        "value_enc",
+        "execution_result",
+        "reason",
+        "resume_depth",
+        "provider_id",
+        "source_msg_id",
+        "task_id",
+        "task_chain_id",
+        "grant_scope",
+    }
     normalized = {k: v for k, v in (payload or {}).items() if k not in ignored}
     if action_type == "pc_browser_act" and "value_enc" in (payload or {}):
         normalized["has_enc_value"] = True
@@ -724,7 +819,7 @@ async def _create_l2_approval(
                 "approval_id": dup_id,
                 "message": (
                     f"相同操作已有一条待审批单（{dup_id}，等待用户批准中），请勿重复提交；"
-                    "请直接提醒用户前往「活动与提醒」批准或拒绝即可。"
+                    "请直接提醒用户在对话审批卡片或「活动」页批准或拒绝即可（网页或手机均可）。"
                 ),
             }
         conn.execute(
@@ -754,6 +849,7 @@ async def _create_l2_approval(
         "approval_id": apr_id,
         "action_type": action_type,
         "status": "pending",
+        "supports_task_grant": action_type in TASK_GRANTABLE_ACTION_TYPES,
         **card_extra,
     }
     ctx.attachments.append(card)
@@ -1038,7 +1134,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             notify_markdown=f"**操作**：删除文档「{rec['title']}」（`{art_id}`）\n\n**原因**：{reason}\n\n请打开 BangBoom「活动与审批」确认放行或拒绝。",
             notify_plain=f"待审批删除文档「{rec['title']}」：{reason}",
             card_extra={"title": rec["title"], "artifact_id": art_id, "reason": reason},
-            intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户在手机端「活动与审批」手动确认后才会真正删除。",
+            intercept_message="已由 Mini Sentinel 拦截并挂起，等用户批准（网页或手机均可，可在对话卡片或「活动」页确认）后才会真正删除。",
         )
 
     if name == "read_space_app":
@@ -1099,6 +1195,30 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
         except (TypeError, ValueError):
             timeout_sec = 20
         reason = str(args.get("reason") or "执行云端沙箱代码").strip()
+        chain_id = ctx.task_chain_id or resolve_task_chain_id(ctx.task_id, user_id=uid)
+        if has_task_chain_grant(chain_id=chain_id, action_type="run_cloud_sandbox", user_id=uid):
+            target_space = ctx.current_space_id
+            if target_space == "main":
+                target_space = None
+            sbx_res = await sandbox_runner.run_cloud_sandbox(
+                code=code,
+                language=language,
+                timeout_sec=timeout_sec,
+                task_id=ctx.task_id,
+                user_id=uid,
+                space_id=target_space,
+            )
+            status_label = "成功" if sbx_res.get("ok") else ("超时" if sbx_res.get("timed_out") else "失败")
+            return {
+                **sbx_res,
+                "auto_authorized": True,
+                "authorized_scope": "task_chain",
+                "task_chain_id": chain_id,
+                "message": (
+                    f"已按本任务授权自动放行云端沙箱并执行{status_label}"
+                    f"（exit={sbx_res.get('exit_code')}，耗时 {sbx_res.get('duration_ms', 0)}ms）"
+                ),
+            }
         payload = {
             "code": code,
             "language": language,
@@ -1106,6 +1226,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             "reason": reason,
             "space_id": ctx.current_space_id,
             "task_id": ctx.task_id,
+            "task_chain_id": chain_id,
         }
         return await _create_l2_approval(
             ctx=ctx,
@@ -1114,10 +1235,10 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             risk_reason=f"云端沙箱执行 {language}（{timeout_sec}s）：{reason}",
             payload=payload,
             notify_title="🛡️ Mini Sentinel 待审批：云端沙箱执行",
-            notify_markdown=f"**操作**：云端沙箱执行 `{language}` 代码（超时 {timeout_sec}s）\n\n**原因**：{reason}\n\n请打开 BangBoom「活动与审批」确认放行或拒绝。",
+            notify_markdown=f"**操作**：云端沙箱执行 `{language}` 代码（超时 {timeout_sec}s）\n\n**原因**：{reason}\n\n请打开 BangBoom 对话卡片或「活动」页确认放行或拒绝（网页或手机均可）。",
             notify_plain=f"待审批云端沙箱执行（{language}）：{reason}",
             card_extra={"title": f"{language} 沙箱代码（{timeout_sec}s）", "reason": reason},
-            intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户批准后才会在隔离云端沙盒中执行。",
+            intercept_message="已由 Mini Sentinel 拦截并挂起，等用户批准（网页或手机均可，可在对话卡片或「活动」页确认）后才会在隔离云端沙盒中执行。",
         )
 
     if name == "list_vault_credentials":
@@ -1151,7 +1272,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             notify_markdown=f"**操作**：授权使用凭据「{cred['label']}」（`{cred.get('domain') or '-'}`）\n\n**用途**：{purpose}\n\n请打开 BangBoom「活动与审批」确认授权或拒绝。",
             notify_plain=f"待审批使用凭据「{cred['label']}」：{purpose}",
             card_extra={"title": cred["label"], "reason": purpose},
-            intercept_message="已由 Mini Sentinel 拦截并挂起（明文密码不会暴露给模型），等待用户确认授权。",
+            intercept_message="已由 Mini Sentinel 拦截并挂起（明文密码不会暴露给模型），等用户批准（网页或手机均可，可在对话卡片或「活动」页确认）授权。",
         )
 
     if name == "pc_companion_status":
@@ -1180,7 +1301,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             notify_markdown=f"**操作**：PC Companion 执行 `{command[:120]}`" + (f"（目录 `{cwd}`）" if cwd else "") + f"\n\n**原因**：{reason}\n\n请打开 BangBoom「活动与审批」确认放行或拒绝。",
             notify_plain=f"待审批本机命令 `{command[:60]}`：{reason}",
             card_extra={"title": command[:80], "reason": reason},
-            intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户批准后才会下发至 PC Companion 执行。",
+            intercept_message="已由 Mini Sentinel 拦截并挂起，等用户批准（网页或手机均可，可在对话卡片或「活动」页确认）后才会下发至 PC Companion 执行。",
         )
 
     if name == "pc_open_browser_auth":
@@ -1261,7 +1382,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                     "action": action,
                     "reason": risk_reason,
                 },
-                intercept_message="该连接器动作属于写操作（或未在只读白名单中），已由 Mini Sentinel 拦截并挂起，等待用户批准后才会执行。",
+                intercept_message="该连接器动作属于写操作（或未在只读白名单中），已由 Mini Sentinel 拦截并挂起，等用户批准（网页或手机均可，可在对话卡片或「活动」页确认）后才会执行。",
             )
 
         try:
@@ -1428,7 +1549,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                     "ref": ref or None,
                     "reason": reason_detail,
                 },
-                intercept_message="检测到敏感浏览器操作（如密码/OTP/支付/结算/提交订单/删除等），已由 Mini Sentinel 拦截并挂起，等待用户批准后才会下发执行。",
+                intercept_message="检测到敏感浏览器操作（如密码/OTP/支付/结算/提交订单/删除等），已由 Mini Sentinel 拦截并挂起，等用户批准（网页或手机均可，可在对话卡片或「活动」页确认）后才会下发执行。",
             )
 
         if matched_term:

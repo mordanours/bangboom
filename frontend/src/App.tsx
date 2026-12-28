@@ -15,6 +15,7 @@ import { formatWhen } from "./lib/format";
 import type {
   ActivityBadgeResponse,
   ActivityResponse,
+  ApprovalGrantScope,
   ApprovalResolveResult,
   ArtifactItem,
   AuthUser,
@@ -176,7 +177,9 @@ export default function App() {
     const nextBadge: ActivityBadgeResponse = {
       pending_approvals: actRes.counts.pending_approvals,
       running_tasks: actRes.counts.running_tasks,
-      waiting_approval_tasks: actRes.tasks.filter((t) => t.status === "waiting_approval").length,
+      waiting_approval_tasks:
+        actRes.counts.waiting_approval_tasks ??
+        actRes.tasks.filter((t) => t.status === "waiting_approval").length,
     };
     setActivityBadge(nextBadge);
     lastBadgeRef.current = nextBadge;
@@ -380,7 +383,11 @@ export default function App() {
   };
 
   const handleResolveApproval = useCallback(
-    async (id: string, decision: "approve" | "reject"): Promise<ApprovalResolveResult> => {
+    async (
+      id: string,
+      decision: "approve" | "reject",
+      grantScope?: ApprovalGrantScope
+    ): Promise<ApprovalResolveResult> => {
       const parseStatusFromError = (msg: string): "approved" | "rejected" | "expired" => {
         if (/rejected/i.test(msg)) return "rejected";
         if (/expired/i.test(msg)) return "expired";
@@ -388,7 +395,7 @@ export default function App() {
       };
 
       try {
-        const res = await api.resolveApproval(id, decision);
+        const res = await api.resolveApproval(id, decision, grantScope);
         const resolvedStatus: "approved" | "rejected" | "expired" =
           res.approval?.status === "rejected"
             ? "rejected"
@@ -402,27 +409,55 @@ export default function App() {
 
         const resumedTaskId = res.resumed_task_id ?? null;
         const resumeSkippedReason = res.resume_skipped_reason ?? null;
+        const resolvedGrantScope = res.grant_scope ?? null;
 
         setActivity((prev) => {
           if (!prev) return prev;
           const nextApprovals = prev.approvals.map((a) =>
             a.id === id ? (res.approval ? res.approval : { ...a, status: resolvedStatus }) : a
           );
+          const pendingApprovalIds = new Set(
+            nextApprovals.filter((a) => a.status === "pending").map((a) => a.id)
+          );
+          const pendingByTask = new Set(
+            nextApprovals.filter((a) => a.status === "pending").map((a) => a.task_id)
+          );
+          const nextTasks = prev.tasks.map((t) => {
+            if (t.status !== "waiting_approval") return t;
+            const chainIds = t.chain_task_ids && t.chain_task_ids.length > 0 ? t.chain_task_ids : [t.id];
+            const stillHasPending = chainIds.some((cid) => pendingByTask.has(cid));
+            if (stillHasPending) {
+              return {
+                ...t,
+                pending_approval_ids: (t.pending_approval_ids || []).filter((pid) =>
+                  pendingApprovalIds.has(pid)
+                ),
+              };
+            }
+            return {
+              ...t,
+              status: resumedTaskId ? ("running" as const) : ("succeeded" as const),
+              pending_approval_ids: [],
+            };
+          });
           const pendingCount = nextApprovals.filter((a) => a.status === "pending").length;
-          const nextRunning = prev.counts.running_tasks + (resumedTaskId ? 1 : 0);
+          const nextRunning = nextTasks.filter((t) => t.status === "running").length;
+          const nextWaiting = nextTasks.filter((t) => t.status === "waiting_approval").length;
           const next: ActivityResponse = {
             ...prev,
             approvals: nextApprovals,
+            tasks: nextTasks,
             counts: {
               ...prev.counts,
               pending_approvals: pendingCount,
               running_tasks: nextRunning,
+              waiting_approval_tasks: nextWaiting,
             },
           };
           const nextBadge: ActivityBadgeResponse = {
             pending_approvals: pendingCount,
             running_tasks: nextRunning,
-            waiting_approval_tasks: next.tasks.filter((t) => t.status === "waiting_approval").length,
+            waiting_approval_tasks: nextWaiting,
           };
           setActivityBadge(nextBadge);
           lastBadgeRef.current = nextBadge;
@@ -434,7 +469,12 @@ export default function App() {
           refreshMessages(activeSpaceId),
           refreshSpaceDetail(activeSpaceId),
         ]);
-        return { status: resolvedStatus, resumedTaskId, resumeSkippedReason };
+        return {
+          status: resolvedStatus,
+          grantScope: resolvedGrantScope,
+          resumedTaskId,
+          resumeSkippedReason,
+        };
       } catch (err) {
         if (err instanceof ApiError && err.status === 400 && /已处理/.test(err.message)) {
           let realStatus = parseStatusFromError(err.message);
