@@ -1,6 +1,7 @@
-import { FormEvent, useState } from "react";
-import { ChevronDown, ChevronRight, Pause, Play, Plus, Shield, Trash2, X } from "lucide-react";
+import { FormEvent, useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, Play, Plus, Shield } from "lucide-react";
 import { api } from "../lib/api";
+import { formatAgo, formatTokens, formatWhen } from "../lib/format";
 import type { ActivityResponse, ApprovalItem, SpaceItem } from "../lib/types";
 
 const APPROVAL_ACTION_LABEL: Record<string, string> = {
@@ -74,22 +75,22 @@ function formatApprovalPayload(apr: ApprovalItem) {
         : "";
 
     return (
-      <div className="rounded-[8px] bg-[#262624] border border-[#3d3d3a] px-3.5 py-2.5 space-y-2 text-[12px]">
+      <div className="rounded-[8px] bg-oat border border-line px-3 py-2 space-y-2 text-[12px]">
         <div className="flex flex-wrap items-center gap-2">
           {provider && (
-            <span className="font-mono text-[10.5px] uppercase px-1.5 py-0.5 rounded-[4px] bg-[#faf9f5] text-[#141413]">
+            <span className="chip num">
               {provider}
             </span>
           )}
-          {label && <span className="font-semibold text-[#faf9f5]">{label}</span>}
+          {label && <span className="font-medium text-ink">{label}</span>}
           {action && (
-            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-[4px] bg-[#30302e] border border-[#3d3d3a] text-[#e8e6dc]">
+            <span className="code-chip">
               {action}
             </span>
           )}
         </div>
         {paramsJson && paramsJson !== "{}" && (
-          <pre className="m-0 font-mono text-[11.5px] leading-[1.5] text-[#e8e6dc] max-h-[140px] overflow-auto whitespace-pre-wrap break-all">
+          <pre className="m-0 num text-[11.5px] leading-[1.5] text-muted max-h-[140px] overflow-auto whitespace-pre-wrap break-all">
             {truncatePreview(paramsJson, 600)}
           </pre>
         )}
@@ -115,33 +116,33 @@ function formatApprovalPayload(apr: ApprovalItem) {
       : "";
 
     return (
-      <div className="rounded-[8px] bg-[#262624] border border-[#3d3d3a] px-3.5 py-2.5 space-y-1.5 text-[12px]">
+      <div className="rounded-[8px] bg-oat border border-line px-3 py-2 space-y-1.5 text-[12px]">
         <div className="flex flex-wrap items-center gap-2">
           {action && (
-            <span className="font-mono text-[10.5px] uppercase px-1.5 py-0.5 rounded-[4px] bg-[#faf9f5] text-[#141413]">
+            <span className="chip num">
               {action}
             </span>
           )}
           {(targetLabel || ref) && (
-            <span className="text-[#faf9f5]">
+            <span className="text-ink">
               {targetLabel || "目标元素"}
               {ref && (
-                <span className="font-mono text-[11px] text-[#b0aea5] ml-1.5">[{ref}]</span>
+                <span className="num text-[11px] text-subtle ml-1.5">[{ref}]</span>
               )}
             </span>
           )}
           {direction && (
-            <span className="font-mono text-[11px] text-[#b0aea5]">DIR: {direction}</span>
+            <span className="num text-[11px] text-subtle">方向：{direction}</span>
           )}
         </div>
         {url && (
-          <div className="font-mono text-[11.5px] text-[#b0aea5] break-all">
-            URL: {sanitizeUrlForPreview(url)}
+          <div className="num text-[11.5px] text-subtle break-all">
+            地址：{sanitizeUrlForPreview(url)}
           </div>
         )}
         {hasValue && (
-          <div className="font-mono text-[11.5px] text-[#e8e6dc] break-all">
-            VALUE: {displayValue}
+          <div className="num text-[11.5px] text-muted break-all">
+            内容：{displayValue}
           </div>
         )}
       </div>
@@ -149,6 +150,112 @@ function formatApprovalPayload(apr: ApprovalItem) {
   }
 
   return null;
+}
+
+type HubView = "todo" | "jobs" | "log";
+
+const WEEK = ["日", "一", "二", "三", "四", "五", "六"];
+
+/** Human-friendly cron description; falls back to the raw expression. */
+function describeCron(expr?: string | null): string {
+  if (!expr) return "";
+  const p = expr.trim().split(/\s+/);
+  if (p.length !== 5) return expr;
+  const [m, h, dom, mon, dow] = p;
+  const t = /^\d+$/.test(m) && /^\d+$/.test(h) ? `${h.padStart(2, "0")}:${m.padStart(2, "0")}` : null;
+  if (dom === "*" && mon === "*") {
+    if (dow === "*" && t) return `每天 ${t}`;
+    if (dow === "*" && m === "0" && /^\*\/\d+$/.test(h)) return `每 ${h.slice(2)} 小时`;
+    if (dow === "1-5" && t) return `工作日 ${t}`;
+    if (/^[0-6]$/.test(dow) && t) return `每周${WEEK[Number(dow)]} ${t}`;
+  }
+  return expr;
+}
+
+/** Chinese names for known tool ids; unknown ids stay raw. */
+const TOOL_LABEL: Record<string, string> = {
+  connector_call: "云端连接器",
+  pc_browser_act: "本机浏览器操作",
+  pc_run_command: "本机命令",
+  delete_artifact: "删除文件",
+  credential_use: "使用凭据",
+  request_credential_use: "使用凭据",
+  web_search: "联网搜索",
+  progress_set_plan: "规划进度",
+  progress_update_step: "更新进度",
+};
+
+const TASK_STATUS: Record<string, { label: string; cls: string }> = {
+  running: { label: "运行中", cls: "is-live" },
+  waiting_approval: { label: "待审批", cls: "is-warn" },
+  succeeded: { label: "成功", cls: "is-ok" },
+  failed: { label: "失败", cls: "is-danger" },
+  cancelled: { label: "已取消", cls: "" },
+};
+
+const REMINDER_STATUS: Record<string, { label: string; cls: string }> = {
+  pending: { label: "待触发", cls: "is-live" },
+  sent: { label: "已发送", cls: "is-ok" },
+  failed: { label: "失败", cls: "is-danger" },
+  cancelled: { label: "已取消", cls: "" },
+  expired: { label: "已过期", cls: "" },
+};
+
+const CRON_PRESETS = [
+  { label: "每日早 8 点", expr: "0 8 * * *" },
+  { label: "每 6 小时", expr: "0 */6 * * *" },
+  { label: "周一早 9 点", expr: "0 9 * * 1" },
+];
+
+const LOG_PAGE = 20;
+
+/** Two-step destructive button: first click arms (“确认？”), auto-resets after 3s. */
+function ConfirmButton({
+  label,
+  onConfirm,
+  disabled,
+}: {
+  label: string;
+  onConfirm: () => void | Promise<void>;
+  disabled?: boolean;
+}) {
+  const [armed, setArmed] = useState(false);
+  const timer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) window.clearTimeout(timer.current);
+    },
+    []
+  );
+  const click = () => {
+    if (armed) {
+      if (timer.current) window.clearTimeout(timer.current);
+      setArmed(false);
+      void onConfirm();
+      return;
+    }
+    setArmed(true);
+    timer.current = window.setTimeout(() => setArmed(false), 3000);
+  };
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={click}
+      className={armed ? "btn-danger" : "btn-ghost"}
+    >
+      {armed ? "确认？" : label}
+    </button>
+  );
+}
+
+function StatusDot({ cls, label }: { cls: string; label: string }) {
+  return (
+    <span className="inline-flex items-center gap-1.5 text-[12px] text-muted shrink-0">
+      <span className={`dot ${cls}`} />
+      {label}
+    </span>
+  );
 }
 
 interface Props {
@@ -183,6 +290,8 @@ export function ActivityHub({
   onCancelReminder,
   onDeleteReminder,
 }: Props) {
+  const [view, setView] = useState<HubView>("todo");
+
   const [showNewRem, setShowNewRem] = useState(false);
   const [title, setTitle] = useState("");
   const [detail, setDetail] = useState("");
@@ -192,6 +301,7 @@ export function ActivityHub({
   const [spaceId, setSpaceId] = useState("");
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [logLimit, setLogLimit] = useState(LOG_PAGE);
 
   const [showNewJob, setShowNewJob] = useState(false);
   const [jobName, setJobName] = useState("");
@@ -227,7 +337,7 @@ export function ActivityHub({
       setShowNewJob(false);
       await onRefresh();
     } catch (err) {
-      setJobFeedback(err instanceof Error ? err.message : "创建 24h 值守任务失败");
+      setJobFeedback(err instanceof Error ? err.message : "创建定时任务失败");
     } finally {
       setJobBusyId(null);
     }
@@ -252,537 +362,594 @@ export function ActivityHub({
 
   const spaceNameMap = Object.fromEntries(spaces.map((s) => [s.id, s.name]));
 
+  const openNew = () => {
+    if (view === "jobs") {
+      setShowNewJob(true);
+      setJobFeedback(null);
+    } else {
+      setView("todo");
+      setShowNewRem(true);
+    }
+  };
+
+  const resolve = async (id: string, decision: "approve" | "reject") => {
+    setBusyId(id);
+    try {
+      await onResolveApproval(id, decision);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const NewButton = ({ className = "btn-primary" }: { className?: string }) => (
+    <button type="button" onClick={openNew} className={className}>
+      <Plus className="w-3.5 h-3.5" />
+      <span>新建</span>
+    </button>
+  );
+
+  const reminderForm = (
+    <form onSubmit={submitReminder} className="anim-rise rounded-[12px] bg-oat border border-line p-4 space-y-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <input
+          autoFocus
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="提醒内容，如：复盘调研报告"
+          aria-label="提醒内容"
+          className="field !bg-canvas"
+        />
+        <input
+          value={detail}
+          onChange={(e) => setDetail(e.target.value)}
+          placeholder="补充说明（可选）"
+          aria-label="补充说明"
+          className="field !bg-canvas"
+        />
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div>
+          <input
+            type="datetime-local"
+            value={triggerLocal}
+            onChange={(e) => setTriggerLocal(e.target.value)}
+            aria-label="提醒时间"
+            className="field num !bg-canvas"
+          />
+          <div className="hint mt-1">北京时间</div>
+        </div>
+        <select
+          value={kind}
+          onChange={(e) => setKind(e.target.value as "once" | "cron")}
+          aria-label="重复方式"
+          className="field !bg-canvas"
+        >
+          <option value="once">仅一次</option>
+          <option value="cron">周期重复</option>
+        </select>
+        <select
+          value={spaceId}
+          onChange={(e) => setSpaceId(e.target.value)}
+          aria-label="归属"
+          className="field !bg-canvas"
+        >
+          <option value="">归属：主对话</option>
+          {spaces.map((s) => (
+            <option key={s.id} value={s.id}>
+              空间：{s.name}
+            </option>
+          ))}
+        </select>
+      </div>
+      {kind === "cron" && (
+        <div>
+          <input
+            value={cronExpr}
+            onChange={(e) => setCronExpr(e.target.value)}
+            placeholder="重复规则，如 0 9 * * *"
+            aria-label="重复规则"
+            className="field num !bg-canvas"
+          />
+          <div className="hint mt-1">{describeCron(cronExpr) || "5 位规则：分 时 日 月 周"}</div>
+        </div>
+      )}
+      <div className="flex justify-end gap-2">
+        <button type="button" onClick={() => setShowNewRem(false)} className="btn-ghost">
+          取消
+        </button>
+        <button type="submit" disabled={!title.trim()} className="btn-small-dark">
+          保存
+        </button>
+      </div>
+    </form>
+  );
+
+  const jobForm = (
+    <form onSubmit={submitJob} className="anim-rise rounded-[12px] bg-oat border border-line p-4 space-y-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <input
+          autoFocus
+          value={jobName}
+          onChange={(e) => setJobName(e.target.value)}
+          placeholder="任务名称，如：每日 AI 早报"
+          aria-label="任务名称"
+          className="field !bg-canvas"
+        />
+        <div>
+          <input
+            value={jobCron}
+            onChange={(e) => setJobCron(e.target.value)}
+            placeholder="执行规则，如 0 8 * * *"
+            aria-label="执行规则"
+            className="field num !bg-canvas"
+          />
+          <div className="hint mt-1">{describeCron(jobCron) || "分 时 日 月 周"} · 北京时间</div>
+        </div>
+      </div>
+      <textarea
+        rows={2}
+        value={jobPrompt}
+        onChange={(e) => setJobPrompt(e.target.value)}
+        placeholder="每次触发时让管家做什么，如：联网查过去 24 小时世界模型进展，整理 5 条摘要"
+        aria-label="任务内容"
+        className="field !bg-canvas resize-y"
+      />
+      <div className="flex flex-wrap items-center gap-2">
+        {CRON_PRESETS.map((preset) => (
+          <button
+            key={preset.expr}
+            type="button"
+            onClick={() => setJobCron(preset.expr)}
+            className="chip is-outline hover:text-ink"
+          >
+            {preset.label}
+          </button>
+        ))}
+        <select
+          value={jobSpaceId}
+          onChange={(e) => setJobSpaceId(e.target.value)}
+          aria-label="汇报至"
+          className="field !bg-canvas !w-auto !min-h-[28px] !text-[13px] ml-auto"
+        >
+          <option value="">汇报至：主对话</option>
+          {spaces.map((s) => (
+            <option key={s.id} value={s.id}>
+              空间：{s.name}
+            </option>
+          ))}
+        </select>
+      </div>
+      <label className="flex items-center gap-2 text-[13px] text-muted cursor-pointer">
+        <input
+          type="checkbox"
+          checked={jobChangeOnly}
+          onChange={(e) => setJobChangeOnly(e.target.checked)}
+          className="accent-ink"
+        />
+        <span>仅结果有变化时通知</span>
+      </label>
+      <details className="text-[13px] text-muted">
+        <summary className="cursor-pointer select-none">高级</summary>
+        <div className="mt-2 max-w-[260px]">
+          <label className="field-label" htmlFor="job-max-tokens">
+            单次预算（Token 上限）
+          </label>
+          <input
+            id="job-max-tokens"
+            type="number"
+            min={2000}
+            max={100000}
+            step={1000}
+            value={jobMaxTokens}
+            onChange={(e) => setJobMaxTokens(Number(e.target.value) || 20000)}
+            className="field num !bg-canvas"
+          />
+        </div>
+      </details>
+      <div className="flex justify-end gap-2">
+        <button type="button" onClick={() => setShowNewJob(false)} className="btn-ghost">
+          取消
+        </button>
+        <button
+          type="submit"
+          disabled={jobBusyId === "create" || !jobName.trim() || !jobPrompt.trim()}
+          className="btn-small-dark"
+        >
+          保存
+        </button>
+      </div>
+    </form>
+  );
+
+  const loading = activity === null;
+
   return (
-    <div className="h-full overflow-y-auto bg-[#faf9f5] px-5 sm:px-8 py-6">
-      <div className="max-w-[820px] mx-auto space-y-8">
+    <div className="h-full overflow-y-auto bg-canvas px-5 sm:px-8 py-6">
+      <div className="max-w-[820px] mx-auto space-y-5">
         {/* Header */}
-        <div className="pb-4 border-b border-[#dedcd1] flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <div className="font-mono-label text-[11px] text-[#87867f]">
-              ACTIVITY · SENTINEL · REMINDERS
-            </div>
-            <h2 className="text-[24px] font-bold text-[#141413] mt-1">活动与提醒中心</h2>
-          </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-[22px] font-bold text-ink">活动</h2>
+          {view !== "log" && <NewButton />}
+        </div>
+
+        <div className="seg" role="tablist" aria-label="活动视图">
           <button
             type="button"
-            onClick={() => setShowNewRem((v) => !v)}
-            className="btn-primary"
+            role="tab"
+            aria-selected={view === "todo"}
+            onClick={() => setView("todo")}
+            className="inline-flex items-center gap-1.5"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>新建提醒</span>
+            待办
+            {pendingApprovals.length > 0 && <span className="badge-new">{pendingApprovals.length}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "jobs"}
+            onClick={() => setView("jobs")}
+          >
+            定时任务
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "log"}
+            onClick={() => setView("log")}
+          >
+            后台记录
           </button>
         </div>
 
-        {/* New Reminder Form (Oat Card) */}
-        {showNewRem && (
-          <form
-            onSubmit={submitReminder}
-            className="bg-[#f5f4ed] border border-[#dedcd1] rounded-[16px] p-6 space-y-3"
-          >
-            <div className="font-mono-label text-[11px] text-[#5e5d59]">
-              NEW REMINDER · ASIA/SHANGHAI
-            </div>
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="提醒标题，如：复盘世界模型调研报告"
-              className="w-full h-[38px] px-3.5 text-[14px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-            />
-            <input
-              value={detail}
-              onChange={(e) => setDetail(e.target.value)}
-              placeholder="补充说明（可选）"
-              className="w-full h-[38px] px-3.5 text-[14px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-            />
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <input
-                type="datetime-local"
-                value={triggerLocal}
-                onChange={(e) => setTriggerLocal(e.target.value)}
-                className="h-[34px] px-3 text-[13px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-              />
-              <select
-                value={kind}
-                onChange={(e) => setKind(e.target.value as "once" | "cron")}
-                className="h-[34px] px-3 text-[13px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-              >
-                <option value="once">单次提醒</option>
-                <option value="cron">周期 Cron</option>
-              </select>
-              <select
-                value={spaceId}
-                onChange={(e) => setSpaceId(e.target.value)}
-                className="h-[34px] px-3 text-[13px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-              >
-                <option value="">归属：主对话</option>
-                {spaces.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    空间：{s.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            {kind === "cron" && (
-              <input
-                value={cronExpr}
-                onChange={(e) => setCronExpr(e.target.value)}
-                placeholder="5 位 Cron 表达式，如 0 9 * * *"
-                className="w-full h-[34px] px-3 text-[13px] font-mono rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-              />
-            )}
-            <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setShowNewRem(false)} className="btn-small">
-                取消
-              </button>
-              <button type="submit" className="btn-primary !h-[28px] !px-4 !text-[13px] !rounded-[8px]">
-                保存提醒
-              </button>
-            </div>
-          </form>
+        {loading && (
+          <div className="space-y-3" aria-busy="true">
+            <div className="skeleton h-5 w-1/3" />
+            <div className="skeleton h-12 w-full" />
+            <div className="skeleton h-12 w-full" />
+          </div>
         )}
 
-        {/* Near-black High-Contrast Mini Sentinel L2 Pending Approvals */}
-        {pendingApprovals.length > 0 && (
-          <section className="rounded-[12px] bg-[#141413] text-[#faf9f5] p-6 space-y-4">
-            <div className="flex items-center justify-between border-b border-[#3d3d3a] pb-3">
-              <span className="inline-flex items-center gap-2 font-mono-label text-[11px] text-[#b0aea5]">
-                <Shield className="w-3.5 h-3.5 text-[#faf9f5]" />
-                {String(pendingApprovals.length).padStart(2, "0")} PENDING SENTINEL L2 APPROVALS
+        {/* ===== 待办 ===== */}
+        {!loading && view === "todo" && (
+          <div className="space-y-6">
+            {pendingApprovals.length > 0 && (
+              <section className="anim-rise border-l-2 border-ink pl-4 space-y-3">
+                <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
+                  <Shield className="w-4 h-4" />
+                  <span>待你审批</span>
+                  <span className="text-[12px] font-normal text-subtle">{pendingApprovals.length}</span>
+                </div>
+                <div className="divide-y divide-line">
+                  {pendingApprovals.map((apr) => {
+                    const actionLabel = APPROVAL_ACTION_LABEL[apr.action_type] || apr.action_type;
+                    return (
+                      <div key={apr.id} className="py-3 first:pt-0 last:pb-0 space-y-2">
+                        <div className="text-[14px] font-semibold text-ink">{apr.risk_reason}</div>
+                        <div className="flex flex-wrap items-center gap-2 text-[12px] text-subtle">
+                          <span className="chip">{actionLabel}</span>
+                          <span>{formatAgo(apr.created_at)}</span>
+                        </div>
+                        {formatApprovalPayload(apr)}
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={busyId === apr.id}
+                            onClick={() => resolve(apr.id, "reject")}
+                            className="btn-small"
+                          >
+                            拒绝
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId === apr.id}
+                            onClick={() => resolve(apr.id, "approve")}
+                            className="btn-small-dark"
+                          >
+                            允许
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {showNewRem && reminderForm}
+
+            <section>
+              <div className="section-head">
+                <span className="name">
+                  提醒
+                  {reminders.length > 0 && <span className="count">{reminders.length}</span>}
+                </span>
+              </div>
+
+              {reminders.length === 0 ? (
+                <div className="empty">
+                  <div className="title">暂无提醒</div>
+                  {!showNewRem && (
+                    <button type="button" onClick={openNew} className="btn-small mt-1">
+                      <Plus className="w-3 h-3" />
+                      <span>新建</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  {reminders.map((rem) => {
+                    const st = REMINDER_STATUS[rem.status] || { label: rem.status, cls: "" };
+                    const meta = [
+                      formatWhen(rem.trigger_at),
+                      rem.kind === "cron" ? describeCron(rem.cron_expr) : "",
+                      rem.space_id ? spaceNameMap[rem.space_id] || "" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <div key={rem.id} className="list-row">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[14px] font-medium text-ink truncate" title={rem.detail || rem.title}>
+                            {rem.title}
+                          </div>
+                          <div className="text-[12px] text-subtle truncate">
+                            {meta}
+                            {rem.last_error ? ` · ${rem.last_error}` : ""}
+                          </div>
+                        </div>
+                        <StatusDot cls={st.cls} label={st.label} />
+                        <div data-reveal className="flex items-center gap-0.5 shrink-0">
+                          {rem.status === "pending" && (
+                            <ConfirmButton label="取消" onConfirm={() => onCancelReminder(rem.id)} />
+                          )}
+                          <ConfirmButton label="删除" onConfirm={() => onDeleteReminder(rem.id)} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* ===== 定时任务 ===== */}
+        {!loading && view === "jobs" && (
+          <div className="space-y-4">
+            {jobFeedback && (
+              <div className="anim-fade text-[13px] text-ink bg-oat border border-line rounded-[8px] px-3 py-2">
+                {jobFeedback}
+              </div>
+            )}
+
+            {showNewJob && jobForm}
+
+            <section>
+              <div className="section-head">
+                <span className="name">
+                  定时任务
+                  {scheduledJobs.length > 0 && <span className="count">{scheduledJobs.length}</span>}
+                </span>
+              </div>
+
+              {scheduledJobs.length === 0 ? (
+                <div className="empty">
+                  <div className="title">暂无定时任务</div>
+                  {!showNewJob && (
+                    <button type="button" onClick={openNew} className="btn-small mt-1">
+                      <Plus className="w-3 h-3" />
+                      <span>新建</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  {scheduledJobs.map((job) => {
+                    const failed = job.last_status === "failed" || job.last_status === "error";
+                    const ok = job.last_status === "succeeded" || job.last_status === "success";
+                    const st = !job.enabled
+                      ? { label: "已暂停", cls: "" }
+                      : failed
+                        ? { label: "失败", cls: "is-danger" }
+                        : ok
+                          ? { label: "成功", cls: "is-ok" }
+                          : { label: "运行中", cls: "is-live" };
+                    const meta = [
+                      describeCron(job.cron_expr),
+                      job.enabled ? `下次 ${formatWhen(job.next_run_at)}` : "",
+                      `已运行 ${job.run_count} 次`,
+                      job.space_id ? spaceNameMap[job.space_id] || "" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    const hasResult = !!(job.last_summary || job.last_error || job.last_tokens > 0);
+                    const busy = jobBusyId === job.id;
+                    return (
+                      <div key={job.id} className="list-row !items-start">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[14px] font-medium text-ink truncate">{job.name}</span>
+                            {job.notify_on_change_only && <span className="chip">仅变化时通知</span>}
+                          </div>
+                          <div className="text-[12px] text-subtle truncate" title={job.prompt}>
+                            {meta}
+                          </div>
+                          {hasResult && (
+                            <details className="mt-1 text-[12px] text-muted">
+                              <summary className="cursor-pointer select-none text-subtle">上次结果</summary>
+                              <div className="mt-1 space-y-1">
+                                {job.last_summary && <div className="line-clamp-3">{job.last_summary}</div>}
+                                {job.last_error && <div>异常：{job.last_error}</div>}
+                                <div className="text-subtle">
+                                  {job.last_run_at ? `${formatAgo(job.last_run_at)} · ` : ""}
+                                  {job.last_tokens > 0 ? `消耗 ${formatTokens(job.last_tokens)} Token · ` : ""}
+                                  上限 <span className="num">{formatTokens(job.max_tokens_per_run)}</span>
+                                </div>
+                              </div>
+                            </details>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                          <StatusDot cls={st.cls} label={st.label} />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setJobBusyId(job.id);
+                              setJobFeedback(null);
+                              try {
+                                const res = await api.runJobNow(job.id);
+                                const status = String((res.run as Record<string, unknown>)?.status || "done");
+                                setJobFeedback(`「${job.name}」试跑完成（${status}）`);
+                                await onRefresh();
+                              } catch (err) {
+                                setJobFeedback(err instanceof Error ? err.message : "试跑失败");
+                              } finally {
+                                setJobBusyId(null);
+                              }
+                            }}
+                            title="立即试跑一次"
+                            aria-label="立即试跑一次"
+                            className="btn-icon"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                          </button>
+                          <div data-reveal className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setJobBusyId(job.id);
+                                try {
+                                  await api.updateJob(job.id, { enabled: !job.enabled });
+                                  await onRefresh();
+                                } finally {
+                                  setJobBusyId(null);
+                                }
+                              }}
+                              className="btn-ghost"
+                            >
+                              {job.enabled ? "暂停" : "恢复"}
+                            </button>
+                            <ConfirmButton
+                              label="删除"
+                              disabled={busy}
+                              onConfirm={async () => {
+                                setJobBusyId(job.id);
+                                try {
+                                  await api.deleteJob(job.id);
+                                  await onRefresh();
+                                } finally {
+                                  setJobBusyId(null);
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* ===== 后台记录 ===== */}
+        {!loading && view === "log" && (
+          <section>
+            <div className="section-head">
+              <span className="name">
+                后台记录
+                {tasks.length > 0 && <span className="count">{tasks.length}</span>}
               </span>
             </div>
-            <div className="divide-y divide-[#3d3d3a]">
-              {pendingApprovals.map((apr) => {
-                const actionLabel = APPROVAL_ACTION_LABEL[apr.action_type] || apr.action_type;
-                return (
-                  <div key={apr.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-[10.5px] px-2 py-0.5 rounded-[4px] bg-[#30302e] border border-[#3d3d3a] text-[#faf9f5]">
-                        {actionLabel}
-                      </span>
-                      <span className="font-mono-label text-[10.5px] text-[#87867f]">
-                        {apr.action_type} · {apr.created_at}
-                      </span>
-                    </div>
-                    <div className="text-[15px] font-semibold text-[#faf9f5]">{apr.risk_reason}</div>
-                    {formatApprovalPayload(apr)}
-                    <div className="flex justify-end gap-2 pt-1">
+
+            {tasks.length === 0 ? (
+              <div className="empty">
+                <div className="title">暂无后台记录</div>
+              </div>
+            ) : (
+              <div>
+                {tasks.slice(0, logLimit).map((t) => {
+                  const expanded = expandedTaskId === t.id;
+                  const st = TASK_STATUS[t.status] || { label: t.status, cls: "" };
+                  const firstLine = (t.title || "").split("\n")[0].trim() || "（无标题）";
+                  return (
+                    <div key={t.id} className="border-b border-line">
                       <button
                         type="button"
-                        disabled={busyId === apr.id}
-                        onClick={async () => {
-                          setBusyId(apr.id);
-                          try {
-                            await onResolveApproval(apr.id, "reject");
-                          } finally {
-                            setBusyId(null);
-                          }
-                        }}
-                        className="btn-small-dark"
+                        onClick={() => setExpandedTaskId(expanded ? null : t.id)}
+                        aria-expanded={expanded}
+                        className="list-row is-interactive !border-b-0"
                       >
-                        拒绝拦截
+                        <span className={`dot ${st.cls}`} title={st.label} aria-label={st.label} />
+                        <span className="min-w-0 flex-1 text-[14px] text-ink truncate">{firstLine}</span>
+                        {t.kind === "scheduled_job" && <span className="chip">定时</span>}
+                        <span className="text-[12px] text-subtle shrink-0">{formatAgo(t.created_at)}</span>
+                        {expanded ? (
+                          <ChevronDown className="w-4 h-4 text-muted shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-muted shrink-0" />
+                        )}
                       </button>
-                      <button
-                        type="button"
-                        disabled={busyId === apr.id}
-                        onClick={async () => {
-                          setBusyId(apr.id);
-                          try {
-                            await onResolveApproval(apr.id, "approve");
-                          } finally {
-                            setBusyId(null);
-                          }
-                        }}
-                        className="btn-light"
-                      >
-                        批准执行
-                      </button>
+                      {expanded && (
+                        <div className="anim-fade pb-3 pl-5 space-y-1.5">
+                          <div className="text-[12px] text-subtle">
+                            {st.label} · {t.steps.length} 步
+                            {t.token_total > 0 ? ` · 消耗 ${formatTokens(t.token_total)} Token` : ""}
+                          </div>
+                          {t.error_text && (
+                            <div className="text-[13px] text-ink bg-oat border border-line px-3 py-1.5 rounded-[8px]">
+                              {t.error_text}
+                            </div>
+                          )}
+                          {t.steps.length === 0 ? (
+                            <div className="text-[12px] text-subtle">无工具调用</div>
+                          ) : (
+                            t.steps.map((s, idx) => {
+                              const zh = TOOL_LABEL[s.tool];
+                              const sd =
+                                s.status === "error"
+                                  ? "is-danger"
+                                  : s.status === "running"
+                                    ? "is-live"
+                                    : s.status === "waiting_approval"
+                                      ? "is-warn"
+                                      : "is-ok";
+                              return (
+                                <div key={`${s.step}_${idx}`} className="text-[12px] flex items-center gap-2">
+                                  <span className={`dot ${sd}`} />
+                                  {zh ? (
+                                    <span className="text-ink shrink-0">{zh}</span>
+                                  ) : (
+                                    <span className="num text-ink shrink-0">{s.tool}</span>
+                                  )}
+                                  <span className="text-muted flex-1 truncate">{s.summary || ""}</span>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
                     </div>
+                  );
+                })}
+                {tasks.length > logLimit && (
+                  <div className="flex justify-center pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setLogLimit((n) => n + LOG_PAGE)}
+                      className="btn-ghost"
+                    >
+                      显示更多（还有 {tasks.length - logLimit} 条）
+                    </button>
                   </div>
-                );
-              })}
-            </div>
+                )}
+              </div>
+            )}
           </section>
         )}
-
-        {/* 24h Autonomous Scheduled Jobs (Phase C1) */}
-        <section className="space-y-4">
-          <div className="pb-2.5 border-b border-[#dedcd1] flex items-center justify-between gap-2">
-            <div className="font-mono-label text-[12px] text-[#141413]">
-              {String(scheduledJobs.length).padStart(2, "0")}{" "}
-              <span className="text-[#87867f]">24H AUTONOMOUS JOBS</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setShowNewJob((v) => !v);
-                setJobFeedback(null);
-              }}
-              className="btn-small"
-            >
-              <Plus className="w-3 h-3" />
-              <span>新建值守</span>
-            </button>
-          </div>
-
-          {jobFeedback && (
-            <div className="text-[12.5px] text-[#141413] bg-[#f5f4ed] border border-[#dedcd1] rounded-[8px] px-3.5 py-2">
-              {jobFeedback}
-            </div>
-          )}
-
-          {showNewJob && (
-            <form
-              onSubmit={submitJob}
-              className="bg-[#f5f4ed] border border-[#dedcd1] rounded-[16px] p-5 space-y-3"
-            >
-              <div className="font-mono-label text-[11px] text-[#5e5d59]">
-                NEW AUTONOMOUS JOB · ASIA/SHANGHAI · PER-RUN BUDGET GUARDED
-              </div>
-              <input
-                value={jobName}
-                onChange={(e) => setJobName(e.target.value)}
-                placeholder="值守名称，如：AI 论文与 GitHub 每日早报"
-                className="w-full h-[38px] px-3.5 text-[14px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-              />
-              <textarea
-                rows={3}
-                value={jobPrompt}
-                onChange={(e) => setJobPrompt(e.target.value)}
-                placeholder="每次触发时让管家自主执行什么（如：联网查过去 24h 世界模型重要进展并结合我的 GitHub 通知生成 5 条摘要落盘）"
-                className="w-full px-3.5 py-2.5 text-[13.5px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1] resize-y"
-              />
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <input
-                  value={jobCron}
-                  onChange={(e) => setJobCron(e.target.value)}
-                  placeholder="Cron，如 0 8 * * *"
-                  className="h-[34px] px-3 text-[13px] font-mono rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-                />
-                <select
-                  value={jobSpaceId}
-                  onChange={(e) => setJobSpaceId(e.target.value)}
-                  className="h-[34px] px-3 text-[13px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-                >
-                  <option value="">汇报至：主对话</option>
-                  {spaces.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      空间：{s.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="number"
-                  min={2000}
-                  max={100000}
-                  step={1000}
-                  value={jobMaxTokens}
-                  onChange={(e) => setJobMaxTokens(Number(e.target.value) || 20000)}
-                  title="单次最大 Token 预算"
-                  className="h-[34px] px-3 text-[13px] font-mono rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {[
-                    { label: "每日早 8 点", expr: "0 8 * * *" },
-                    { label: "每 6 小时", expr: "0 */6 * * *" },
-                    { label: "周一早 9 点", expr: "0 9 * * 1" },
-                  ].map((preset) => (
-                    <button
-                      key={preset.expr}
-                      type="button"
-                      onClick={() => setJobCron(preset.expr)}
-                      className="font-mono text-[11px] px-2 py-0.5 rounded-[6px] bg-[#faf9f5] border border-[#dedcd1] text-[#5e5d59] hover:text-[#141413]"
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-                <label className="inline-flex items-center gap-2 text-[12.5px] text-[#5e5d59] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={jobChangeOnly}
-                    onChange={(e) => setJobChangeOnly(e.target.checked)}
-                    className="accent-[#141413]"
-                  />
-                  <span>仅结果有变化时推送通知</span>
-                </label>
-              </div>
-              <div className="flex justify-end gap-2 pt-1">
-                <button type="button" onClick={() => setShowNewJob(false)} className="btn-small">
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={jobBusyId === "create"}
-                  className="btn-primary !h-[28px] !px-4 !text-[13px] !rounded-[8px]"
-                >
-                  保存值守
-                </button>
-              </div>
-            </form>
-          )}
-
-          {scheduledJobs.length === 0 ? (
-            <div className="py-4 font-serif-editorial text-[15px] text-[#5e5d59]">
-              暂无 24 小时自主值守任务。可在主对话直接说“每天早上 8 点帮我查一次最新 AI 论文并推飞书”。
-            </div>
-          ) : (
-            <div>
-              {scheduledJobs.map((job) => (
-                <div
-                  key={job.id}
-                  className="py-4 border-b border-[#dedcd1] flex items-start justify-between gap-4"
-                >
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {job.enabled ? (
-                        <span className="badge-new">ACTIVE</span>
-                      ) : (
-                        <span className="font-mono-label text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[#e8e6dc] text-[#5e5d59]">
-                          PAUSED
-                        </span>
-                      )}
-                      <span className="code-chip">{job.cron_expr}</span>
-                      {job.notify_on_change_only && (
-                        <span className="font-mono-label text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[#f5f4ed] border border-[#dedcd1] text-[#5e5d59]">
-                          CHANGE-ONLY
-                        </span>
-                      )}
-                      {job.last_status && (
-                        <span className="font-mono-label text-[10px] text-[#87867f]">
-                          LAST: {job.last_status.toUpperCase()}
-                        </span>
-                      )}
-                      {job.space_id && spaceNameMap[job.space_id] && (
-                        <span className="text-[12px] text-[#5e5d59]">
-                          · {spaceNameMap[job.space_id]}
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[16px] font-bold text-[#141413]">{job.name}</div>
-                    <div className="font-serif-editorial text-[13.5px] text-[#5e5d59] line-clamp-2">
-                      {job.prompt}
-                    </div>
-                    <div className="font-mono-label text-[11px] text-[#87867f]">
-                      NEXT: {job.next_run_at} · CAP: {job.max_tokens_per_run.toLocaleString()} TOK · RUNS: {job.run_count}
-                      {job.last_tokens > 0 ? ` · LAST TOK: ${job.last_tokens.toLocaleString()}` : ""}
-                    </div>
-                    {job.last_summary && (
-                      <div className="text-[12.5px] text-[#5e5d59] bg-[#f5f4ed] border border-[#dedcd1] rounded-[8px] px-3 py-1.5 line-clamp-2">
-                        {job.last_summary}
-                      </div>
-                    )}
-                    {job.last_error && (
-                      <div className="text-[12px] text-[#5e5d59]">上次异常：{job.last_error}</div>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={jobBusyId === job.id}
-                      onClick={async () => {
-                        setJobBusyId(job.id);
-                        setJobFeedback(null);
-                        try {
-                          const res = await api.runJobNow(job.id);
-                          const st = String((res.run as Record<string, unknown>)?.status || "done");
-                          setJobFeedback(`「${job.name}」试跑完成（状态：${st}）`);
-                          await onRefresh();
-                        } catch (err) {
-                          setJobFeedback(err instanceof Error ? err.message : "试跑失败");
-                        } finally {
-                          setJobBusyId(null);
-                        }
-                      }}
-                      title="立即试跑一次"
-                      className="btn-icon"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={jobBusyId === job.id}
-                      onClick={async () => {
-                        setJobBusyId(job.id);
-                        try {
-                          await api.updateJob(job.id, { enabled: !job.enabled });
-                          await onRefresh();
-                        } finally {
-                          setJobBusyId(null);
-                        }
-                      }}
-                      title={job.enabled ? "暂停值守" : "恢复启用"}
-                      className="btn-icon"
-                    >
-                      <Pause className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={jobBusyId === job.id}
-                      onClick={async () => {
-                        setJobBusyId(job.id);
-                        try {
-                          await api.deleteJob(job.id);
-                          await onRefresh();
-                        } finally {
-                          setJobBusyId(null);
-                        }
-                      }}
-                      title="删除值守"
-                      className="btn-icon"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* Hairline-Ruled Reminders List (release-row rhythm) */}
-        <section>
-          <div className="pb-2.5 border-b border-[#dedcd1] font-mono-label text-[12px] text-[#141413]">
-            {String(reminders.length).padStart(2, "0")}{" "}
-            <span className="text-[#87867f]">REMINDERS</span>
-          </div>
-
-          {reminders.length === 0 ? (
-            <div className="py-6 font-serif-editorial text-[15px] text-[#5e5d59]">
-              暂无提醒事项。可以在主对话里直接说“提醒我明晚 8 点复盘”。
-            </div>
-          ) : (
-            <div>
-              {reminders.map((rem) => (
-                <div
-                  key={rem.id}
-                  className="py-4 border-b border-[#dedcd1] flex items-start justify-between gap-4"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {rem.status === "pending" ? (
-                        <span className="badge-new">PENDING</span>
-                      ) : (
-                        <span className="font-mono-label text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[#e8e6dc] text-[#5e5d59]">
-                          {rem.status}
-                        </span>
-                      )}
-                      {rem.kind === "cron" && rem.cron_expr && (
-                        <span className="code-chip">{rem.cron_expr}</span>
-                      )}
-                      {rem.space_id && spaceNameMap[rem.space_id] && (
-                        <span className="text-[12px] text-[#5e5d59]">
-                          · {spaceNameMap[rem.space_id]}
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[16px] font-bold text-[#141413]">{rem.title}</div>
-                    {rem.detail && (
-                      <div className="font-serif-editorial text-[14px] text-[#5e5d59]">
-                        {rem.detail}
-                      </div>
-                    )}
-                    <div className="font-mono-label text-[11px] text-[#87867f]">
-                      TRIGGER: {rem.trigger_at}
-                    </div>
-                    {rem.last_error && (
-                      <div className="text-[12px] text-[#5e5d59]">说明：{rem.last_error}</div>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {rem.status === "pending" && (
-                      <button
-                        type="button"
-                        onClick={() => onCancelReminder(rem.id)}
-                        title="取消提醒"
-                        className="btn-icon"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onDeleteReminder(rem.id)}
-                      title="删除"
-                      className="btn-icon"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* Hairline-Ruled Background Tasks (faq-row accordion rhythm) */}
-        <section>
-          <div className="pb-2.5 border-b border-[#dedcd1] font-mono-label text-[12px] text-[#141413]">
-            {String(tasks.length).padStart(2, "0")}{" "}
-            <span className="text-[#87867f]">BACKGROUND TASKS</span>
-          </div>
-
-          {tasks.length === 0 ? (
-            <div className="py-6 text-[14px] text-[#87867f]">暂无后台任务记录</div>
-          ) : (
-            <div>
-              {tasks.map((t) => {
-                const expanded = expandedTaskId === t.id;
-                return (
-                  <div key={t.id} className="border-b border-[#c2c0b6]">
-                    <button
-                      type="button"
-                      onClick={() => setExpandedTaskId(expanded ? null : t.id)}
-                      className="w-full text-left py-3.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[14px] font-semibold text-[#141413] truncate">
-                          {t.title}
-                        </div>
-                        <div className="font-mono-label text-[11px] text-[#87867f] mt-0.5">
-                          {t.status} · {t.steps.length} STEPS · {t.token_total} TOKENS ·{" "}
-                          {t.created_at.slice(5, 16).replace("T", " ")}
-                        </div>
-                      </div>
-                      {expanded ? (
-                        <ChevronDown className="w-4 h-4 text-[#5e5d59] shrink-0" />
-                      ) : (
-                        <ChevronRight className="w-4 h-4 text-[#5e5d59] shrink-0" />
-                      )}
-                    </button>
-                    {expanded && (
-                      <div className="pb-4 space-y-1.5 pl-3 border-l border-[#dedcd1] mb-2">
-                        {t.error_text && (
-                          <div className="text-[13px] text-[#141413] bg-[#e8e6dc] px-3 py-1.5 rounded-[4px]">
-                            {t.error_text}
-                          </div>
-                        )}
-                        {t.steps.length === 0 ? (
-                          <div className="text-[12px] text-[#87867f]">无工具调用</div>
-                        ) : (
-                          t.steps.map((s) => (
-                            <div key={s.step} className="text-[12px] flex items-start gap-2.5">
-                              <span className="font-mono-label text-[11px] text-[#87867f]">
-                                {String(s.step).padStart(2, "0")}
-                              </span>
-                              <span className="code-chip">{s.tool}</span>
-                              <span className="text-[#5e5d59] flex-1 truncate">
-                                {s.summary || s.status}
-                              </span>
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
       </div>
     </div>
   );

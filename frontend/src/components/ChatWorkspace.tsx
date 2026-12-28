@@ -2,12 +2,14 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
+  ArrowDown,
   ArrowRight,
   ArrowUp,
   Bell,
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   FileText,
   Layers,
   Loader2,
@@ -18,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { api, subscribeTaskStream } from "../lib/api";
+import { formatBytes, formatClock, formatDuration, formatWhen } from "../lib/format";
 import type { ChatMessage, MessageAttachment, ProgressSnapshot, SpaceItem, ToolStep } from "../lib/types";
 
 interface Props {
@@ -54,80 +57,108 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
-function formatElapsedMMSS(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function formatShortTime(iso: string): string {
-  const m = iso.match(/(\d{2}:\d{2})/);
-  return m ? m[1] : iso.slice(0, 16);
-}
-
 const TOOL_LABELS: Record<string, string> = {
-  web_search: "WEB SEARCH",
-  web_fetch: "WEB FETCH",
-  read_artifact: "READ ARTIFACT",
-  save_artifact: "SAVE ARTIFACT",
-  create_reminder: "CREATE REMINDER",
-  update_profile_or_memory: "UPDATE MEMORY",
-  route_to_space: "ROUTE TO SPACE",
-  promote_to_space: "PROMOTE SPACE",
-  delete_artifact: "SENTINEL L2 · DELETE",
-  save_space_app: "SAVE SPACE APP",
-  read_space_app: "READ SPACE APP",
-  run_cloud_sandbox: "SENTINEL L2 · SANDBOX",
-  list_vault_credentials: "LIST VAULT",
-  request_credential_use: "SENTINEL L2 · VAULT",
-  pc_companion_status: "PC BRIDGE STATUS",
-  pc_run_command: "SENTINEL L2 · PC CMD",
-  pc_open_browser_auth: "PC BROWSER AUTH",
-  progress_set_plan: "SET PROGRESS PLAN",
-  progress_update_step: "UPDATE PROGRESS",
-  progress_record_lesson: "RECORD LESSON",
-  progress_get_lessons: "READ LESSONS",
+  web_search: "联网搜索",
+  web_fetch: "读取网页",
+  read_artifact: "读取文档",
+  save_artifact: "保存文档",
+  create_reminder: "创建提醒",
+  update_profile_or_memory: "更新记忆",
+  route_to_space: "转入空间",
+  promote_to_space: "派生空间",
+  delete_artifact: "删除文档",
+  save_space_app: "保存空间应用",
+  read_space_app: "读取空间应用",
+  run_cloud_sandbox: "云端沙箱",
+  list_vault_credentials: "查看凭据",
+  request_credential_use: "使用凭据",
+  pc_companion_status: "电脑状态",
+  pc_run_command: "电脑命令",
+  pc_open_browser_auth: "电脑登录",
+  progress_set_plan: "制定计划",
+  progress_update_step: "更新进度",
+  progress_record_lesson: "记录经验",
+  progress_get_lessons: "读取经验",
 };
 
-function getApprovalMeta(att: MessageAttachment): {
-  tag: string;
-  heading: string;
-  approveLabel: string;
-} {
+const HIGH_RISK_TOOLS = new Set([
+  "delete_artifact",
+  "run_cloud_sandbox",
+  "request_credential_use",
+  "pc_run_command",
+]);
+
+const toolLabel = (tool: string) => TOOL_LABELS[tool] || tool;
+
+const SPACE_SUGGESTIONS = ["总结一下这个空间目前的进展", "帮我整理接下来的待办", "列出相关文档里的要点"];
+const MAIN_SUGGESTIONS = [
+  "提醒我今晚 9 点复盘今天",
+  "帮我调研一个新主题并存成文档",
+  "围绕刚才聊的内容派生一个空间",
+];
+
+function getApprovalMeta(att: MessageAttachment): { title: string; detail: string } {
   const actionType = att.action_type || "";
-  if (actionType === "delete_artifact") {
-    return {
-      tag: "DELETE ARTIFACT",
-      heading: att.title ? `待审批删除文档：${att.title}` : "待审批删除文档",
-      approveLabel: "确认删除",
-    };
+  const reason = att.reason || att.detail || att.description || "";
+  switch (actionType) {
+    case "delete_artifact":
+      return { title: att.title ? `删除文档「${att.title}」` : "删除文档", detail: reason };
+    case "run_cloud_sandbox":
+      return { title: "在云端沙箱运行代码", detail: reason || att.title || "" };
+    case "pc_run_command":
+      return { title: "在电脑上运行命令", detail: reason || att.title || "" };
+    case "use_vault_credential":
+      return { title: att.title ? `使用凭据「${att.title}」` : "使用凭据", detail: reason };
+    default:
+      return { title: att.title || "高风险操作", detail: reason };
   }
-  if (actionType === "run_cloud_sandbox") {
-    return {
-      tag: "CLOUD SANDBOX",
-      heading: att.title ? `待审批云端沙箱执行：${att.title}` : "待审批云端沙箱执行代码",
-      approveLabel: "允许执行",
-    };
-  }
-  if (actionType === "pc_run_command") {
-    return {
-      tag: "PC COMPANION CMD",
-      heading: att.title ? `待审批本机命令：${att.title}` : "待审批个人电脑执行命令",
-      approveLabel: "允许本机执行",
-    };
-  }
-  if (actionType === "use_vault_credential") {
-    return {
-      tag: "CREDENTIAL VAULT",
-      heading: att.title ? `待审批调用凭据：${att.title}` : "待审批使用凭据保险箱",
-      approveLabel: "授权使用",
-    };
-  }
-  return {
-    tag: (actionType || "HIGH RISK").toUpperCase(),
-    heading: att.title || "待审批高敏操作",
-    approveLabel: "批准执行",
-  };
+}
+
+/** One quiet line per turn: "用了 3 个工具" + chevron; expands to a plain list. */
+function ToolStepsLine({ steps }: { steps: ToolStep[] }) {
+  const [open, setOpen] = useState(false);
+  if (!steps.length) return null;
+  const sorted = [...steps].sort((a, b) => a.step - b.step);
+  return (
+    <div className="text-[13px]">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="inline-flex items-center gap-1 text-subtle hover:text-ink transition-colors"
+      >
+        <span>用了 {steps.length} 个工具</span>
+        {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+      </button>
+      {open && <ToolStepList steps={sorted} />}
+    </div>
+  );
+}
+
+function ToolStepList({ steps }: { steps: ToolStep[] }) {
+  return (
+    <ul className="mt-1.5 space-y-1 pl-1 anim-fade">
+      {steps.map((s) => (
+        <li key={s.step} className="flex items-center gap-2 text-[12.5px] text-muted min-w-0">
+          {HIGH_RISK_TOOLS.has(s.tool) ? (
+            <Shield className="w-3.5 h-3.5 text-subtle shrink-0" aria-label="高风险" />
+          ) : (
+            <span className="dot" />
+          )}
+          <span className="text-ink shrink-0">{toolLabel(s.tool)}</span>
+          <span className="truncate text-subtle">
+            {s.status === "running"
+              ? "执行中…"
+              : s.status === "waiting_approval"
+              ? "等待确认"
+              : s.status === "error"
+              ? s.summary || "失败"
+              : s.summary || "完成"}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 export function ChatWorkspace({
@@ -158,6 +189,7 @@ export function ChatWorkspace({
     bytes: number;
   } | null>(null);
   const [streamSteps, setStreamSteps] = useState<ToolStep[]>([]);
+  const [turnSteps, setTurnSteps] = useState<Record<string, ToolStep[]>>({});
   const [elapsedSec, setElapsedSec] = useState(0);
 
   useEffect(() => {
@@ -176,32 +208,59 @@ export function ChatWorkspace({
   const [pendingUploadIds, setPendingUploadIds] = useState<{ id: string; title: string }[]>([]);
   const [uploading, setUploading] = useState(false);
   const [recording, setRecording] = useState(false);
-  const [stepsExpanded, setStepsExpanded] = useState(true);
+  const [stepsExpanded, setStepsExpanded] = useState(false);
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
+  const [resolvedApprovals, setResolvedApprovals] = useState<Record<string, "approve" | "reject">>({});
   const [dismissedPlanId, setDismissedPlanId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [focused, setFocused] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
 
-  const endRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const recogRef = useRef<SpeechRecognitionLike | null>(null);
   const voiceBaseRef = useRef<string>("");
   const lastConsumedPromptIdRef = useRef<number | null>(null);
+  const streamStepsRef = useRef<ToolStep[]>([]);
+  const copyTimerRef = useRef<number | null>(null);
 
   const hasSpeechApi =
     typeof window !== "undefined" &&
     ("SpeechRecognition" in window || "webkitSpeechRecognition" in window);
 
+  const scrollToBottom = () => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    stickRef.current = near;
+    setAtBottom(near);
+  };
+
+  // Stick to bottom while content grows, unless the user scrolled up.
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, streamText, streamSteps.length]);
+    if (stickRef.current) scrollToBottom();
+  }, [messages.length, streamText, streamSteps.length, sending, toolStreamProgress?.step, streamError]);
+
+  useEffect(() => {
+    stickRef.current = true;
+    setAtBottom(true);
+    scrollToBottom();
+  }, [space?.id]);
 
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     const nextHeight = Math.min(el.scrollHeight, 180);
-    el.style.height = `${Math.max(34, nextHeight)}px`;
+    el.style.height = `${Math.max(24, nextHeight)}px`;
   }, [input]);
 
   useEffect(() => {
@@ -210,6 +269,23 @@ export function ChatWorkspace({
       recogRef.current?.stop();
     };
   }, [space?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const copyMessage = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      // clipboard unavailable; ignore
+    }
+  };
 
   const toggleVoice = () => {
     if (!hasSpeechApi) return;
@@ -265,6 +341,8 @@ export function ChatWorkspace({
     const content = rawContent.trim();
     if (!content || sending) return;
 
+    stickRef.current = true;
+    setAtBottom(true);
     setSending(true);
     setStreamError(null);
     setStreamText("");
@@ -272,12 +350,19 @@ export function ChatWorkspace({
     setReasoningExpanded(false);
     setToolStreamProgress(null);
     setStreamSteps([]);
-    setStepsExpanded(true);
+    streamStepsRef.current = [];
+    setStepsExpanded(false);
     const attachmentIds = clearComposer ? pendingUploadIds.map((p) => p.id) : [];
     if (clearComposer) {
       setInput("");
       setPendingUploadIds([]);
     }
+
+    const updateSteps = (updater: (prev: ToolStep[]) => ToolStep[]) => {
+      const next = updater(streamStepsRef.current);
+      streamStepsRef.current = next;
+      setStreamSteps(next);
+    };
 
     try {
       const res = await api.sendChat({
@@ -308,10 +393,10 @@ export function ChatWorkspace({
           } else if (event === "tool_start") {
             const step = data as unknown as ToolStep;
             setToolStreamProgress(null);
-            setStreamSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
+            updateSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
           } else if (event === "tool_end") {
             const step = data as unknown as ToolStep;
-            setStreamSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
+            updateSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
           } else if (event === "progress_updated") {
             if (onProgressUpdated) {
               onProgressUpdated(data as unknown as ProgressSnapshot);
@@ -329,11 +414,16 @@ export function ChatWorkspace({
           } else if (event === "done") {
             const msg = data.message as unknown as ChatMessage | undefined;
             if (msg) {
+              const finished = streamStepsRef.current;
+              if (finished.length > 0) {
+                setTurnSteps((prev) => ({ ...prev, [msg.id]: finished }));
+              }
               onMessagesChange((prev) => [...prev, msg]);
             }
             setStreamText("");
             setStreamReasoning("");
             setToolStreamProgress(null);
+            streamStepsRef.current = [];
             setStreamSteps([]);
             setSending(false);
             onSpaceOrDataMutated();
@@ -369,6 +459,16 @@ export function ChatWorkspace({
     await sendMessageText(input, true);
   };
 
+  const resolveApproval = async (approvalId: string, decision: "approve" | "reject") => {
+    setBusyApprovalId(approvalId);
+    try {
+      await onResolveApproval(approvalId, decision);
+      setResolvedApprovals((prev) => ({ ...prev, [approvalId]: decision }));
+    } finally {
+      setBusyApprovalId(null);
+    }
+  };
+
   const renderAttachmentCard = (att: MessageAttachment, key: string) => {
     if (att.card_type === "artifact_created" || att.card_type === "artifact_ref") {
       return (
@@ -376,45 +476,43 @@ export function ChatWorkspace({
           key={key}
           type="button"
           onClick={() => att.artifact_id && onOpenArtifact(att.artifact_id)}
-          className="w-full text-left flex items-center justify-between gap-3 px-4 py-3 rounded-[12px] bg-[#f5f4ed] border border-[#dedcd1] hover:border-[#c2c0b6] transition-colors"
+          className="w-full text-left flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-oat border border-line hover:border-line-strong transition-colors"
         >
-          <div className="min-w-0 flex items-start gap-3">
-            <FileText className="w-4 h-4 text-[#3d3d3a] mt-0.5 shrink-0" />
+          <div className="min-w-0 flex items-center gap-3">
+            <FileText className="w-4 h-4 text-muted shrink-0" />
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="font-mono-label text-[10px] text-[#87867f]">ARTIFACT</span>
-              </div>
-              <div className="text-[14px] font-semibold text-[#141413] truncate">
+              <div className="text-[14px] font-medium text-ink truncate">
                 {att.title || att.artifact_id}
               </div>
-              {att.summary && (
-                <div className="text-[13px] text-[#5e5d59] truncate mt-0.5">{att.summary}</div>
+              {(att.summary || att.size_bytes) && (
+                <div className="text-[12px] text-subtle truncate">
+                  {[att.summary, att.size_bytes ? formatBytes(att.size_bytes) : ""]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
               )}
             </div>
           </div>
-          <ArrowRight className="w-4 h-4 text-[#5e5d59] shrink-0" />
+          <ArrowRight className="w-4 h-4 text-subtle shrink-0" />
         </button>
       );
     }
 
     if (att.card_type === "reminder_created" || att.card_type === "reminder_fired") {
+      const when = formatWhen(att.fired_at || att.trigger_at);
       return (
         <button
           key={key}
           type="button"
           onClick={onOpenActivity}
-          className="w-full text-left flex items-center justify-between gap-3 py-3 px-1 border-t border-b border-[#dedcd1] hover:bg-[#f5f4ed]/60 transition-colors"
+          className="w-full text-left flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-oat border border-line hover:border-line-strong transition-colors"
         >
           <div className="min-w-0 flex items-center gap-2.5">
-            <span className="badge-new">
-              {att.card_type === "reminder_fired" ? "FIRED" : "REMINDER"}
-            </span>
-            <Bell className="w-3.5 h-3.5 text-[#5e5d59] shrink-0" />
-            <span className="text-[14px] font-medium text-[#141413] truncate">{att.title}</span>
+            <Bell className="w-4 h-4 text-muted shrink-0" />
+            <span className="text-[14px] text-ink truncate">{att.title}</span>
+            {att.card_type === "reminder_fired" && <span className="chip">已触发</span>}
           </div>
-          <span className="font-mono-label text-[11px] text-[#5e5d59] shrink-0">
-            {(att.fired_at || att.trigger_at || "").slice(5, 16).replace("T", " ")} →
-          </span>
+          {when && <span className="num text-[12px] text-subtle shrink-0">{when}</span>}
         </button>
       );
     }
@@ -423,83 +521,81 @@ export function ChatWorkspace({
       return (
         <div
           key={key}
-          className="rounded-[16px] bg-[#f5f4ed] border border-[#dedcd1] p-5 space-y-3"
+          className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-oat border border-line"
         >
-          <div className="flex items-center gap-2">
-            <span className="related-dots">···</span>
-            <span className="font-mono-label text-[11px] text-[#5e5d59]">SPACE PROMOTED</span>
-          </div>
-          <div>
-            <div className="text-[18px] font-bold text-[#141413]">{att.name}</div>
-            <div className="text-[13px] text-[#5e5d59] mt-1">
-              同步 {att.synced_messages ?? 0} 条要点 · {att.synced_artifacts ?? 0} 份文档 ·{" "}
+          <div className="min-w-0">
+            <div className="text-[14px] font-medium text-ink truncate">已派生空间「{att.name}」</div>
+            <div className="text-[12px] text-subtle">
+              {att.synced_messages ?? 0} 条要点 · {att.synced_artifacts ?? 0} 份文档 ·{" "}
               {att.synced_reminders ?? 0} 条提醒
             </div>
           </div>
-          <div className="pt-2 border-t border-[#dedcd1] flex justify-end">
-            <button
-              type="button"
-              onClick={() => att.space_id && onEnterSpace(att.space_id)}
-              className="btn-small"
-            >
-              <span>进入空间</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => att.space_id && onEnterSpace(att.space_id)}
+            className="btn-small shrink-0"
+          >
+            <span>进入</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
         </div>
       );
     }
 
     if (att.card_type === "approval_created" && att.approval_id) {
+      const approvalId = att.approval_id;
       const meta = getApprovalMeta(att);
-      const reasonText = att.reason || att.detail || att.description || "";
+      const local = resolvedApprovals[approvalId];
+      const statusText = att.status || "";
+      const decision: "approve" | "reject" | null =
+        local ||
+        (statusText === "approved" || statusText === "succeeded"
+          ? "approve"
+          : statusText === "rejected" || statusText === "expired"
+          ? "reject"
+          : null);
+      if (decision) {
+        return (
+          <div key={key} className="flex items-center gap-2 text-[13px] text-subtle min-w-0">
+            {decision === "approve" ? (
+              <Check className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <X className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span className="truncate">
+              {decision === "approve" ? "已允许" : statusText === "expired" ? "已过期" : "已拒绝"} ·{" "}
+              {meta.title}
+            </span>
+          </div>
+        );
+      }
+      const busy = busyApprovalId === approvalId;
       return (
         <div
           key={key}
-          className="rounded-[12px] bg-[#141413] text-[#faf9f5] p-5 border border-[#3d3d3a] space-y-3"
+          className="rounded-xl bg-oat border border-line px-4 py-3 flex flex-wrap items-center gap-x-3 gap-y-2"
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-mono-label text-[11px] text-[#b0aea5]">
-              <Shield className="w-3.5 h-3.5 text-[#faf9f5]" />
-              MINI SENTINEL · L2 · {meta.tag}
-            </span>
+          <Shield className="w-4 h-4 text-muted shrink-0" aria-hidden />
+          <div className="min-w-0 flex-1 basis-48">
+            <div className="text-[14px] font-medium text-ink truncate">{meta.title}</div>
+            {meta.detail && <div className="text-[12.5px] text-subtle truncate">{meta.detail}</div>}
           </div>
-          <div>
-            <div className="text-[15px] font-semibold text-[#faf9f5]">{meta.heading}</div>
-            {reasonText && (
-              <div className="text-[13px] text-[#87867f] mt-1">{reasonText}</div>
-            )}
-          </div>
-          <div className="pt-2 border-t border-[#3d3d3a] flex justify-end gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={busyApprovalId === att.approval_id}
-              onClick={async () => {
-                setBusyApprovalId(att.approval_id!);
-                try {
-                  await onResolveApproval(att.approval_id!, "reject");
-                } finally {
-                  setBusyApprovalId(null);
-                }
-              }}
-              className="btn-small-dark"
+              disabled={busy}
+              onClick={() => void resolveApproval(approvalId, "reject")}
+              className="btn-small"
             >
-              拒绝拦截
+              拒绝
             </button>
             <button
               type="button"
-              disabled={busyApprovalId === att.approval_id}
-              onClick={async () => {
-                setBusyApprovalId(att.approval_id!);
-                try {
-                  await onResolveApproval(att.approval_id!, "approve");
-                } finally {
-                  setBusyApprovalId(null);
-                }
-              }}
-              className="btn-light"
+              disabled={busy}
+              onClick={() => void resolveApproval(approvalId, "approve")}
+              className="btn-small-dark"
             >
-              {meta.approveLabel}
+              允许
             </button>
           </div>
         </div>
@@ -509,345 +605,326 @@ export function ChatWorkspace({
     return null;
   };
 
-  return (
-    <div className="flex flex-col h-full min-h-0 bg-[#faf9f5]">
-      {/* Editorial Top Bar */}
-      <header className="shrink-0 flex items-center justify-between gap-3 px-5 py-3.5 bg-[#faf9f5] border-b border-[#dedcd1]">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="related-dots">···</span>
-            <span className="font-mono-label text-[11px] text-[#87867f] truncate">
-              {space ? `SPACE · ${space.slug}` : "PRIMARY THREAD"}
-            </span>
-          </div>
-          <h2 className="text-[16px] font-bold text-[#141413] truncate mt-0.5">
-            {space ? space.name : "主对话"}
-          </h2>
-        </div>
+  const plan = activeProgress?.active_task || null;
+  const showPlanChip =
+    !!plan &&
+    plan.id !== dismissedPlanId &&
+    ((activeProgress?.metrics.in_progress ?? 0) > 0 ||
+      (plan.space_id || null) === (space?.id || null));
+  const planRunning = (activeProgress?.metrics.in_progress ?? 0) > 0;
 
-        {!space && (
-          <button
-            type="button"
-            onClick={onOpenPromoteModal}
-            className="btn-small shrink-0"
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>派生空间</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-        )}
+  const runningStep = streamSteps.find((s) => s.status === "running");
+  const streamStatus = runningStep
+    ? toolLabel(runningStep.tool)
+    : toolStreamProgress
+    ? `准备${toolLabel(toolStreamProgress.tool)}`
+    : streamText
+    ? "正在回复"
+    : streamReasoning
+    ? "思考中"
+    : "正在处理";
+
+  const suggestions = space ? SPACE_SUGGESTIONS : MAIN_SUGGESTIONS;
+  const canSend = !sending && !!input.trim();
+
+  const lastIndex = messages.length - 1;
+
+  return (
+    <div className="flex flex-col h-full min-h-0 bg-canvas">
+      {/* Header: one line */}
+      <header className="shrink-0 flex items-center justify-between gap-3 px-5 h-12 bg-canvas border-b border-line">
+        <h2 className="text-[15px] font-semibold text-ink truncate min-w-0">
+          {space ? space.name : "主对话"}
+        </h2>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {showPlanChip && plan && activeProgress && (
+            <span className="inline-flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={onOpenProgressBoard}
+                title={`${plan.title}（打开进度看板）`}
+                aria-label="打开进度看板"
+                className="chip is-outline !h-7 !px-2.5 hover:border-line-strong transition-colors"
+              >
+                <span className={`dot ${planRunning ? "is-live" : "is-ok"}`} />
+                <span className="num text-ink">
+                  {activeProgress.metrics.completed}/{activeProgress.metrics.total}
+                </span>
+                <span className="num">{activeProgress.metrics.percent}%</span>
+              </button>
+              <button
+                type="button"
+                aria-label={planRunning ? "收起进度" : "关闭并归档进度"}
+                title={planRunning ? "收起进度" : "关闭并归档进度"}
+                onClick={async () => {
+                  setDismissedPlanId(plan.id);
+                  if (!planRunning) {
+                    try {
+                      const snap = await api.archiveProgressPlan();
+                      onProgressUpdated?.(snap);
+                    } catch {
+                      // keep local dismissal if archive request fails
+                    }
+                  }
+                }}
+                className="btn-icon !w-6 !h-6"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </span>
+          )}
+          {!space && (
+            <button
+              type="button"
+              onClick={onOpenPromoteModal}
+              aria-label="派生空间"
+              title="派生空间"
+              className="btn-icon"
+            >
+              <Layers className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </header>
 
-      {/* Slim editorial progress strip (only for matching space/thread or actively running plan, dismissible) */}
-      {activeProgress?.active_task &&
-        activeProgress.active_task.id !== dismissedPlanId &&
-        (activeProgress.metrics.in_progress > 0 ||
-          (activeProgress.active_task.space_id || null) === (space?.id || null)) && (
-          <div className="shrink-0 flex items-center justify-between gap-2 px-5 py-2 bg-[#f5f4ed] border-b border-[#dedcd1] text-[#141413]">
-            <button
-              type="button"
-              onClick={onOpenProgressBoard}
-              className="min-w-0 flex-1 flex items-center justify-between gap-3 text-left hover:opacity-80 transition-opacity"
-            >
-              <div className="min-w-0 flex items-center gap-2">
-                {activeProgress.metrics.in_progress > 0 ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#141413] shrink-0" />
-                ) : (
-                  <Check className="w-3.5 h-3.5 text-[#141413] shrink-0" />
-                )}
-                <span className="font-mono-label text-[10px] text-[#87867f] shrink-0">
-                  {activeProgress.metrics.in_progress > 0 ? "IN PROGRESS" : "PLAN DONE"}
-                </span>
-                <span className="text-[12.5px] font-medium text-[#141413] truncate">
-                  {activeProgress.active_task.title}
-                </span>
-              </div>
-              <span className="font-mono-label text-[11px] text-[#5e5d59] shrink-0">
-                {String(activeProgress.metrics.completed).padStart(2, "0")}/
-                {String(activeProgress.metrics.total).padStart(2, "0")} ·{" "}
-                {activeProgress.metrics.percent}%
-              </span>
-            </button>
-            <button
-              type="button"
-              title={activeProgress.metrics.in_progress > 0 ? "收起进度条" : "关闭并归档此进度"}
-              onClick={async (e) => {
-                e.stopPropagation();
-                const plan = activeProgress.active_task;
-                if (!plan) return;
-                setDismissedPlanId(plan.id);
-                if (activeProgress.metrics.in_progress === 0) {
-                  try {
-                    const snap = await api.archiveProgressPlan();
-                    onProgressUpdated?.(snap);
-                  } catch {
-                    // keep local dismissal if archive request fails
-                  }
-                }
-              }}
-              className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center text-[#87867f] hover:text-[#141413] hover:bg-[#e8e6dc] transition-colors shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-      {/* Editorial Reading Stream */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-8 py-6">
-        <div className="max-w-[680px] mx-auto space-y-6">
-          {messages.length === 0 && !sending && (
-            <div className="pt-8 space-y-7">
-              {/* Signature Anthropic Sans-to-Serif Lead Statement */}
-              <div className="space-y-3">
-                <div className="font-mono-label text-[11px] text-[#87867f]">
-                  {space ? "FOCUSED SPACE SESSION" : "24H CLOUD ASSISTANT"}
-                </div>
-                <h3 className="text-[24px] sm:text-[28px] leading-[1.32] tracking-[-0.35px] text-[#141413]">
-                  <span className="font-sans-ui font-semibold">
-                    {space ? `${space.name}。` : "日常主对话。"}
-                  </span>
-                  <span className="font-serif-editorial font-normal">
-                    {space
-                      ? space.description || "只加载个人画像与本空间专属记忆和文档，专注推进当前主题。"
-                      : "随时查资料、沉淀文档与设东八区提醒；当某件事值得长期深挖时，一句话即可派生专属空间。"}
-                  </span>
+      {/* Reading stream */}
+      <div className="relative flex-1 min-h-0">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="h-full overflow-y-auto px-5 sm:px-8 py-6"
+        >
+          <div className="max-w-[680px] mx-auto">
+            {messages.length === 0 && !sending && (
+              <div className="pt-[12vh] flex flex-col items-center text-center gap-5 anim-rise">
+                <h3 className="font-serif-editorial text-[24px] leading-[1.35] text-ink">
+                  {space ? `在「${space.name}」里继续` : "今天想做点什么？"}
                 </h3>
-              </div>
-
-              {!space && (
-                <div className="border-t border-[#dedcd1]">
-                  {[
-                    {
-                      tag: "REMINDER",
-                      text: "提醒我今晚 9 点复盘今天的学习与实验进度",
-                    },
-                    {
-                      tag: "RESEARCH",
-                      text: "帮我分 3 步调研世界模型最新基准、落盘文档并设提醒",
-                    },
-                    {
-                      tag: "SPACE",
-                      text: "围绕刚才聊的内容派生一个专属空间并同步上下文",
-                    },
-                  ].map((item) => (
+                <div className="flex flex-wrap justify-center gap-2">
+                  {suggestions.map((text) => (
                     <button
-                      key={item.tag}
+                      key={text}
                       type="button"
-                      onClick={() => setInput(item.text)}
-                      className="w-full text-left py-3.5 border-b border-[#dedcd1] flex items-center justify-between gap-4 hover:bg-[#f5f4ed]/70 px-1 transition-colors"
+                      onClick={() => {
+                        setInput(text);
+                        textareaRef.current?.focus();
+                      }}
+                      className="chip is-outline !h-8 !px-3 !text-[13px] hover:border-line-strong hover:text-ink transition-colors"
                     >
-                      <div className="min-w-0 flex items-center gap-3">
-                        <span className="font-mono-label text-[11px] text-[#87867f] w-20 shrink-0">
-                          {item.tag}
-                        </span>
-                        <span className="text-[14px] text-[#141413] truncate">{item.text}</span>
-                      </div>
-                      <ArrowRight className="w-3.5 h-3.5 text-[#5e5d59] shrink-0" />
+                      {text}
                     </button>
                   ))}
                 </div>
-              )}
-            </div>
-          )}
+              </div>
+            )}
 
-          {messages.map((msg) => {
-            if (msg.role === "system_card") {
-              return (
-                <div key={msg.id} className="space-y-2">
-                  {msg.attachments.length > 0 ? (
-                    msg.attachments.map((att, idx) => renderAttachmentCard(att, `${msg.id}_${idx}`))
-                  ) : (
-                    <div className="py-2.5 border-t border-b border-[#dedcd1] text-[13px] text-[#5e5d59]">
+            {messages.map((msg, idx) => {
+              const prev = idx > 0 ? messages[idx - 1] : null;
+              const sameSender = !!prev && prev.role === msg.role && msg.role !== "system_card";
+              const spacing = idx === 0 ? "" : sameSender ? "mt-2" : "mt-6";
+              const rise = idx === lastIndex ? "anim-rise" : "";
+              const clock = formatClock(msg.created_at);
+
+              if (msg.role === "system_card") {
+                return (
+                  <div key={msg.id} className={`${spacing} ${rise} space-y-2`}>
+                    {msg.attachments.length > 0 ? (
+                      msg.attachments.map((att, i) => renderAttachmentCard(att, `${msg.id}_${i}`))
+                    ) : (
+                      <div className="text-[13px] text-subtle">{msg.content}</div>
+                    )}
+                  </div>
+                );
+              }
+
+              if (msg.role === "user") {
+                return (
+                  <div key={msg.id} className={`group flex flex-col items-end ${spacing} ${rise}`}>
+                    <div className="max-w-[80%] rounded-2xl bg-oat px-4 py-2.5 text-[15px] leading-[1.6] text-ink whitespace-pre-wrap break-words">
                       {msg.content}
                     </div>
-                  )}
-                </div>
-              );
-            }
-
-            if (msg.role === "user") {
-              return (
-                <div key={msg.id} className="flex flex-col items-end space-y-1.5">
-                  <div className="max-w-[88%] rounded-[12px] bg-[#f5f4ed] border border-[#dedcd1] px-4 py-3 text-[15px] leading-[1.55] text-[#141413] whitespace-pre-wrap">
-                    {msg.content}
+                    {msg.attachments?.length > 0 && (
+                      <div className="w-full max-w-[80%] space-y-1.5 mt-1.5">
+                        {msg.attachments.map((att, i) =>
+                          renderAttachmentCard(att, `${msg.id}_att_${i}`)
+                        )}
+                      </div>
+                    )}
+                    {clock && (
+                      <span className="num text-[11px] text-subtle mt-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
+                        {clock}
+                      </span>
+                    )}
                   </div>
+                );
+              }
+
+              // Assistant: serif prose, no bubble, no sender name
+              const steps = turnSteps[msg.id];
+              return (
+                <article key={msg.id} className={`group ${spacing} ${rise}`}>
+                  {steps && steps.length > 0 && (
+                    <div className="mb-2">
+                      <ToolStepsLine steps={steps} />
+                    </div>
+                  )}
+                  <div className="prose-anthropic">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                  </div>
+
                   {msg.attachments?.length > 0 && (
-                    <div className="w-full max-w-[88%] space-y-1.5">
-                      {msg.attachments.map((att, idx) =>
-                        renderAttachmentCard(att, `${msg.id}_att_${idx}`)
+                    <div className="space-y-2 pt-2">
+                      {msg.attachments.map((att, i) =>
+                        renderAttachmentCard(att, `${msg.id}_att_${i}`)
                       )}
                     </div>
                   )}
-                  <span className="font-mono-label text-[10px] text-[#87867f]">
-                    YOU · {formatShortTime(msg.created_at)}
-                  </span>
-                </div>
+
+                  <div className="mt-1 flex items-center gap-1.5 h-7 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
+                    <button
+                      type="button"
+                      onClick={() => void copyMessage(msg.id, msg.content)}
+                      aria-label="复制"
+                      title="复制"
+                      className="btn-icon"
+                    >
+                      {copiedId === msg.id ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <span className="num text-[11px] text-subtle truncate">
+                      {[clock, msg.model_used].filter(Boolean).join(" · ")}
+                    </span>
+                  </div>
+                </article>
               );
-            }
+            })}
 
-            // Assistant message: Editorial Serif prose directly on ivory canvas with top hairline
-            return (
-              <article key={msg.id} className="pt-4 border-t border-[#dedcd1] space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="related-dots">···</span>
-                    <span className="font-mono-label text-[11px] text-[#5e5d59]">
-                      BANGBOOM · {formatShortTime(msg.created_at)}
-                    </span>
-                  </div>
-                  {msg.model_used && <span className="code-chip">{msg.model_used}</span>}
-                </div>
-
-                <div className="prose-anthropic">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
-                </div>
-
-                {msg.attachments?.length > 0 && (
-                  <div className="space-y-2 pt-1">
-                    {msg.attachments.map((att, idx) =>
-                      renderAttachmentCard(att, `${msg.id}_att_${idx}`)
-                    )}
-                  </div>
-                )}
-              </article>
-            );
-          })}
-
-          {/* Streaming assistant state */}
-          {sending && (
-            <article className="pt-4 border-t border-[#dedcd1] space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#141413]" />
-                  <span className="font-mono-label text-[11px] text-[#5e5d59]">
-                    EXECUTING · LOCK-SCREEN SAFE
-                  </span>
-                </div>
-                <span className="font-mono-label text-[11px] text-[#5e5d59] shrink-0">
-                  已耗时 {formatElapsedMMSS(elapsedSec)}
-                </span>
-              </div>
-
-              {streamReasoning && (
-                <div className="rounded-[12px] bg-[#f5f4ed] border border-[#dedcd1] overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => setReasoningExpanded((v) => !v)}
-                    className="w-full flex items-center justify-between px-4 py-2 text-[11px] font-mono-label text-[#5e5d59] hover:text-[#141413]"
-                  >
-                    <span>
-                      THINKING / 思考过程 · {(streamReasoning.length / 1000).toFixed(1)}K 字符
-                    </span>
-                    {reasoningExpanded ? (
-                      <ChevronDown className="w-3.5 h-3.5" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                  {reasoningExpanded && (
-                    <div className="px-4 pb-3 pt-2 border-t border-[#dedcd1] max-h-[220px] overflow-y-auto text-[12.5px] leading-[1.6] text-[#5e5d59] whitespace-pre-wrap font-mono">
-                      {streamReasoning}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {toolStreamProgress && (
-                <div className="rounded-[10px] bg-[#f5f4ed] border border-[#c2c0b6] px-4 py-2.5 flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex items-center gap-2">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#141413] shrink-0" />
-                    <span className="text-[13px] font-medium text-[#141413] truncate">
-                      正在生成{" "}
-                      <span className="font-mono">{toolStreamProgress.tool}</span>
-                      {toolStreamProgress.tool === "save_space_app" ? " 微应用代码..." : " 工具参数..."}
-                    </span>
-                  </div>
-                  <span className="font-mono-label text-[11px] text-[#5e5d59] shrink-0">
-                    {toolStreamProgress.bytes >= 1024
-                      ? `${(toolStreamProgress.bytes / 1024).toFixed(1)} KB`
-                      : `${toolStreamProgress.bytes} B`}
-                  </span>
-                </div>
-              )}
-
-              {streamSteps.length > 0 && (
-                <div className="rounded-[12px] bg-[#141413] text-[#faf9f5] border border-[#3d3d3a] overflow-hidden">
+            {/* Streaming assistant state */}
+            {sending && (
+              <article
+                className={`${messages.length > 0 && messages[lastIndex].role !== "user" ? "mt-6" : "mt-2"} space-y-2 anim-rise`}
+              >
+                <div className="text-[13px]">
                   <button
                     type="button"
                     onClick={() => setStepsExpanded((v) => !v)}
-                    className="w-full flex items-center justify-between px-4 py-2.5 text-[11px] font-mono-label text-[#b0aea5]"
+                    disabled={streamSteps.length === 0 && !toolStreamProgress}
+                    aria-expanded={stepsExpanded}
+                    className="inline-flex items-center gap-2 text-muted hover:text-ink transition-colors disabled:hover:text-muted disabled:cursor-default"
                   >
-                    <span>TOOL EXECUTION · {String(streamSteps.length).padStart(2, "0")} STEPS</span>
-                    {stepsExpanded ? (
-                      <ChevronDown className="w-3.5 h-3.5" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    )}
+                    <span className="dot is-live" />
+                    <span>{streamStatus}</span>
+                    <span className="num text-subtle">{formatDuration(elapsedSec)}</span>
+                    {(streamSteps.length > 0 || toolStreamProgress) &&
+                      (stepsExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      ))}
                   </button>
                   {stepsExpanded && (
-                    <div className="px-4 pb-3 space-y-2 border-t border-[#3d3d3a] pt-2.5">
-                      {streamSteps.map((s) => (
-                        <div key={s.step} className="flex items-start gap-2.5 text-[12px]">
-                          <span className="font-mono-label text-[11px] text-[#87867f] shrink-0">
-                            {String(s.step).padStart(2, "0")}
+                    <>
+                      {streamSteps.length > 0 && (
+                        <ToolStepList steps={[...streamSteps].sort((a, b) => a.step - b.step)} />
+                      )}
+                      {toolStreamProgress && (
+                        <div className="mt-1.5 pl-1 text-[12.5px] text-subtle flex items-center gap-2">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>
+                            正在生成{toolLabel(toolStreamProgress.tool)}
+                            {toolStreamProgress.tool === "save_space_app" ? "的代码" : "的参数"}
                           </span>
-                          <span className="font-mono-label text-[11px] text-[#faf9f5] shrink-0">
-                            {TOOL_LABELS[s.tool] || s.tool}
-                          </span>
-                          <span className="text-[#b0aea5] truncate flex-1">
-                            {s.status === "running" ? "执行中..." : s.summary || "DONE"}
-                          </span>
+                          <span className="num">{formatBytes(toolStreamProgress.bytes)}</span>
                         </div>
-                      ))}
-                    </div>
+                      )}
+                    </>
                   )}
                 </div>
-              )}
 
-              {streamText ? (
-                <div className="prose-anthropic">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamText}</ReactMarkdown>
-                </div>
-              ) : (
-                <div className="font-serif-editorial text-[14.5px] text-[#5e5d59]">
-                  {toolStreamProgress
-                    ? "正在持续接收代码与参数流，请勿关闭..."
-                    : streamReasoning
-                    ? "模型正在深度思考中（可点击上方「思考过程」实时查看）..."
-                    : "等待模型输出中（本地模型冷加载或构建工具参数时可能短暂静默，界面正常运行）..."}
-                </div>
-              )}
-            </article>
-          )}
+                {streamReasoning && (
+                  <div className="text-[13px]">
+                    <button
+                      type="button"
+                      onClick={() => setReasoningExpanded((v) => !v)}
+                      aria-expanded={reasoningExpanded}
+                      className="inline-flex items-center gap-1 text-subtle hover:text-ink transition-colors"
+                    >
+                      <span>思考过程</span>
+                      {reasoningExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    {reasoningExpanded && (
+                      <div className="mt-1.5 pl-3 border-l border-line max-h-[220px] overflow-y-auto text-[12.5px] leading-[1.6] text-muted whitespace-pre-wrap">
+                        {streamReasoning}
+                      </div>
+                    )}
+                  </div>
+                )}
 
-          {streamError && (
-            <div className="rounded-[8px] bg-[#e8e6dc] border border-[#c2c0b6] px-4 py-3 text-[13px] text-[#141413]">
-              {streamError}
-            </div>
-          )}
+                {streamText ? (
+                  <div className="prose-anthropic">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamText}</ReactMarkdown>
+                  </div>
+                ) : (
+                  <div className="space-y-2 pt-1" aria-hidden>
+                    <div className="skeleton h-3.5 w-[72%]" />
+                    <div className="skeleton h-3.5 w-[48%]" />
+                  </div>
+                )}
+              </article>
+            )}
 
-          <div ref={endRef} />
+            {streamError && (
+              <div className="mt-4 flex items-center gap-2 text-[13px] text-muted">
+                <span className="dot is-danger" />
+                <span className="min-w-0 break-words">{streamError}</span>
+              </div>
+            )}
+          </div>
         </div>
+
+        {!atBottom && (
+          <button
+            type="button"
+            onClick={() => {
+              stickRef.current = true;
+              setAtBottom(true);
+              scrollRef.current?.scrollTo({
+                top: scrollRef.current.scrollHeight,
+                behavior: "smooth",
+              });
+            }}
+            aria-label="回到底部"
+            title="回到底部"
+            className="btn-icon is-outlined !w-8 !h-8 !rounded-full !bg-canvas !border-line absolute bottom-3 left-1/2 -translate-x-1/2 anim-fade"
+          >
+            <ArrowDown className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
-      {/* Editorial Oat Composer */}
-      <form
-        onSubmit={handleSend}
-        className="shrink-0 px-4 sm:px-6 py-3 bg-[#faf9f5] border-t border-[#dedcd1]"
-      >
+      {/* Composer */}
+      <form onSubmit={handleSend} className="shrink-0 px-4 sm:px-6 pt-2 pb-3 bg-canvas">
         <div className="max-w-[680px] mx-auto space-y-2">
           {pendingUploadIds.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {pendingUploadIds.map((p) => (
-                <span
-                  key={p.id}
-                  className="nav-pill-active !h-[24px] !text-[12px]"
-                >
+                <span key={p.id} className="chip">
                   <FileText className="w-3 h-3" />
                   <span className="max-w-[140px] truncate">{p.title}</span>
                   <button
                     type="button"
+                    aria-label={`移除 ${p.title}`}
+                    title="移除"
                     onClick={() => setPendingUploadIds((prev) => prev.filter((x) => x.id !== p.id))}
+                    className="hover:text-ink"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -856,72 +933,85 @@ export function ChatWorkspace({
             </div>
           )}
 
-          <div className="flex items-end gap-2 bg-[#f5f4ed] border border-[#dedcd1] focus-within:border-[#141413] rounded-[12px] px-2.5 py-2 transition-colors">
-            <input
-              ref={fileRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => handleFileChange(e.target.files)}
-            />
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={() => fileRef.current?.click()}
-              title="上传文档附件"
-              className="btn-icon shrink-0 mb-0.5"
-            >
-              {uploading ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Paperclip className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            {hasSpeechApi && (
-              <button
-                type="button"
-                onClick={toggleVoice}
-                title="语音输入（也可直接使用系统键盘听写）"
-                className={`btn-icon shrink-0 mb-0.5 ${
-                  recording ? "!bg-[#141413] !text-[#faf9f5] !border-[#141413]" : ""
-                }`}
-              >
-                {recording ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-              </button>
-            )}
-
+          <div className="bg-oat border border-line rounded-2xl px-3 pt-2.5 pb-2 transition-[border-color,box-shadow] focus-within:border-ink focus-within:shadow-[0_0_0_3px_rgb(20_20_19/0.06)]">
             <textarea
               ref={textareaRef}
               rows={1}
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
-                  handleSend();
+                  void handleSend();
                 }
               }}
-              placeholder={
-                space
-                  ? `在「${space.name}」继续追问...`
-                  : "随口说需求：查资料、建提醒，或“给这件事开个空间”..."
-              }
-              className="flex-1 min-h-[34px] max-h-[180px] overflow-y-auto resize-none bg-transparent px-1.5 py-1 text-[14px] leading-[1.45] text-[#141413] placeholder:text-[#87867f] focus:outline-none"
+              placeholder={space ? "在此空间里发消息…" : "发消息…"}
+              aria-label="消息"
+              className="block w-full min-h-[24px] max-h-[180px] overflow-y-auto resize-none bg-transparent px-1 text-[15px] leading-[1.55] text-ink placeholder:text-subtle focus:outline-none"
             />
 
-            <button
-              type="submit"
-              disabled={sending || !input.trim()}
-              title="发送"
-              className="btn-media-control shrink-0"
-            >
-              {sending ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <ArrowUp className="w-4 h-4" />
+            <div className="mt-1.5 flex items-center gap-1">
+              <input
+                ref={fileRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => handleFileChange(e.target.files)}
+              />
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => fileRef.current?.click()}
+                aria-label="添加附件"
+                title="添加附件"
+                className="btn-icon"
+              >
+                {uploading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Paperclip className="w-4 h-4" />
+                )}
+              </button>
+
+              {hasSpeechApi && (
+                <button
+                  type="button"
+                  onClick={toggleVoice}
+                  aria-label={recording ? "停止语音输入" : "语音输入"}
+                  title={recording ? "停止语音输入" : "语音输入"}
+                  aria-pressed={recording}
+                  className={`btn-icon ${recording ? "!bg-ink !text-canvas !border-ink" : ""}`}
+                >
+                  {recording ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                </button>
               )}
-            </button>
+
+              <div className="flex-1 min-w-0 flex justify-end items-center pr-1">
+                {focused && input.trim() && (
+                  <span className="hidden md:inline-flex items-center gap-1.5 text-[12px] text-subtle anim-fade">
+                    <span className="kbd">Enter</span>发送
+                    <span>·</span>
+                    <span className="kbd">Shift+Enter</span>换行
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={!canSend}
+                aria-label={sending ? "正在回复" : "发送"}
+                title={sending ? "正在回复" : "发送"}
+                className="shrink-0 inline-flex items-center justify-center w-8 h-8 rounded-full bg-ink text-canvas hover:bg-charcoal transition-[background-color,opacity,transform] active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed"
+              >
+                {sending ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <ArrowUp className="w-4 h-4" />
+                )}
+              </button>
+            </div>
           </div>
         </div>
       </form>

@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, api } from "../lib/api";
+import { formatWhen } from "../lib/format";
 import type { ChecklistItem, SpaceItem } from "../lib/types";
 
 interface Props {
@@ -404,55 +405,54 @@ export function SpaceMicroApp({
   };
 
   return (
-    <div className="h-full flex flex-col min-h-0 bg-[#faf9f5]">
-      {/* Sub-header toolbar */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 bg-[#faf9f5] border-b border-[#dedcd1]">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className={hasApp ? "badge-new" : "related-dots"}>
-            {hasApp ? "LIVE APP" : "···"}
-          </span>
-          <span className="font-mono-label text-[11px] text-[#5e5d59] truncate">
-            {hasApp ? `SPACE APP · ${space.slug}` : `EDITORIAL OVERVIEW · ${space.slug}`}
-          </span>
+    <div className="flex h-full min-h-0 flex-col bg-canvas">
+      {/* Slim outer toolbar */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-canvas px-4 py-2 sm:px-5">
+        <div className="flex min-w-0 items-center gap-2 text-[12.5px] text-subtle">
+          <span className={`dot ${hasApp ? "is-ok" : ""}`} />
+          <span>{hasApp ? "微应用" : "概览"}</span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
           {hasApp && (
             <button
               type="button"
               onClick={triggerGenerateApp}
-              className="btn-small"
-              title="让 AI 升级当前微应用"
+              className="btn-ghost"
+              title="让助手重新生成或升级当前微应用"
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>AI 迭代</span>
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>重新生成</span>
             </button>
           )}
           <button
             type="button"
             onClick={() => void api.exportSpacePackage(space.id, space.slug, "html")}
             className="btn-icon"
-            title="导出为单文件 HTML 空间包（可丢给豆包/Kimi 迭代后再导回）"
+            aria-label="导出空间包"
+            title="导出 HTML 空间包"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="h-3.5 w-3.5" />
           </button>
           {onOpenImportForSpace && (
             <button
               type="button"
               onClick={() => onOpenImportForSpace(space.id)}
               className="btn-icon"
-              title="从外部 AI 导入 HTML / JSON 覆盖更新当前空间"
+              aria-label="导入覆盖"
+              title="导入 HTML / JSON 覆盖更新"
             >
-              <Upload className="w-3.5 h-3.5" />
+              <Upload className="h-3.5 w-3.5" />
             </button>
           )}
           <button
             type="button"
             onClick={() => loadApp(space.id)}
             className="btn-icon"
-            title="刷新微应用"
+            aria-label="刷新"
+            title="刷新"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
           <button
             type="button"
@@ -462,16 +462,19 @@ export function SpaceMicroApp({
               }
               setEditorOpen((v) => !v);
             }}
-            className={editorOpen ? "nav-pill-active" : "btn-small"}
+            className={editorOpen ? "nav-pill-active" : "btn-ghost"}
           >
-            <Code2 className="w-3.5 h-3.5" />
-            <span>{editorOpen ? "返回预览" : "HTML 源码"}</span>
+            <Code2 className="h-3.5 w-3.5" />
+            <span>{editorOpen ? "返回预览" : "源码"}</span>
           </button>
         </div>
       </div>
 
       {error && (
-        <div className="shrink-0 mx-5 mt-3 rounded-[8px] bg-[#e8e6dc] border border-[#c2c0b6] px-4 py-2.5 text-[13px] text-[#141413] flex items-center justify-between gap-2">
+        <div
+          role="alert"
+          className="mx-5 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-[8px] border border-line-strong border-l-2 border-l-danger bg-oat-strong px-3.5 py-2 text-[12.5px] text-ink"
+        >
           <span>{error}</span>
           <button type="button" onClick={() => setReloadTick((t) => t + 1)} className="btn-small">
             重试
@@ -479,46 +482,39 @@ export function SpaceMicroApp({
         </div>
       )}
 
-      {/* Main Body: Raw HTML Drawer OR Live Sandboxed Iframe OR Editorial Overview */}
-      <div className="flex-1 min-h-0 relative">
+      {/* Main Body: Raw HTML Editor OR Sandboxed Iframe OR Overview */}
+      <div className="relative min-h-0 flex-1">
         {editorOpen ? (
-          <div className="h-full flex flex-col p-5 gap-3 bg-[#faf9f5]">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#dedcd1]">
-              <div>
-                <div className="font-mono-label text-[11px] text-[#141413]">
-                  RAW APP.HTML · SANDBOXED IFRAME
-                </div>
-                <div className="text-[12px] text-[#5e5d59] mt-0.5">
-                  页面运行于 <span className="code-chip">sandbox="allow-scripts"</span> 隔离沙箱中，可通过{" "}
-                  <span className="code-chip">window.MuseSpace</span> 与空间数据双向联动。
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
+          <div className="flex h-full flex-col gap-3 bg-canvas p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2.5">
+              <span className="title">编辑微应用源码</span>
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setHtmlDraft(STARTER_HTML_TEMPLATE)}
-                  className="btn-small"
+                  className="btn-ghost"
                 >
-                  填入参考模板
+                  填入模板
                 </button>
                 <button
                   type="button"
                   onClick={() => setEditorOpen(false)}
                   className="btn-icon"
+                  aria-label="关闭源码编辑"
                   title="关闭"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   disabled={savingHtml}
                   onClick={handleSaveRawHtml}
-                  className="btn-primary !h-[28px] !px-3.5 !text-[13px] !rounded-[8px]"
+                  className="btn-primary !h-[28px] !rounded-[8px] !px-3.5 !text-[13px]"
                 >
                   {savingHtml ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <Save className="w-3.5 h-3.5" />
+                    <Save className="h-3.5 w-3.5" />
                   )}
                   <span>保存并运行</span>
                 </button>
@@ -528,13 +524,15 @@ export function SpaceMicroApp({
               value={htmlDraft}
               onChange={(e) => setHtmlDraft(e.target.value)}
               spellCheck={false}
-              placeholder="在此粘贴或编写空间专属 app.html..."
-              className="flex-1 min-h-0 w-full resize-none rounded-[12px] bg-[#141413] text-[#faf9f5] border border-[#3d3d3a] p-4 font-mono text-[12.5px] leading-[1.65] focus:outline-none"
+              placeholder="在此编写空间专属 app.html..."
+              className="num min-h-0 w-full flex-1 resize-none rounded-[12px] border border-line-dark bg-ink p-4 text-[12.5px] leading-[1.65] text-canvas focus:outline-none"
             />
           </div>
         ) : loading && !hasApp ? (
-          <div className="h-full flex items-center justify-center font-mono-label text-[12px] text-[#87867f]">
-            LOADING SPACE MICRO-APP...
+          <div className="mx-auto max-w-[760px] space-y-4 px-6 py-8">
+            <div className="skeleton h-8 w-56" />
+            <div className="skeleton h-28 w-full" />
+            <div className="skeleton h-36 w-full" />
           </div>
         ) : hasApp ? (
           <iframe
@@ -542,37 +540,24 @@ export function SpaceMicroApp({
             title={`${space.name} 微应用`}
             sandbox="allow-scripts"
             srcDoc={srcDoc}
-            className="w-full h-full border-0 bg-[#faf9f5]"
+            className="h-full w-full border-0 bg-canvas"
           />
         ) : (
-          /* Clean Anthropic-editorial Space Overview when !has_app */
-          <div className="h-full overflow-y-auto px-5 sm:px-8 py-7 pb-12">
-            <div className="max-w-[820px] mx-auto space-y-8">
-              {/* Hero Statement */}
-              <section className="pb-7 border-b border-[#dedcd1] space-y-4">
-                <div className="flex items-center gap-2">
-                  <span className="related-dots">···</span>
-                  <span className="font-mono-label text-[11px] text-[#87867f]">
-                    SPACE OVERVIEW · {space.slug}
-                  </span>
-                </div>
-
-                <h1 className="text-[28px] sm:text-[34px] leading-[1.24] tracking-[-0.4px] text-[#141413]">
+          /* Space overview when no micro-app yet */
+          <div className="h-full overflow-y-auto px-5 py-7 pb-12 sm:px-8">
+            <div className="mx-auto max-w-[780px] space-y-8">
+              <section className="space-y-4 border-b border-line pb-6">
+                <h1 className="text-[26px] leading-[1.3] tracking-[-0.35px] text-ink sm:text-[30px]">
                   <span className="font-sans-ui font-semibold">{space.name}。</span>
                   <span className="font-serif-editorial font-normal">
-                    {space.description ||
-                      "这里是围绕该主题的专属工作台，沉淀推进清单、结构化文档与东八区提醒。"}
+                    {space.description || "围绕此主题整理待办、文档与提醒。"}
                   </span>
                 </h1>
 
-                <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <button
-                    type="button"
-                    onClick={triggerGenerateApp}
-                    className="btn-primary"
-                  >
-                    <Sparkles className="w-4 h-4" />
-                    <span>让 AI 为此空间生成专属微应用</span>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button type="button" onClick={triggerGenerateApp} className="btn-primary">
+                    <Sparkles className="h-4 w-4" />
+                    <span>生成专属微应用</span>
                   </button>
                   <button
                     type="button"
@@ -582,23 +567,25 @@ export function SpaceMicroApp({
                     }}
                     className="btn-secondary"
                   >
-                    <Code2 className="w-4 h-4" />
-                    <span>编写自定义 HTML</span>
+                    <Code2 className="h-4 w-4" />
+                    <span>编写 HTML</span>
                   </button>
                 </div>
               </section>
 
-              {/* Key Facts if any */}
               {keyFacts.length > 0 && (
-                <section className="space-y-2.5">
-                  <div className="pb-2 border-b border-[#dedcd1] font-mono-label text-[11px] text-[#87867f]">
-                    KEY CONSENSUS
+                <section className="space-y-3">
+                  <div className="section-head">
+                    <span className="name">
+                      核心共识
+                      <span className="count">{keyFacts.length}</span>
+                    </span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     {keyFacts.map((fact, idx) => (
                       <div
                         key={idx}
-                        className="rounded-[12px] bg-[#f5f4ed] border border-[#dedcd1] px-4 py-3 font-serif-editorial text-[15px] text-[#141413] leading-[1.55]"
+                        className="rounded-[12px] border border-line bg-oat px-4 py-3 font-serif-editorial text-[14.5px] leading-[1.6] text-ink"
                       >
                         {fact}
                       </div>
@@ -608,19 +595,20 @@ export function SpaceMicroApp({
               )}
 
               {/* Checklist */}
-              <section className="rounded-[16px] bg-[#f5f4ed] border border-[#dedcd1] p-6 space-y-3">
-                <div className="pb-2.5 border-b border-[#dedcd1] flex items-center justify-between">
-                  <span className="font-mono-label text-[11px] text-[#141413]">
-                    {String(checklist.filter((c) => c.done).length).padStart(2, "0")} /{" "}
-                    {String(checklist.length).padStart(2, "0")}{" "}
-                    <span className="text-[#87867f]">CHECKLIST</span>
+              <section className="space-y-3">
+                <div className="section-head">
+                  <span className="name">
+                    待办清单
+                    {checklist.length > 0 && (
+                      <span className="count">
+                        {checklist.filter((c) => c.done).length}/{checklist.length}
+                      </span>
+                    )}
                   </span>
                 </div>
 
                 {checklist.length === 0 ? (
-                  <div className="py-2 font-serif-editorial text-[14px] text-[#5e5d59]">
-                    暂无待办清单，可在下方添加或让 AI 自动梳理。
-                  </div>
+                  <div className="py-2 text-[13px] text-subtle">暂无待办</div>
                 ) : (
                   <div>
                     {checklist.map((item) => (
@@ -628,18 +616,18 @@ export function SpaceMicroApp({
                         key={item.id}
                         type="button"
                         onClick={() => handleToggleChecklist(item.id)}
-                        className="w-full text-left py-2.5 border-b border-[#dedcd1] last:border-b-0 flex items-start gap-2.5 hover:bg-[#e8e6dc]/45 px-1 transition-colors"
+                        className="list-row !items-start"
                       >
-                        <span className="mt-0.5 text-[#141413] shrink-0">
+                        <span className="mt-0.5 shrink-0 text-ink">
                           {item.done ? (
-                            <CheckSquare className="w-4 h-4" />
+                            <CheckSquare className="h-4 w-4" />
                           ) : (
-                            <Square className="w-4 h-4 text-[#87867f]" />
+                            <Square className="h-4 w-4 text-subtle" />
                           )}
                         </span>
                         <span
                           className={`text-[14px] leading-[1.5] ${
-                            item.done ? "line-through text-[#87867f]" : "text-[#141413]"
+                            item.done ? "text-subtle line-through" : "text-ink"
                           }`}
                         >
                           {item.text}
@@ -653,27 +641,29 @@ export function SpaceMicroApp({
                   <input
                     value={newChecklistText}
                     onChange={(e) => setNewChecklistText(e.target.value)}
-                    placeholder="新增推进清单项..."
-                    className="flex-1 h-[34px] px-3 text-[13px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1] text-[#141413] focus:outline-none focus:border-[#141413]"
+                    placeholder="添加待办..."
+                    className="field flex-1"
                   />
-                  <button type="submit" className="btn-small !h-[34px]">
-                    <Plus className="w-3.5 h-3.5" />
+                  <button type="submit" className="btn-secondary">
+                    <Plus className="h-3.5 w-3.5" />
                     <span>添加</span>
                   </button>
                 </form>
               </section>
 
-              {/* Artifacts & Reminders Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {/* Artifacts & Reminders */}
+              <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
                 <section>
-                  <div className="pb-2.5 border-b border-[#dedcd1] flex items-center justify-between">
-                    <span className="font-mono-label text-[11px] text-[#141413]">
-                      {String(spaceArtifacts.length).padStart(2, "0")}{" "}
-                      <span className="text-[#87867f]">ARTIFACTS</span>
+                  <div className="section-head">
+                    <span className="name">
+                      文档
+                      {spaceArtifacts.length > 0 && (
+                        <span className="count">{spaceArtifacts.length}</span>
+                      )}
                     </span>
                   </div>
                   {spaceArtifacts.length === 0 ? (
-                    <div className="py-5 text-[13px] text-[#87867f]">暂无关联文档</div>
+                    <div className="py-4 text-[13px] text-subtle">暂无文档</div>
                   ) : (
                     <div>
                       {spaceArtifacts.map((art) => (
@@ -681,22 +671,20 @@ export function SpaceMicroApp({
                           key={art.id}
                           type="button"
                           onClick={() => onOpenArtifact(art.id)}
-                          className="w-full text-left py-3 border-b border-[#dedcd1] flex items-start justify-between gap-2.5 hover:bg-[#f5f4ed]/70 px-1 transition-colors"
+                          className="list-row"
                         >
-                          <div className="min-w-0 flex items-start gap-2.5">
-                            <FileText className="w-4 h-4 text-[#5e5d59] mt-0.5 shrink-0" />
-                            <div className="min-w-0">
-                              <div className="text-[14px] font-medium text-[#141413] truncate">
-                                {art.title}
-                              </div>
-                              {art.summary && (
-                                <div className="text-[12px] text-[#5e5d59] truncate mt-0.5">
-                                  {art.summary}
-                                </div>
-                              )}
+                          <FileText className="h-4 w-4 shrink-0 text-subtle" />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13.5px] font-medium text-ink">
+                              {art.title}
                             </div>
+                            {art.summary && (
+                              <div className="mt-0.5 truncate text-[12px] text-subtle">
+                                {art.summary}
+                              </div>
+                            )}
                           </div>
-                          <ArrowRight className="w-3.5 h-3.5 text-[#87867f] mt-1 shrink-0" />
+                          <ArrowRight className="h-3.5 w-3.5 shrink-0 text-subtle" />
                         </button>
                       ))}
                     </div>
@@ -704,37 +692,31 @@ export function SpaceMicroApp({
                 </section>
 
                 <section>
-                  <div className="pb-2.5 border-b border-[#dedcd1] flex items-center justify-between">
-                    <span className="font-mono-label text-[11px] text-[#141413]">
-                      {String(spaceReminders.length).padStart(2, "0")}{" "}
-                      <span className="text-[#87867f]">REMINDERS</span>
+                  <div className="section-head">
+                    <span className="name">
+                      提醒
+                      {spaceReminders.length > 0 && (
+                        <span className="count">{spaceReminders.length}</span>
+                      )}
                     </span>
                     {onOpenActivity && (
-                      <button
-                        type="button"
-                        onClick={onOpenActivity}
-                        className="text-[12px] text-[#5e5d59] hover:text-[#141413]"
-                      >
-                        管理 →
+                      <button type="button" onClick={onOpenActivity} className="btn-ghost !px-2">
+                        管理
+                        <ArrowRight className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
                   {spaceReminders.length === 0 ? (
-                    <div className="py-5 text-[13px] text-[#87867f]">暂无关联提醒</div>
+                    <div className="py-4 text-[13px] text-subtle">暂无提醒</div>
                   ) : (
                     <div>
                       {spaceReminders.map((rem) => (
-                        <div
-                          key={rem.id}
-                          className="py-3 border-b border-[#dedcd1] flex items-start gap-2.5"
-                        >
-                          <Bell className="w-4 h-4 text-[#5e5d59] mt-0.5 shrink-0" />
+                        <div key={rem.id} className="list-row">
+                          <Bell className="h-4 w-4 shrink-0 text-subtle" />
                           <div className="min-w-0 flex-1">
-                            <div className="text-[14px] font-medium text-[#141413] truncate">
-                              {rem.title}
-                            </div>
-                            <div className="font-mono-label text-[10px] text-[#87867f] mt-0.5">
-                              {rem.trigger_at.replace("T", " ").slice(0, 16)} · {rem.status}
+                            <div className="truncate text-[13.5px] text-ink">{rem.title}</div>
+                            <div className="mt-0.5 text-[12px] text-subtle">
+                              {formatWhen(rem.trigger_at)}
                             </div>
                           </div>
                         </div>

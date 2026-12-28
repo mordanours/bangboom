@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ArrowRight,
-  Loader2,
+  Bell,
+  ChevronLeft,
+  ChevronRight,
+  FileText,
+  Hash,
   Plus,
   Settings,
 } from "lucide-react";
 import { ApiError, api, getToken, setToken } from "./lib/api";
+import { formatWhen } from "./lib/format";
 import type {
   ActivityResponse,
   ArtifactItem,
@@ -283,8 +288,15 @@ export default function App() {
 
   if (!authReady) {
     return (
-      <div className="app-shell flex items-center justify-center bg-[#faf9f5] font-mono-label text-[12px] text-[#87867f]">
-        LOADING BANGBOOM...
+      <div className="app-shell grid place-items-center bg-canvas">
+        <div className="anim-fade flex flex-col items-center gap-3">
+          <img
+            src="/icons/icon-192.png"
+            alt="B 4 N G B O O M"
+            className="h-10 w-10 animate-pulse rounded-[9px] object-contain"
+          />
+          <span className="label">正在载入</span>
+        </div>
       </div>
     );
   }
@@ -334,76 +346,58 @@ export default function App() {
   };
 
   const renderMainContextRightRail = () => (
-    <div className="h-full overflow-y-auto px-5 py-5 space-y-7 bg-[#faf9f5]">
+    <div className="anim-fade h-full space-y-6 overflow-y-auto px-4 py-4">
       <section>
-        <div className="flex items-center justify-between pb-2.5 border-b border-[#dedcd1]">
-          <span className="font-mono-label text-[11px] text-[#141413]">
-            {String(upcomingReminders.length).padStart(2, "0")}{" "}
-            <span className="text-[#87867f]">UPCOMING REMINDERS</span>
+        <div className="section-head">
+          <span className="name">
+            提醒
+            {upcomingReminders.length > 0 && <span className="count">{upcomingReminders.length}</span>}
           </span>
-          <button
-            type="button"
-            onClick={() => setView("activity")}
-            className="text-[12px] text-[#5e5d59] hover:text-[#141413]"
-          >
-            全部 →
+          <button type="button" onClick={() => setView("activity")} className="btn-ghost !px-2">
+            全部
+            <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
-
         {upcomingReminders.length === 0 ? (
-          <div className="py-5 text-[13px] text-[#87867f]">暂无待触发提醒</div>
+          <div className="py-4 text-[13px] text-subtle">暂无待触发提醒</div>
         ) : (
-          <div>
-            {upcomingReminders.map((r) => (
-              <div key={r.id} className="py-3 border-b border-[#dedcd1]">
-                <div className="text-[14px] font-medium text-[#141413] truncate">{r.title}</div>
-                <div className="font-mono-label text-[11px] text-[#87867f] mt-0.5">
-                  {r.trigger_at.replace("T", " ").slice(0, 16)}
-                </div>
-              </div>
-            ))}
-          </div>
+          upcomingReminders.map((r) => (
+            <div key={r.id} className="list-row">
+              <span className="min-w-0 flex-1 truncate text-[13.5px] text-ink">{r.title}</span>
+              <span className="shrink-0 text-[12px] tabular-nums text-subtle">{formatWhen(r.trigger_at)}</span>
+            </div>
+          ))
         )}
       </section>
 
       <section>
-        <div className="flex items-center justify-between pb-2.5 border-b border-[#dedcd1]">
-          <span className="font-mono-label text-[11px] text-[#141413]">
-            {String(recentMainArtifacts.length).padStart(2, "0")}{" "}
-            <span className="text-[#87867f]">RECENT ARTIFACTS</span>
+        <div className="section-head">
+          <span className="name">
+            最近文档
+            {recentMainArtifacts.length > 0 && <span className="count">{recentMainArtifacts.length}</span>}
           </span>
-          <button
-            type="button"
-            onClick={() => setView("drive")}
-            className="text-[12px] text-[#5e5d59] hover:text-[#141413]"
-          >
-            云盘 →
+          <button type="button" onClick={() => setView("drive")} className="btn-ghost !px-2">
+            云盘
+            <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
-
         {recentMainArtifacts.length === 0 ? (
-          <div className="py-5 text-[13px] text-[#87867f]">
-            主对话生成或上传的文档会按时间线出现在这里
-          </div>
+          <div className="py-4 text-[13px] text-subtle">暂无文档</div>
         ) : (
-          <div>
-            {recentMainArtifacts.map((art) => (
-              <button
-                key={art.id}
-                type="button"
-                onClick={() => handleOpenArtifact(art.id)}
-                className="w-full text-left py-3 border-b border-[#dedcd1] hover:bg-[#f5f4ed]/70 px-1 transition-colors flex items-start justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="text-[14px] font-medium text-[#141413] truncate">{art.title}</div>
-                  {art.summary && (
-                    <div className="text-[12px] text-[#5e5d59] truncate mt-0.5">{art.summary}</div>
-                  )}
-                </div>
-                <ArrowRight className="w-3.5 h-3.5 text-[#87867f] mt-1 shrink-0" />
-              </button>
-            ))}
-          </div>
+          recentMainArtifacts.map((art) => (
+            <button
+              key={art.id}
+              type="button"
+              onClick={() => handleOpenArtifact(art.id)}
+              className="list-row"
+            >
+              <FileText className="h-4 w-4 shrink-0 text-subtle" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[13.5px] text-ink">{art.title}</span>
+                {art.summary && <span className="block truncate text-[12px] text-subtle">{art.summary}</span>}
+              </span>
+            </button>
+          ))
         )}
       </section>
     </div>
@@ -508,29 +502,30 @@ export default function App() {
       return (
         <div className="h-full flex flex-col min-h-0">
           {!isDesktop && (
-            <div className="shrink-0 flex items-center gap-2 px-4 py-2.5 bg-[#faf9f5] border-b border-[#dedcd1]">
-              <button
-                type="button"
-                onClick={() => setMobileActivityTab("activity")}
-                className={mobileActivityTab === "activity" ? "nav-pill-active" : "nav-pill"}
-              >
-                提醒与审批
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileActivityTab("progress")}
-                className={mobileActivityTab === "progress" ? "nav-pill-active" : "nav-pill"}
-              >
-                {hasRunningRuntimeTask && <Loader2 className="w-3 h-3 animate-spin" />}
-                <span>
-                  干活进度
-                  {progress?.active_task
-                    ? ` · ${progress.metrics.percent}%`
-                    : hasRunningRuntimeTask
-                    ? " · LIVE"
-                    : ""}
-                </span>
-              </button>
+            <div className="shrink-0 flex items-center px-4 py-2.5 bg-canvas border-b border-line">
+              <div className="seg" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileActivityTab === "activity"}
+                  onClick={() => setMobileActivityTab("activity")}
+                >
+                  活动
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileActivityTab === "progress"}
+                  onClick={() => setMobileActivityTab("progress")}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  {hasRunningRuntimeTask && <span className="dot is-live" />}
+                  进度
+                  {progress?.active_task && (
+                    <span className="tabular-nums opacity-70">{progress.metrics.percent}%</span>
+                  )}
+                </button>
+              </div>
             </div>
           )}
           <div className="flex-1 min-h-0">
@@ -600,17 +595,16 @@ export default function App() {
 
       return (
         <div className="h-full flex flex-col min-h-0">
-          {/* Segmented Pill Bar for Space Center */}
-          <div className="shrink-0 flex items-center justify-between gap-2 px-4 sm:px-5 py-2.5 bg-[#faf9f5] border-b border-[#dedcd1]">
+          <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line bg-canvas px-4 sm:px-5">
             {isDesktop ? (
-              <div className="min-w-0 flex items-center gap-2.5">
-                <span className="related-dots">···</span>
-                <span className="text-[15px] font-bold text-[#141413] truncate">
-                  {activeSpaceDetail.name}
-                </span>
-                <span className="font-mono-label text-[10px] text-[#87867f] truncate hidden xl:inline">
-                  {activeSpaceDetail.slug}
-                </span>
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="title truncate">{activeSpaceDetail.name}</span>
+                {activeSpaceDetail.pending_reminder_count > 0 && (
+                  <span className="chip" title="待触发提醒">
+                    <Bell className="h-3 w-3" />
+                    {activeSpaceDetail.pending_reminder_count}
+                  </span>
+                )}
               </div>
             ) : (
               <button
@@ -619,77 +613,40 @@ export default function App() {
                   setActiveSpaceId(null);
                   setView("chat");
                 }}
-                className="btn-small"
+                className="btn-ghost -ml-2"
               >
-                ← 主对话
+                <ChevronLeft className="h-4 w-4" />
+                主对话
               </button>
             )}
 
-            {isDesktop ? (
-              <div className="flex items-center gap-1.5 bg-[#f5f4ed] border border-[#dedcd1] rounded-full p-0.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setSpaceCenterTab("app")}
-                  className={
-                    spaceCenterTab === "app"
-                      ? "nav-pill-active !h-[26px]"
-                      : "nav-pill !h-[26px] !bg-transparent !border-transparent"
-                  }
-                >
-                  微应用
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSpaceCenterTab("chat");
-                    if (rightRailTab === "chat") setRightRailTab("context");
-                  }}
-                  className={
-                    spaceCenterTab === "chat"
-                      ? "nav-pill-active !h-[26px]"
-                      : "nav-pill !h-[26px] !bg-transparent !border-transparent"
-                  }
-                >
-                  空间对话
-                </button>
-              </div>
-            ) : (
-              <div className="flex items-center gap-1 bg-[#f5f4ed] border border-[#dedcd1] rounded-full p-0.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setMobileSpacePane("app")}
-                  className={
-                    mobileSpacePane === "app"
-                      ? "nav-pill-active !h-[26px]"
-                      : "nav-pill !h-[26px] !bg-transparent !border-transparent"
-                  }
-                >
-                  微应用
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMobileSpacePane("chat")}
-                  className={
-                    mobileSpacePane === "chat"
-                      ? "nav-pill-active !h-[26px]"
-                      : "nav-pill !h-[26px] !bg-transparent !border-transparent"
-                  }
-                >
-                  空间对话
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMobileSpacePane("board")}
-                  className={
-                    mobileSpacePane === "board"
-                      ? "nav-pill-active !h-[26px]"
-                      : "nav-pill !h-[26px] !bg-transparent !border-transparent"
-                  }
-                >
-                  看板
-                </button>
-              </div>
-            )}
+            <div className="seg shrink-0" role="tablist">
+              {(isDesktop
+                ? ([["app", "应用"], ["chat", "对话"]] as const)
+                : ([["app", "应用"], ["chat", "对话"], ["board", "看板"]] as const)
+              ).map(([key, label]) => {
+                const active = isDesktop ? spaceCenterTab === key : mobileSpacePane === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      if (isDesktop) {
+                        if (key === "board") return;
+                        setSpaceCenterTab(key);
+                        if (key === "chat" && rightRailTab === "chat") setRightRailTab("context");
+                      } else {
+                        setMobileSpacePane(key);
+                      }
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="flex-1 min-h-0">
@@ -716,201 +673,203 @@ export default function App() {
     return chatWorkspaceEl;
   };
 
+  const railVisible = isDesktop && (view === "chat" || Boolean(openArtifact));
+  const planPercent = progress?.active_task ? progress.metrics.percent : null;
+  const planRunning = planPercent !== null || hasRunningRuntimeTask;
+  const inSpace = Boolean(activeSpaceId && activeSpaceDetail);
+  const contextTabActive =
+    rightRailTab === "context" || (rightRailTab === "chat" && !(inSpace && spaceCenterTab === "app"));
+
+  const goMain = () => {
+    bumpNavBounce("chat");
+    setActiveSpaceId(null);
+    setView("chat");
+    setOpenArtifact(null);
+  };
+  const openProgress = () => {
+    setOpenArtifact(null);
+    setRightRailTab("progress");
+    setView("chat");
+    if (!isDesktop) {
+      setMobileActivityTab("progress");
+      setView("activity");
+    }
+  };
+
+  const toolItems: Array<{
+    id: ViewMode;
+    label: string;
+    oilIcon?: { key: string; src: string };
+    lucideIcon?: typeof Settings;
+    badge: number;
+  }> = [
+    { id: "activity", label: "活动", oilIcon: { key: "activity", src: NAV_ICON_SRC.activity }, badge: badgeCount },
+    { id: "drive", label: "云盘", oilIcon: { key: "files", src: NAV_ICON_SRC.files }, badge: 0 },
+    { id: "settings", label: "设置", lucideIcon: Settings, badge: 0 },
+  ];
+
   return (
-    <div className="app-shell flex flex-col lg:flex-row bg-[#faf9f5] text-[#141413]">
-      {/* Desktop / Huawei Tablet Left Navigation Rail */}
-      <aside className="hidden lg:flex lg:flex-col w-[260px] shrink-0 bg-[#faf9f5] border-r border-[#dedcd1]">
-        {/* Editorial Brand Wordmark */}
-        <div className="h-16 px-5 border-b border-[#dedcd1] flex items-center justify-between">
-          <span className="font-sans-ui text-[13px] font-bold tracking-[0.2em] text-[#141413]">
-            BANGBOOM
+    <div className="app-shell flex flex-col bg-canvas text-ink lg:flex-row">
+      {/* Left rail: main thread, spaces, tools */}
+      <aside className="hidden w-[248px] shrink-0 flex-col border-r border-line bg-canvas lg:flex">
+        <div className="flex h-12 shrink-0 items-center gap-2.5 px-4">
+          <img
+            src="/icons/icon-192.png"
+            alt="B 4 N G B O O M"
+            className="h-7 w-7 shrink-0 rounded-[7px] object-contain"
+          />
+          <span className="font-sans-ui text-[14px] font-extrabold tracking-[0.06em] text-ink">
+            B 4 N G B O O M
           </span>
-          <span className="font-mono-label text-[10px] text-[#87867f]">V1</span>
         </div>
 
-        <div className="p-4 space-y-5 flex-1 min-h-0 overflow-y-auto">
-          {/* Primary Thread Pill */}
-          <div className="space-y-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                bumpNavBounce("chat");
-                setActiveSpaceId(null);
-                setView("chat");
-                setOpenArtifact(null);
-              }}
-              className={`nav-oil-btn w-full justify-between ${
-                view === "chat" && !activeSpaceId ? "nav-pill-active" : "nav-pill"
-              } !h-[34px] !px-3.5`}
-            >
-              <span className="inline-flex items-center gap-2">
-                <NavOilIcon
-                  src={NAV_ICON_SRC.chat}
-                  size={20}
-                  active={view === "chat" && !activeSpaceId}
-                  bounceSeq={navBounceSeq.chat}
-                />
-                <span>主对话</span>
-              </span>
-              <span className="font-mono-label text-[10px] text-[#87867f]">MAIN</span>
-            </button>
-          </div>
+        <nav className="min-h-0 flex-1 space-y-5 overflow-y-auto px-2 pb-2">
+          <button
+            type="button"
+            onClick={goMain}
+            aria-current={view === "chat" && !activeSpaceId}
+            className="nav-oil-btn side-item"
+          >
+            <NavOilIcon
+              src={NAV_ICON_SRC.chat}
+              size={20}
+              active={view === "chat" && !activeSpaceId}
+              bounceSeq={navBounceSeq.chat}
+            />
+            主对话
+          </button>
 
-          {/* Hairline-Ruled Spaces Section */}
           <div>
-            <div className="flex items-center justify-between pb-2 border-b border-[#dedcd1]">
-              <span className="font-mono-label text-[11px] text-[#141413]">
-                {String(spaces.length).padStart(2, "0")}{" "}
-                <span className="text-[#87867f]">SPACES</span>
-              </span>
+            <div className="flex h-7 items-center justify-between px-2">
+              <button
+                type="button"
+                onClick={() => {
+                  bumpNavBounce("spaces");
+                  setView("spaces");
+                  setOpenArtifact(null);
+                }}
+                title="全部空间"
+                className="nav-oil-btn group inline-flex items-center gap-1.5 text-[12px] text-subtle transition-colors hover:text-ink"
+              >
+                <NavOilIcon
+                  src={NAV_ICON_SRC.spaces}
+                  size={18}
+                  active={view === "spaces"}
+                  bounceSeq={navBounceSeq.spaces}
+                />
+                <span>空间</span>
+                {spaces.length > 0 && <span className="tabular-nums">{spaces.length}</span>}
+                <ChevronRight className="h-3 w-3 -translate-x-0.5 opacity-0 transition-all group-hover:translate-x-0 group-hover:opacity-100" />
+              </button>
               <button
                 type="button"
                 onClick={() => setPromoteOpen(true)}
-                className="btn-icon"
+                className="btn-icon !h-6 !w-6"
+                aria-label="从主对话派生空间"
                 title="从主对话派生空间"
               >
-                <Plus className="w-3.5 h-3.5" />
+                <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            <div>
-              {spaces.map((sp) => {
-                const isSelected = view === "chat" && activeSpaceId === sp.id;
-                return (
-                  <button
-                    key={sp.id}
-                    type="button"
-                    onClick={() => handleEnterSpace(sp.id)}
-                    className={`w-full text-left py-2.5 px-2 border-b border-[#dedcd1] flex items-center justify-between gap-2 text-[13px] transition-colors ${
-                      isSelected
-                        ? "bg-[#e8e6dc] text-[#141413] font-semibold"
-                        : "text-[#3d3d3a] hover:bg-[#f5f4ed]"
-                    }`}
-                  >
-                    <span className="truncate">{sp.name}</span>
-                    {sp.pending_reminder_count > 0 && (
-                      <span className="font-mono-label text-[10px] text-[#5e5d59]">
-                        {String(sp.pending_reminder_count).padStart(2, "0")}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-              {spaces.length === 0 && (
+            <div className="mt-0.5 space-y-0.5">
+              {spaces.map((sp) => (
                 <button
+                  key={sp.id}
                   type="button"
-                  onClick={() => setView("spaces")}
-                  className="w-full text-left py-3 text-[12px] text-[#87867f] hover:text-[#141413]"
+                  onClick={() => handleEnterSpace(sp.id)}
+                  aria-current={view === "chat" && activeSpaceId === sp.id}
+                  className="side-item"
                 >
-                  按需派生空间 →
+                  <Hash className="h-3.5 w-3.5 shrink-0 text-subtle" />
+                  <span className="min-w-0 flex-1 truncate">{sp.name}</span>
+                  {sp.pending_reminder_count > 0 && (
+                    <span className="text-[11px] tabular-nums text-subtle">{sp.pending_reminder_count}</span>
+                  )}
                 </button>
+              ))}
+              {spaces.length === 0 && (
+                <p className="px-2.5 py-1.5 text-[12px] text-subtle">对话中聊深了，可以派生成空间</p>
               )}
             </div>
           </div>
+        </nav>
 
-          {/* Utility Pills */}
-          <div className="space-y-1.5 pt-1">
-            <div className="font-mono-label text-[11px] text-[#87867f] pb-1">SECTIONS</div>
-            {[
-              {
-                id: "spaces" as ViewMode,
-                label: "空间总览",
-                oilIcon: { key: "spaces", src: NAV_ICON_SRC.spaces },
-                badge: 0,
-              },
-              {
-                id: "activity" as ViewMode,
-                label: "活动与提醒",
-                oilIcon: { key: "activity", src: NAV_ICON_SRC.activity },
-                badge: badgeCount,
-              },
-              {
-                id: "drive" as ViewMode,
-                label: "云盘文件柜",
-                oilIcon: { key: "files", src: NAV_ICON_SRC.files },
-                badge: 0,
-              },
-              {
-                id: "settings" as ViewMode,
-                label: "系统设置",
-                lucideIcon: Settings,
-                badge: 0,
-              },
-            ].map((nav) => (
-              <button
-                key={nav.id}
-                type="button"
-                onClick={() => {
-                  if (nav.oilIcon) bumpNavBounce(nav.oilIcon.key);
-                  setView(nav.id);
-                  setOpenArtifact(null);
-                }}
-                className={`${nav.oilIcon ? "nav-oil-btn " : ""}w-full justify-between ${
-                  view === nav.id ? "nav-pill-active" : "nav-pill"
-                } !h-[32px] !px-3.5`}
-              >
-                <span className="inline-flex items-center gap-2">
-                  {nav.oilIcon ? (
-                    <NavOilIcon
-                      src={nav.oilIcon.src}
-                      size={20}
-                      active={view === nav.id}
-                      bounceSeq={navBounceSeq[nav.oilIcon.key]}
-                    />
-                  ) : nav.lucideIcon ? (
-                    <nav.lucideIcon className="w-3.5 h-3.5" />
-                  ) : null}
-                  <span>{nav.label}</span>
+        <div className="shrink-0 space-y-0.5 border-t border-line p-2">
+          {planRunning && (
+            <button type="button" onClick={openProgress} className="side-item">
+              <span className="dot is-live ml-[7px] mr-[7px]" />
+              <span className="flex-1">进行中</span>
+              {planPercent !== null && (
+                <span className="text-[12px] tabular-nums text-subtle">{planPercent}%</span>
+              )}
+            </button>
+          )}
+          {toolItems.map((nav) => (
+            <button
+              key={nav.id}
+              type="button"
+              onClick={() => {
+                if (nav.oilIcon) bumpNavBounce(nav.oilIcon.key);
+                setView(nav.id);
+                setOpenArtifact(null);
+              }}
+              aria-current={view === nav.id}
+              className={`${nav.oilIcon ? "nav-oil-btn " : ""}side-item`}
+            >
+              {nav.oilIcon ? (
+                <NavOilIcon
+                  src={nav.oilIcon.src}
+                  size={20}
+                  active={view === nav.id}
+                  bounceSeq={navBounceSeq[nav.oilIcon.key]}
+                />
+              ) : nav.lucideIcon ? (
+                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                  <nav.lucideIcon className="h-4 w-4" />
                 </span>
-                {nav.badge > 0 && <span className="badge-new">{nav.badge}</span>}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Near-black closing band echoing DESIGN.md footer */}
-        <div className="shrink-0 bg-[#141413] text-[#87867f] px-5 py-3 flex items-center justify-between">
-          <span className="font-mono-label text-[10px] text-[#faf9f5]">ASIA/SHANGHAI</span>
-          <span className="font-mono-label text-[10px] text-[#87867f]">
-            {progress?.active_task ? `PLAN ${progress.metrics.percent}%` : "24H ONLINE"}
-          </span>
+              ) : null}
+              <span className="flex-1">{nav.label}</span>
+              {nav.badge > 0 && <span className="badge-new">{nav.badge}</span>}
+            </button>
+          ))}
         </div>
       </aside>
 
-      {/* Center Editorial Workspace */}
-      <main className="flex-1 min-w-0 min-h-0 flex flex-col">
-        <div
-          className={`lg:hidden shrink-0 ${
-            view === "drive" || view === "settings" ? "flex" : "hidden"
-          } items-center gap-2 px-4 py-2.5 bg-[#faf9f5] border-b border-[#dedcd1]`}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              setMobileSubTab("drive");
-              setView("drive");
-            }}
-            className={view === "drive" ? "nav-pill-active" : "nav-pill"}
-          >
-            云盘文件柜
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMobileSubTab("settings");
-              setView("settings");
-            }}
-            className={view === "settings" ? "nav-pill-active" : "nav-pill"}
-          >
-            系统设置
-          </button>
-        </div>
+      {/* Center workspace */}
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {(view === "drive" || view === "settings") && (
+          <div className="flex shrink-0 items-center border-b border-line bg-canvas px-4 py-2.5 lg:hidden">
+            <div className="seg">
+              <button
+                type="button"
+                aria-pressed={view === "drive"}
+                onClick={() => {
+                  setMobileSubTab("drive");
+                  setView("drive");
+                }}
+              >
+                云盘
+              </button>
+              <button
+                type="button"
+                aria-pressed={view === "settings"}
+                onClick={() => {
+                  setMobileSubTab("settings");
+                  setView("settings");
+                }}
+              >
+                设置
+              </button>
+            </div>
+          </div>
+        )}
 
-        <div className="flex-1 min-h-0 relative">
+        <div className="relative min-h-0 flex-1">
           {centerContent()}
 
-          {openArtifact && (
-            <div className="lg:hidden absolute inset-0 z-30 bg-[#faf9f5]">
+          {openArtifact && !isDesktop && (
+            <div className="anim-fade absolute inset-0 z-30 bg-canvas">
               <ArtifactReaderPanel
                 artifact={openArtifact}
                 spaces={spaces}
@@ -930,9 +889,9 @@ export default function App() {
         </div>
       </main>
 
-      {/* Desktop / Huawei Tablet Right Context Rail */}
-      {isDesktop && (
-        <aside className="flex flex-col w-[380px] xl:w-[410px] shrink-0 bg-[#faf9f5] border-l border-[#dedcd1]">
+      {/* Right rail: context for the current conversation (or the open document) */}
+      {railVisible && (
+        <aside className="flex w-[360px] shrink-0 flex-col border-l border-line bg-canvas xl:w-[392px]">
           {openArtifact ? (
             <ArtifactReaderPanel
               artifact={openArtifact}
@@ -949,50 +908,43 @@ export default function App() {
               }}
             />
           ) : (
-            <div className="h-full flex flex-col min-h-0">
-              <div className="shrink-0 h-16 px-4 border-b border-[#dedcd1] flex items-center gap-1.5 bg-[#faf9f5] overflow-x-auto">
-                <button
-                  type="button"
-                  onClick={() => setRightRailTab("context")}
-                  className={
-                    rightRailTab === "context" ||
-                    (rightRailTab === "chat" && !(activeSpaceId && activeSpaceDetail && spaceCenterTab === "app"))
-                      ? "nav-pill-active shrink-0"
-                      : "nav-pill shrink-0"
-                  }
-                >
-                  {activeSpaceId && activeSpaceDetail ? "空间看板" : "提醒与文档"}
-                </button>
-                {activeSpaceId && activeSpaceDetail && spaceCenterTab === "app" && (
+            <div className="flex h-full min-h-0 flex-col">
+              <div className="flex h-12 shrink-0 items-center overflow-x-auto border-b border-line px-3">
+                <div className="seg" role="tablist">
                   <button
                     type="button"
-                    onClick={() => setRightRailTab("chat")}
-                    className={rightRailTab === "chat" ? "nav-pill-active shrink-0" : "nav-pill shrink-0"}
+                    role="tab"
+                    aria-selected={contextTabActive}
+                    onClick={() => setRightRailTab("context")}
                   >
-                    空间对话
+                    {inSpace ? "看板" : "概览"}
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setRightRailTab("progress")}
-                  className={rightRailTab === "progress" ? "nav-pill-active shrink-0" : "nav-pill shrink-0"}
-                >
-                  {hasRunningRuntimeTask && <Loader2 className="w-3 h-3 animate-spin shrink-0" />}
-                  <span>干活进度</span>
-                  {progress?.active_task ? (
-                    <span className="font-mono-label text-[10px] text-[#5e5d59]">
-                      {progress.metrics.percent}%
-                    </span>
-                  ) : hasRunningRuntimeTask ? (
-                    <span className="badge-new !h-[16px] !px-1.5 !text-[9px]">LIVE</span>
-                  ) : null}
-                </button>
+                  {inSpace && spaceCenterTab === "app" && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={rightRailTab === "chat"}
+                      onClick={() => setRightRailTab("chat")}
+                    >
+                      对话
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={rightRailTab === "progress"}
+                    onClick={() => setRightRailTab("progress")}
+                    className="inline-flex items-center gap-1.5"
+                  >
+                    {hasRunningRuntimeTask && <span className="dot is-live" />}
+                    进度
+                    {planPercent !== null && <span className="tabular-nums opacity-70">{planPercent}%</span>}
+                  </button>
+                </div>
               </div>
-              <div className="flex-1 min-h-0">
-                {activeSpaceId && activeSpaceDetail && spaceCenterTab === "app" && (
-                  <div className={rightRailTab === "chat" ? "h-full" : "hidden"}>
-                    {chatWorkspaceEl}
-                  </div>
+              <div className="min-h-0 flex-1">
+                {inSpace && spaceCenterTab === "app" && (
+                  <div className={rightRailTab === "chat" ? "h-full" : "hidden"}>{chatWorkspaceEl}</div>
                 )}
 
                 {rightRailTab === "progress" ? (
@@ -1003,7 +955,7 @@ export default function App() {
                     onDeleteLesson={async (id) => setProgress(await api.deleteProgressLesson(id))}
                     onClearResolved={async () => setProgress(await api.clearResolvedLessons())}
                   />
-                ) : activeSpaceId && activeSpaceDetail ? (
+                ) : inSpace && activeSpaceDetail ? (
                   rightRailTab === "chat" && spaceCenterTab === "app" ? null : (
                     <SpaceBoardPanel
                       space={activeSpaceDetail}
@@ -1025,14 +977,15 @@ export default function App() {
         </aside>
       )}
 
-      {/* Mobile Bottom Editorial Bar */}
-      <nav className="lg:hidden shrink-0 bg-[#faf9f5] border-t border-[#dedcd1] px-2 pt-1.5 pb-safe grid grid-cols-4">
+      {/* Mobile bottom bar */}
+      <nav className="pb-safe grid shrink-0 grid-cols-4 border-t border-line bg-canvas px-2 pt-1 lg:hidden">
         {[
           {
             key: "chat",
             label: "主对话",
             iconSrc: NAV_ICON_SRC.chat,
             active: view === "chat",
+            badge: 0,
             onClick: () => {
               bumpNavBounce("chat");
               setOpenArtifact(null);
@@ -1044,6 +997,7 @@ export default function App() {
             label: "空间",
             iconSrc: NAV_ICON_SRC.spaces,
             active: view === "spaces",
+            badge: 0,
             onClick: () => {
               bumpNavBounce("spaces");
               setOpenArtifact(null);
@@ -1064,9 +1018,10 @@ export default function App() {
           },
           {
             key: "files",
-            label: "云盘/设置",
+            label: "更多",
             iconSrc: NAV_ICON_SRC.files,
             active: view === "drive" || view === "settings",
+            badge: 0,
             onClick: () => {
               bumpNavBounce("files");
               setOpenArtifact(null);
@@ -1078,8 +1033,9 @@ export default function App() {
             key={tab.key}
             type="button"
             onClick={tab.onClick}
-            className={`nav-oil-btn relative flex flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] leading-tight transition-colors duration-200 ${
-              tab.active ? "text-[#141413] font-semibold" : "text-[#87867f] font-normal"
+            aria-current={tab.active}
+            className={`nav-oil-btn relative flex min-h-[44px] flex-col items-center justify-center gap-0.5 py-1 text-[11px] leading-tight transition-colors duration-200 ${
+              tab.active ? "font-semibold text-ink" : "font-normal text-subtle"
             }`}
           >
             <NavOilIcon
@@ -1089,11 +1045,7 @@ export default function App() {
               bounceSeq={navBounceSeq[tab.key]}
             />
             <span>{tab.label}</span>
-            {tab.badge && tab.badge > 0 ? (
-              <span className="badge-new !h-[16px] !px-1.5 !text-[10px] absolute top-0.5 right-3 z-10">
-                {tab.badge}
-              </span>
-            ) : null}
+            {tab.badge > 0 && <span className="badge-new absolute right-3 top-0.5 z-10">{tab.badge}</span>}
           </button>
         ))}
       </nav>

@@ -6,11 +6,13 @@ import {
   ChevronRight,
   Circle,
   Copy,
+  ListChecks,
   Loader2,
   SkipForward,
   Trash2,
   X,
 } from "lucide-react";
+import { formatAgo, formatDuration } from "../lib/format";
 import type { ProgressSnapshot, ProgressStepStatus } from "../lib/types";
 
 interface Props {
@@ -21,47 +23,46 @@ interface Props {
   onClearResolved: () => Promise<void>;
 }
 
-function formatElapsed(sec: number): string {
-  if (sec < 60) return `${sec}S`;
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  if (m < 60) return `${m}M ${s}S`;
-  const h = Math.floor(m / 60);
-  return `${h}H ${m % 60}M`;
-}
+const RUNTIME_STATUS: Record<string, { label: string; dot: string }> = {
+  running: { label: "运行中", dot: "is-live" },
+  waiting_approval: { label: "待审批", dot: "is-warn" },
+  succeeded: { label: "已完成", dot: "is-ok" },
+  failed: { label: "失败", dot: "is-danger" },
+  cancelled: { label: "已取消", dot: "" },
+};
 
 function StepMark({ status }: { status: ProgressStepStatus }) {
   if (status === "done") {
     return (
-      <span className="w-5 h-5 rounded-[4px] bg-[#141413] text-[#faf9f5] flex items-center justify-center shrink-0 mt-0.5">
-        <Check className="w-3 h-3" />
+      <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-ink text-canvas">
+        <Check className="h-2.5 w-2.5" />
       </span>
     );
   }
   if (status === "in_progress") {
     return (
-      <span className="w-5 h-5 rounded-[4px] bg-[#e8e6dc] border border-[#141413] text-[#141413] flex items-center justify-center shrink-0 mt-0.5">
-        <Loader2 className="w-3 h-3 animate-spin" />
+      <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-ink bg-oat-strong text-ink">
+        <Loader2 className="h-2.5 w-2.5 animate-spin" />
       </span>
     );
   }
   if (status === "failed") {
     return (
-      <span className="w-5 h-5 rounded-[4px] bg-[#30302e] text-[#faf9f5] flex items-center justify-center shrink-0 mt-0.5">
-        <X className="w-3 h-3" />
+      <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-danger text-canvas">
+        <X className="h-2.5 w-2.5" />
       </span>
     );
   }
   if (status === "skipped") {
     return (
-      <span className="w-5 h-5 rounded-[4px] bg-[#f5f4ed] border border-[#dedcd1] text-[#87867f] flex items-center justify-center shrink-0 mt-0.5">
-        <SkipForward className="w-3 h-3" />
+      <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-line bg-oat text-subtle">
+        <SkipForward className="h-2.5 w-2.5" />
       </span>
     );
   }
   return (
-    <span className="w-5 h-5 rounded-[4px] bg-[#faf9f5] border border-[#dedcd1] text-[#b0aea5] flex items-center justify-center shrink-0 mt-0.5">
-      <Circle className="w-2.5 h-2.5" />
+    <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-faint">
+      <Circle className="h-3.5 w-3.5" />
     </span>
   );
 }
@@ -101,7 +102,7 @@ export function ProgressBoardPanel({
     const target = lessons.filter((l) => !l.resolved);
     const md =
       target.length === 0
-        ? "暂无待沉淀的踩坑细则。"
+        ? "暂无待沉淀的经验记录。"
         : target
             .map(
               (l, idx) =>
@@ -118,218 +119,200 @@ export function ProgressBoardPanel({
   };
 
   return (
-    <div className="h-full flex flex-col min-h-0 bg-[#faf9f5]">
-      {/* Nav-pill Sub-tabs */}
-      <div className="shrink-0 px-5 py-3 border-b border-[#dedcd1] flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => setTab("active")}
-          className={tab === "active" ? "nav-pill-active" : "nav-pill"}
-        >
-          <span>进度</span>
-          {metrics.total > 0 && (
-            <span className="font-mono-label text-[10px] text-[#5e5d59]">{metrics.percent}%</span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("lessons")}
-          className={tab === "lessons" ? "nav-pill-active" : "nav-pill"}
-        >
-          <span>踩坑</span>
-          {unresolvedCount > 0 && (
-            <span className="badge-new !h-[17px] !px-1.5 !text-[10px]">{unresolvedCount}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("history")}
-          className={tab === "history" ? "nav-pill-active" : "nav-pill"}
-        >
-          <span>历史</span>
-        </button>
+    <div className="flex h-full min-h-0 flex-col bg-canvas">
+      {/* Segmented sub-tabs */}
+      <div className="flex shrink-0 items-center border-b border-line px-4 py-2.5">
+        <div className="seg" role="tablist" aria-label="进度视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "active"}
+            onClick={() => setTab("active")}
+          >
+            <span>计划</span>
+            {metrics.total > 0 && <span className="num text-[11px] opacity-75">{metrics.percent}%</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "lessons"}
+            onClick={() => setTab("lessons")}
+          >
+            <span>经验</span>
+            {unresolvedCount > 0 && <span className="num text-[11px] opacity-75">{unresolvedCount}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "history"}
+            onClick={() => setTab("history")}
+          >
+            历史
+          </button>
+        </div>
       </div>
 
       {/* Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5">
+      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-4 py-4">
         {tab === "active" && (
           <>
             {!active ? (
-              <div className="bg-[#f5f4ed] border border-[#dedcd1] rounded-[16px] p-6 space-y-2 mt-2">
-                <div className="flex items-center gap-2">
-                  <span className="related-dots">···</span>
-                  <span className="font-mono-label text-[11px] text-[#87867f]">IDLE</span>
+              <div className="empty">
+                <div className="icon">
+                  <ListChecks className="h-4 w-4" />
                 </div>
-                <div className="text-[16px] font-bold text-[#141413]">当前无进行中的多步计划</div>
-                <p className="font-serif-editorial text-[14px] text-[#5e5d59] leading-[1.55]">
-                  派发 3 步以上的任务（如调研 + 落盘文档 + 设提醒）时，AI 会在此实时拆解步骤、刷新进度条并自动沉淀踩坑细则。
-                </p>
+                <div className="title">暂无进行中的计划</div>
               </div>
             ) : (
-              <>
-                {/* Near-black editorial progress summary band */}
-                <div className="rounded-[12px] bg-[#141413] text-[#faf9f5] p-5 space-y-3">
+              <div className="space-y-4">
+                <div className="space-y-3 rounded-[14px] border border-line bg-oat p-4">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="font-mono-label text-[10px] text-[#b0aea5]">
-                        ACTIVE PLAN · {formatElapsed(metrics.elapsed_sec)}
-                      </div>
-                      <h4 className="text-[16px] font-bold text-[#faf9f5] mt-1">{active.title}</h4>
-                      {active.goal && (
-                        <p className="font-serif-editorial text-[13px] text-[#87867f] mt-1">
-                          {active.goal}
-                        </p>
-                      )}
+                      <h4 className="text-[15px] font-semibold text-ink">{active.title}</h4>
+                      {active.goal && <p className="mt-0.5 text-[12.5px] text-muted">{active.goal}</p>}
                     </div>
                     <button
                       type="button"
-                      onClick={onArchiveActive}
-                      title="归档并清空当前看板"
-                      className="btn-small-dark !px-2 shrink-0"
+                      onClick={() => void onArchiveActive()}
+                      aria-label="归档当前计划"
+                      title="归档当前计划"
+                      className="btn-icon"
                     >
-                      <Archive className="w-3.5 h-3.5" />
+                      <Archive className="h-3.5 w-3.5" />
                     </button>
                   </div>
 
-                  <div className="space-y-1.5 pt-1">
-                    <div className="flex items-center justify-between font-mono-label text-[11px] text-[#b0aea5]">
-                      <span>
-                        {String(metrics.completed).padStart(2, "0")} /{" "}
-                        {String(metrics.total).padStart(2, "0")} COMPLETED
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[12px] text-subtle">
+                      <span className="num">
+                        {metrics.completed}/{metrics.total} · {metrics.percent}%
                       </span>
-                      <span className="text-[#faf9f5]">{metrics.percent}%</span>
+                      <span className="num">{formatDuration(metrics.elapsed_sec)}</span>
                     </div>
-                    <div className="h-[3px] bg-[#30302e] overflow-hidden">
+                    <div className="h-[2px] overflow-hidden rounded-full bg-oat-strong">
                       <div
-                        className="h-full bg-[#faf9f5] transition-all duration-300"
+                        className="h-full bg-ink transition-all duration-300"
                         style={{ width: `${metrics.percent}%` }}
                       />
                     </div>
                   </div>
                 </div>
 
-                {/* Hairline-ruled step rows */}
-                <div>
+                <div className="border-t border-line">
                   {active.steps.map((s) => (
                     <div
                       key={s.id}
-                      className={`py-3.5 border-b border-[#dedcd1] flex items-start gap-3 ${
-                        s.status === "in_progress" ? "bg-[#f5f4ed] -mx-2 px-2 rounded-[8px]" : ""
+                      className={`list-row !items-start ${
+                        s.status === "in_progress" ? "bg-oat/80" : ""
                       }`}
                     >
                       <StepMark status={s.status} />
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-baseline gap-2">
-                          <span className="font-mono-label text-[11px] text-[#87867f]">
-                            {String(s.id).padStart(2, "0")}
-                          </span>
-                          <span className="text-[14px] font-semibold text-[#141413]">{s.title}</span>
-                        </div>
+                        <div className="text-[13.5px] font-medium text-ink">{s.title}</div>
                         {s.summary && (
-                          <div className="font-serif-editorial text-[13.5px] text-[#5e5d59] leading-[1.5]">
-                            {s.summary}
-                          </div>
+                          <div className="text-[12.5px] leading-[1.5] text-muted">{s.summary}</div>
                         )}
                         {(s.mistake || s.lesson) && (
-                          <div className="mt-1.5 bg-[#e8e6dc] border border-[#c2c0b6] rounded-[4px] px-2.5 py-1.5 text-[12px] text-[#141413]">
-                            {s.mistake && <div className="text-[#5e5d59]">踩坑：{s.mistake}</div>}
-                            {s.lesson && <div className="font-semibold">避坑：{s.lesson}</div>}
+                          <div className="mt-1 space-y-0.5 rounded-[8px] border border-line bg-oat px-2.5 py-1.5 text-[12px]">
+                            {s.mistake && <div className="text-muted">踩坑：{s.mistake}</div>}
+                            {s.lesson && <div className="font-medium text-ink">避坑：{s.lesson}</div>}
                           </div>
                         )}
                       </div>
                     </div>
                   ))}
                 </div>
-              </>
-            )}
-
-            {/* Live runtime tasks.steps_json view (updates even without progress_set_plan) */}
-            {latestRuntime && (
-              <div className="pt-2 space-y-2">
-                <div className="pb-2 border-b border-[#dedcd1] flex items-center justify-between gap-2">
-                  <span className="font-mono-label text-[11px] text-[#141413]">
-                    LIVE TASK STEPS · {latestRuntime.status.toUpperCase()}
-                  </span>
-                  <span className="font-mono-label text-[10px] text-[#87867f] truncate">
-                    {latestRuntime.id}
-                  </span>
-                </div>
-                <div className="text-[13px] font-medium text-[#141413] truncate">
-                  {latestRuntime.title}
-                </div>
-                {latestRuntime.steps.length === 0 ? (
-                  <div className="text-[12.5px] text-[#5e5d59] flex items-center gap-2 py-1">
-                    {latestRuntime.status === "running" && (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#141413]" />
-                    )}
-                    <span>
-                      {latestRuntime.status === "running"
-                        ? "任务运行中，等待模型输出或调用工具..."
-                        : "该任务无工具调用步骤"}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {latestRuntime.steps.map((ts, idx) => (
-                      <div
-                        key={`${latestRuntime.id}_${ts.step}_${idx}`}
-                        className="rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1] px-3 py-2 flex items-start gap-2"
-                      >
-                        {ts.status === "running" ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#141413] shrink-0 mt-0.5" />
-                        ) : ts.status === "error" ? (
-                          <X className="w-3.5 h-3.5 text-[#141413] shrink-0 mt-0.5" />
-                        ) : (
-                          <Check className="w-3.5 h-3.5 text-[#141413] shrink-0 mt-0.5" />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="font-mono-label text-[10.5px] text-[#141413]">
-                            {String(ts.step || idx + 1).padStart(2, "0")} · {ts.tool}
-                          </div>
-                          {ts.summary && (
-                            <div className="text-[12px] text-[#5e5d59] truncate mt-0.5">
-                              {ts.summary}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
+
+            {/* Live runtime steps */}
+            {latestRuntime && (() => {
+              const st = RUNTIME_STATUS[latestRuntime.status] || {
+                label: latestRuntime.status,
+                dot: "",
+              };
+              return (
+                <section className="space-y-2.5">
+                  <div className="section-head">
+                    <span className="name">当前任务</span>
+                    <span className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
+                      <span className={`dot ${st.dot}`} />
+                      {st.label}
+                    </span>
+                  </div>
+                  <div className="truncate text-[13px] font-medium text-ink">
+                    {latestRuntime.title}
+                  </div>
+                  {latestRuntime.steps.length === 0 ? (
+                    <div className="flex items-center gap-2 py-1 text-[12.5px] text-subtle">
+                      {latestRuntime.status === "running" && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-ink" />
+                      )}
+                      <span>
+                        {latestRuntime.status === "running" ? "正在执行..." : "无工具调用步骤"}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="border-t border-line">
+                      {latestRuntime.steps.map((ts, idx) => (
+                        <div
+                          key={`${latestRuntime.id}_${ts.step}_${idx}`}
+                          className="list-row !items-start !py-2"
+                        >
+                          {ts.status === "running" ? (
+                            <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-ink" />
+                          ) : ts.status === "error" ? (
+                            <X className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger" />
+                          ) : (
+                            <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="num text-[12px] text-ink">{ts.tool}</div>
+                            {ts.summary && (
+                              <div className="mt-0.5 truncate text-[12px] text-subtle">
+                                {ts.summary}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
           </>
         )}
 
         {tab === "lessons" && (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#dedcd1]">
-              <div className="flex gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="seg">
                 <button
                   type="button"
+                  aria-pressed={!showResolved}
                   onClick={() => setShowResolved(false)}
-                  className={!showResolved ? "nav-pill-active" : "nav-pill"}
                 >
-                  待沉淀 ({unresolvedCount})
+                  待沉淀 <span className="num text-[11px] opacity-75">{unresolvedCount}</span>
                 </button>
                 <button
                   type="button"
+                  aria-pressed={showResolved}
                   onClick={() => setShowResolved(true)}
-                  className={showResolved ? "nav-pill-active" : "nav-pill"}
                 >
-                  全部 ({lessons.length})
+                  全部 <span className="num text-[11px] opacity-75">{lessons.length}</span>
                 </button>
               </div>
-              <div className="flex items-center gap-1.5">
-                <button type="button" onClick={copyLessonsMarkdown} className="btn-small">
-                  <Copy className="w-3 h-3" />
-                  <span>{copied ? "已复制" : "复制 MD"}</span>
+              <div className="flex items-center gap-1">
+                <button type="button" onClick={() => void copyLessonsMarkdown()} className="btn-ghost">
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>{copied ? "已复制" : "复制"}</span>
                 </button>
                 {lessons.some((l) => l.resolved) && (
                   <button
                     type="button"
-                    onClick={onClearResolved}
-                    className="text-[12px] text-[#5e5d59] hover:text-[#141413] px-1"
+                    onClick={() => void onClearResolved()}
+                    className="btn-ghost"
                   >
                     清已沉淀
                   </button>
@@ -338,48 +321,42 @@ export function ProgressBoardPanel({
             </div>
 
             {visibleLessons.length === 0 ? (
-              <div className="py-6 text-[13px] text-[#87867f] text-center">
-                {showResolved ? "暂无踩坑记录" : "目前没有待沉淀的经验教训"}
+              <div className="empty">
+                <div className="title">{showResolved ? "暂无经验记录" : "暂无待沉淀记录"}</div>
               </div>
             ) : (
-              <div>
+              <div className="border-t border-line">
                 {visibleLessons.map((l) => (
                   <div
                     key={l.id}
-                    className={`py-3.5 border-b border-[#dedcd1] space-y-1.5 ${
-                      l.resolved ? "opacity-55" : ""
-                    }`}
+                    className={`list-row !block space-y-1.5 !py-3 ${l.resolved ? "opacity-55" : ""}`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
-                        <span className="code-chip">
-                          {l.scope === "global" ? "GLOBAL" : "PROJECT"}
-                        </span>
-                        {l.resolved && (
-                          <span className="font-mono-label text-[10px] text-[#87867f]">RESOLVED</span>
-                        )}
+                        <span className="chip">{l.scope === "global" ? "全局" : "项目"}</span>
+                        {l.resolved && <span className="text-[11.5px] text-subtle">已沉淀</span>}
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div data-reveal className="flex items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => onToggleLesson(l.id)}
-                          className="btn-small !h-[24px] !px-2 !text-[11px]"
+                          onClick={() => void onToggleLesson(l.id)}
+                          className="btn-ghost !h-[24px] !px-2 !text-[12px]"
                         >
                           {l.resolved ? "恢复" : "标已沉淀"}
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeleteLesson(l.id)}
-                          className="btn-icon !w-[24px] !h-[24px]"
+                          onClick={() => void onDeleteLesson(l.id)}
+                          aria-label="删除记录"
+                          title="删除"
+                          className="btn-icon !h-[24px] !w-[24px]"
                         >
-                          <Trash2 className="w-3 h-3" />
+                          <Trash2 className="h-3 w-3" />
                         </button>
                       </div>
                     </div>
-                    <div className="text-[14px] font-semibold text-[#141413]">{l.rule}</div>
-                    <div className="font-serif-editorial text-[13px] text-[#5e5d59]">
-                      起因：{l.mistake}
-                    </div>
+                    <div className="text-[13.5px] font-medium text-ink">{l.rule}</div>
+                    <div className="text-[12.5px] text-muted">起因：{l.mistake}</div>
                   </div>
                 ))}
               </div>
@@ -390,48 +367,52 @@ export function ProgressBoardPanel({
         {tab === "history" && (
           <div>
             {history.length === 0 ? (
-              <div className="py-6 text-[13px] text-[#87867f] text-center">暂无归档历史计划</div>
+              <div className="empty">
+                <div className="title">暂无历史计划</div>
+              </div>
             ) : (
-              history.map((plan) => {
-                const expanded = expandedHistId === plan.id;
-                return (
-                  <div key={plan.id} className="border-b border-[#c2c0b6]">
-                    <button
-                      type="button"
-                      onClick={() => setExpandedHistId(expanded ? null : plan.id)}
-                      className="w-full text-left py-3 flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[14px] font-semibold text-[#141413] truncate">
-                          {plan.title}
-                        </div>
-                        <div className="font-mono-label text-[10px] text-[#87867f] mt-0.5">
-                          {plan.metrics.completed}/{plan.metrics.total} ({plan.metrics.percent}%) ·{" "}
-                          {plan.created_at.slice(5, 16).replace("T", " ")}
-                        </div>
-                      </div>
-                      {expanded ? (
-                        <ChevronDown className="w-4 h-4 text-[#5e5d59] shrink-0" />
-                      ) : (
-                        <ChevronRight className="w-4 h-4 text-[#5e5d59] shrink-0" />
-                      )}
-                    </button>
-                    {expanded && (
-                      <div className="pb-3.5 pl-3 border-l border-[#dedcd1] mb-2 space-y-1.5">
-                        {plan.steps.map((s) => (
-                          <div key={s.id} className="text-[12px] flex items-start gap-2">
-                            <span className="font-mono-label text-[10px] text-[#87867f]">
-                              {String(s.id).padStart(2, "0")}
-                            </span>
-                            <span className="text-[#141413]">{s.title}</span>
-                            {s.summary && <span className="text-[#5e5d59]">— {s.summary}</span>}
+              <div className="border-t border-line">
+                {history.map((plan) => {
+                  const expanded = expandedHistId === plan.id;
+                  return (
+                    <div key={plan.id} className="border-b border-line">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedHistId(expanded ? null : plan.id)}
+                        aria-expanded={expanded}
+                        className="list-row is-interactive !border-b-0"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[13.5px] font-medium text-ink">
+                            {plan.title}
                           </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })
+                          <div className="mt-0.5 text-[12px] text-subtle">
+                            <span className="num">
+                              {plan.metrics.completed}/{plan.metrics.total} ({plan.metrics.percent}%)
+                            </span>{" "}
+                            · {formatAgo(plan.created_at)}
+                          </div>
+                        </div>
+                        {expanded ? (
+                          <ChevronDown className="h-4 w-4 shrink-0 text-muted" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4 shrink-0 text-muted" />
+                        )}
+                      </button>
+                      {expanded && (
+                        <div className="anim-fade mb-2.5 ml-2 space-y-1.5 border-l border-line pl-3">
+                          {plan.steps.map((s) => (
+                            <div key={s.id} className="text-[12.5px] text-ink">
+                              <span>{s.title}</span>
+                              {s.summary && <span className="text-muted"> — {s.summary}</span>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}

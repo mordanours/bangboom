@@ -1,6 +1,7 @@
 import { DragEvent, FormEvent, useEffect, useRef, useState } from "react";
-import { Check, Copy, FileCode2, Loader2, Sparkles, Upload, X } from "lucide-react";
+import { Check, ChevronRight, Copy, FileCode2, Loader2, Upload, X } from "lucide-react";
 import { api } from "../lib/api";
+import { formatBytes } from "../lib/format";
 import type { SpaceItem } from "../lib/types";
 
 interface Props {
@@ -88,6 +89,15 @@ export function ImportSpaceModal({
       .catch(() => setServerTemplate(null));
   }, [open, defaultTargetSpaceId, defaultTab]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const finalPromptTemplate = (() => {
@@ -105,7 +115,7 @@ export function ImportSpaceModal({
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      setError("复制失败，请手动选中下方模板文本复制");
+      setError("复制失败，请展开模板手动复制");
     }
   };
 
@@ -130,7 +140,7 @@ export function ImportSpaceModal({
   const handleImportSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedFile && !rawContent.trim()) {
-      setError("请先上传 .html / .json 文件，或直接粘贴豆包 / DeepSeek / Kimi 生成的代码");
+      setError("请上传文件或粘贴 HTML 代码");
       return;
     }
     setImporting(true);
@@ -159,55 +169,60 @@ export function ImportSpaceModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#141413]/45 flex items-center justify-center p-4">
-      <div className="w-full max-w-[640px] max-h-[90dvh] flex flex-col bg-[#faf9f5] rounded-[16px] border border-[#c2c0b6] overflow-hidden">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="import-space-title"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal max-w-[580px]">
         {/* Header */}
-        <div className="shrink-0 px-6 pt-6 pb-4 border-b border-[#dedcd1] flex items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="font-mono-label text-[11px] text-[#87867f]">
-              ZERO-API SPACE PACKAGE · MINI-MUSE-SPACE-V1
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+          <div className="flex items-center gap-3">
+            <h3 id="import-space-title" className="title">
+              导入空间
+            </h3>
+            <div className="seg" role="tablist" aria-label="导入方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "import"}
+                onClick={() => setTab("import")}
+              >
+                导入
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "template"}
+                onClick={() => setTab("template")}
+              >
+                模板
+              </button>
             </div>
-            <h3 className="text-[20px] font-bold text-[#141413]">零 API 导入外部 AI 空间</h3>
-            <p className="font-serif-editorial text-[14px] text-[#5e5d59]">
-              无需配置 API Key 或本地显卡——用豆包 / DeepSeek 网页版 / Kimi 免费额度生成单文件 HTML，直接丢进来同步成你的专属空间。
-            </p>
           </div>
-          <button type="button" onClick={onClose} className="btn-icon shrink-0" title="关闭">
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {/* Mode Tabs */}
-        <div className="shrink-0 px-6 py-3 bg-[#f5f4ed] border-b border-[#dedcd1] flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setTab("import")}
-            className={tab === "import" ? "nav-pill-active" : "nav-pill"}
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>一键导入空间</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("template")}
-            className={tab === "template" ? "nav-pill-active" : "nav-pill"}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>复制给豆包/Kimi 的提示词模板</span>
+          <button type="button" onClick={onClose} className="btn-icon" aria-label="关闭" title="关闭">
+            <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-4">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {error && (
-            <div className="rounded-[8px] bg-[#e8e6dc] border border-[#c2c0b6] px-3.5 py-2.5 text-[13px] text-[#141413]">
+            <div
+              role="alert"
+              className="rounded-[8px] border border-line-strong border-l-2 border-l-danger bg-oat-strong px-3.5 py-2 text-[12.5px] text-ink"
+            >
               {error}
             </div>
           )}
 
           {tab === "import" ? (
-            <form onSubmit={handleImportSubmit} className="space-y-4">
-              {/* Drag & Drop File Zone */}
+            <form id="import-space-form" onSubmit={handleImportSubmit} className="space-y-4">
+              {/* Drop Zone */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -218,8 +233,8 @@ export function ImportSpaceModal({
                 onClick={() => fileInputRef.current?.click()}
                 className={`cursor-pointer rounded-[12px] border border-dashed p-5 text-center transition-colors ${
                   dragOver
-                    ? "bg-[#e8e6dc] border-[#141413]"
-                    : "bg-[#f5f4ed] border-[#c2c0b6] hover:border-[#141413]"
+                    ? "border-ink bg-oat-strong"
+                    : "border-line-strong bg-oat hover:border-ink"
                 }`}
               >
                 <input
@@ -233,13 +248,13 @@ export function ImportSpaceModal({
                   }}
                 />
                 {selectedFile ? (
-                  <div className="flex items-center justify-center gap-2.5 text-[13.5px] text-[#141413]">
-                    <FileCode2 className="w-4 h-4 shrink-0" />
-                    <span className="font-mono font-medium truncate max-w-[340px]">
+                  <div className="flex items-center justify-center gap-2 text-[13.5px] text-ink">
+                    <FileCode2 className="h-4 w-4 shrink-0" />
+                    <span className="num max-w-[300px] truncate font-medium">
                       {selectedFile.name}
                     </span>
-                    <span className="font-mono-label text-[11px] text-[#87867f]">
-                      ({(selectedFile.size / 1024).toFixed(1)} KB)
+                    <span className="num text-[12px] text-subtle">
+                      {formatBytes(selectedFile.size)}
                     </span>
                     <button
                       type="button"
@@ -247,31 +262,29 @@ export function ImportSpaceModal({
                         e.stopPropagation();
                         setSelectedFile(null);
                       }}
-                      className="btn-icon !w-6 !h-6"
-                      title="移除文件"
+                      aria-label="移除文件"
+                      className="btn-icon !h-6 !w-6"
                     >
-                      <X className="w-3 h-3" />
+                      <X className="h-3 w-3" />
                     </button>
                   </div>
                 ) : (
                   <div className="space-y-1">
-                    <div className="text-[14px] font-semibold text-[#141413]">
-                      拖拽 `.html` / `.muse-space.json` 文件到这里，或点击选择
+                    <div className="text-[14px] font-medium text-ink">
+                      拖拽或点击选择 .html / .json 文件
                     </div>
-                    <div className="text-[12px] text-[#87867f]">
-                      自动识别内嵌 <span className="code-chip">muse-space-manifest</span>、普通 HTML 或完整 JSON 空间包（≤ 1.5 MB）
-                    </div>
+                    <div className="hint">支持单文件 HTML 与空间包（≤ 1.5 MB）</div>
                   </div>
                 )}
               </div>
 
-              {/* Or direct paste */}
               {!selectedFile && (
-                <div className="space-y-1.5">
-                  <label className="block font-mono-label text-[11px] text-[#5e5d59]">
-                    OR PASTE CODE DIRECTLY · 直接粘贴豆包 / DeepSeek / Kimi 的整段回复
+                <div>
+                  <label htmlFor="import-code" className="field-label">
+                    粘贴代码
                   </label>
                   <textarea
+                    id="import-code"
                     rows={6}
                     value={rawContent}
                     onChange={(e) => {
@@ -279,114 +292,103 @@ export function ImportSpaceModal({
                       setError(null);
                     }}
                     spellCheck={false}
-                    placeholder="直接 Ctrl+V 粘贴 AI 输出的 HTML 代码（带 ```html 代码块或前后中文说明也没关系，会自动提取）..."
-                    className="w-full p-3.5 text-[12.5px] font-mono leading-[1.55] rounded-[10px] bg-[#f5f4ed] border border-[#dedcd1] text-[#141413] focus:outline-none focus:bg-[#faf9f5] focus:border-[#141413]"
+                    placeholder="直接粘贴外部 AI 生成的 HTML 或整段回复，系统会自动提取"
+                    className="field num text-[12.5px]"
                   />
                 </div>
               )}
 
-              {/* Target Mode & Optional Name */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="block font-mono-label text-[10px] text-[#87867f]">
-                    IMPORT MODE · 同步方式
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="import-mode" className="field-label">
+                    同步方式
                   </label>
                   <select
+                    id="import-mode"
                     value={targetSpaceId}
                     onChange={(e) => setTargetSpaceId(e.target.value)}
-                    className="w-full h-[36px] px-3 text-[13px] rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1] text-[#141413]"
+                    className="field"
                   >
-                    <option value="">新建为独立空间（推荐）</option>
+                    <option value="">新建为独立空间</option>
                     {spaces.map((sp) => (
                       <option key={sp.id} value={sp.id}>
-                        覆盖更新已有空间：{sp.name}
+                        覆盖更新：{sp.name}
                       </option>
                     ))}
                   </select>
                 </div>
 
-                <div className="space-y-1">
-                  <label className="block font-mono-label text-[10px] text-[#87867f]">
-                    SPACE NAME (OPTIONAL) · 覆盖空间名
+                <div>
+                  <label htmlFor="import-name" className="field-label">
+                    空间名称（可选）
                   </label>
                   <input
+                    id="import-name"
                     value={spaceName}
                     onChange={(e) => setSpaceName(e.target.value)}
-                    placeholder="留空则自动从文件/代码提取"
-                    className="w-full h-[36px] px-3 text-[13px] rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1] text-[#141413] focus:outline-none focus:bg-[#faf9f5] focus:border-[#141413]"
+                    placeholder="留空自动识别"
+                    className="field"
                   />
-                </div>
-              </div>
-
-              <div className="pt-2 border-t border-[#dedcd1] flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setTab("template")}
-                  className="text-[12.5px] text-[#5e5d59] hover:text-[#141413]"
-                >
-                  还没生成文件？先拿提示词模板 →
-                </button>
-                <div className="flex items-center gap-2">
-                  <button type="button" onClick={onClose} className="btn-secondary">
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={importing || (!selectedFile && !rawContent.trim())}
-                    className="btn-primary"
-                  >
-                    {importing ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Upload className="w-3.5 h-3.5" />
-                    )}
-                    <span>{importing ? "导入中..." : targetSpaceId ? "同步覆盖空间" : "一键导入空间"}</span>
-                  </button>
                 </div>
               </div>
             </form>
           ) : (
             <div className="space-y-4">
-              <div className="rounded-[12px] bg-[#f5f4ed] border border-[#dedcd1] p-4 space-y-2 text-[13px] text-[#5e5d59] leading-[1.6]">
-                <div className="font-semibold text-[#141413]">零 API 三步生成专属空间：</div>
-                <div>1. 在下方填入你想做的空间想法，点「一键复制完整提示词」。</div>
-                <div>2. 发给 <strong>豆包电脑版 / DeepSeek 网页版 / Kimi / 元宝 / Claude</strong> 等免费聊天 AI。</div>
-                <div>3. 把 AI 生成的 HTML 文件（或整段回复）回到「一键导入空间」拖入或粘贴，即可在网站内运行与持久化！</div>
-              </div>
+              <p className="hint">
+                写下需求并复制提示词，发给豆包、DeepSeek 或 Kimi 生成 HTML 后切回「导入」即可。
+              </p>
 
-              <div className="space-y-1.5">
-                <label className="block font-mono-label text-[10px] text-[#87867f]">
-                  YOUR REQUIREMENT · 先写下你的需求（会自动填入模板末尾）
+              <div>
+                <label htmlFor="import-req" className="field-label">
+                  你的需求
                 </label>
                 <textarea
-                  rows={2}
+                  id="import-req"
+                  rows={3}
                   value={reqHint}
                   onChange={(e) => setReqHint(e.target.value)}
-                  placeholder="例如：帮我做一个「每日菜单管理」空间，包含一周早中晚餐卡片、按菜品自动汇总买菜清单、以及忌口筛选..."
-                  className="w-full px-3.5 py-2.5 text-[13.5px] rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1] text-[#141413] focus:outline-none focus:bg-[#faf9f5] focus:border-[#141413]"
+                  placeholder="例如：做一个每周菜单与买菜清单空间，支持按菜品汇总食材和忌口筛选"
+                  className="field"
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono-label text-[10px] text-[#87867f]">
-                  PROMPT TEMPLATE PREVIEW
-                </span>
-                <button type="button" onClick={handleCopyTemplate} className="btn-primary !h-[32px] !px-4 !text-[12.5px]">
-                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copied ? "已复制提示词，快去发给豆包/Kimi" : "一键复制完整提示词"}</span>
-                </button>
-              </div>
-
-              <pre className="rounded-[10px] bg-[#141413] text-[#faf9f5] border border-[#3d3d3a] p-4 font-mono text-[11.5px] leading-[1.6] overflow-x-auto max-h-[260px] whitespace-pre-wrap m-0">
-                {finalPromptTemplate}
-              </pre>
-
-              <div className="pt-2 border-t border-[#dedcd1] flex justify-end gap-2">
-                <button type="button" onClick={() => setTab("import")} className="btn-secondary">
-                  我已拿到 HTML，去一键导入 →
-                </button>
-              </div>
+              <details className="group text-[12.5px] text-subtle">
+                <summary className="inline-flex cursor-pointer list-none items-center gap-1 select-none text-subtle transition-colors hover:text-ink [&::-webkit-details-marker]:hidden">
+                  <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+                  <span>查看模板</span>
+                </summary>
+                <pre className="num mt-2 max-h-[240px] overflow-auto whitespace-pre-wrap rounded-[10px] border border-line-dark bg-ink p-3.5 text-[11.5px] leading-[1.6] text-canvas">
+                  {finalPromptTemplate}
+                </pre>
+              </details>
             </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-line px-5 py-3">
+          <button type="button" onClick={onClose} className="btn-ghost">
+            取消
+          </button>
+          {tab === "import" ? (
+            <button
+              type="submit"
+              form="import-space-form"
+              disabled={importing || (!selectedFile && !rawContent.trim())}
+              className="btn-primary"
+            >
+              {importing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+              <span>{importing ? "导入中..." : targetSpaceId ? "覆盖更新" : "导入"}</span>
+            </button>
+          ) : (
+            <button type="button" onClick={() => void handleCopyTemplate()} className="btn-primary">
+              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copied ? "已复制提示词" : "复制提示词"}</span>
+            </button>
           )}
         </div>
       </div>

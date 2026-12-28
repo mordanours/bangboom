@@ -1,8 +1,22 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+﻿import { FormEvent, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowLeft, ArrowRight, Download, Edit3, Eye, Plus, Save, Trash2, Upload } from "lucide-react";
+import {
+  ArrowLeft,
+  Download,
+  Edit3,
+  Eye,
+  File as FileIcon,
+  FileImage,
+  FileText,
+  FolderInput,
+  Save,
+  Search,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import { api } from "../lib/api";
+import { formatAgo, formatBytes, formatWhen } from "../lib/format";
 import type { ArtifactItem, SpaceItem } from "../lib/types";
 
 interface ReaderProps {
@@ -13,17 +27,46 @@ interface ReaderProps {
   onDeleted: (id: string) => void;
 }
 
+function fileKind(art: ArtifactItem): "md" | "pdf" | "img" | "other" {
+  const name = (art.rel_path || "").toLowerCase();
+  const mime = (art.mime_type || "").toLowerCase();
+  if (mime.startsWith("image/") || /\.(png|jpe?g|gif|webp|svg)$/.test(name)) return "img";
+  if (mime === "application/pdf" || name.endsWith(".pdf")) return "pdf";
+  if (mime.startsWith("text/") || /\.(md|markdown|txt)$/.test(name) || art.is_text !== false) return "md";
+  return "other";
+}
+
+function KindIcon({ art }: { art: ArtifactItem }) {
+  const kind = fileKind(art);
+  const cls = "w-4 h-4";
+  if (kind === "img") return <FileImage className={cls} />;
+  if (kind === "other") return <FileIcon className={cls} />;
+  return <FileText className={cls} />;
+}
+
 export function ArtifactReaderPanel({ artifact, spaces, onClose, onUpdated, onDeleted }: ReaderProps) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(artifact.title);
   const [content, setContent] = useState(artifact.content || "");
   const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const confirmTimer = useRef<number | null>(null);
 
   useEffect(() => {
     setTitle(artifact.title);
     setContent(artifact.content || "");
     setEditing(false);
+    setConfirmDelete(false);
+    setMoveOpen(false);
   }, [artifact.id, artifact.title, artifact.content]);
+
+  useEffect(
+    () => () => {
+      if (confirmTimer.current) window.clearTimeout(confirmTimer.current);
+    },
+    []
+  );
 
   const handleSave = async () => {
     setSaving(true);
@@ -36,29 +79,52 @@ export function ArtifactReaderPanel({ artifact, spaces, onClose, onUpdated, onDe
     }
   };
 
+  const handleDelete = async () => {
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      if (confirmTimer.current) window.clearTimeout(confirmTimer.current);
+      confirmTimer.current = window.setTimeout(() => setConfirmDelete(false), 3000);
+      return;
+    }
+    await api.deleteArtifact(artifact.id);
+    onDeleted(artifact.id);
+  };
+
+  const handleMove = async (spaceId: string | null) => {
+    setMoveOpen(false);
+    if ((artifact.space_id || null) === spaceId) return;
+    const updated = await api.updateArtifact(
+      artifact.id,
+      spaceId ? { space_id: spaceId } : { move_to_main: true }
+    );
+    onUpdated(updated);
+  };
+
   const spaceName = spaces.find((s) => s.id === artifact.space_id)?.name || "主云盘";
 
   return (
-    <div className="h-full flex flex-col bg-[#faf9f5]">
-      <div className="shrink-0 h-16 px-4 border-b border-[#dedcd1] flex items-center justify-between gap-2">
-        <button type="button" onClick={onClose} className="btn-small">
-          <ArrowLeft className="w-3.5 h-3.5" />
-          <span>返回</span>
+    <div className="h-full flex flex-col bg-canvas">
+      <div className="shrink-0 h-12 px-3 border-b border-line flex items-center gap-2">
+        <button type="button" onClick={onClose} className="btn-icon" aria-label="返回" title="返回">
+          <ArrowLeft className="w-4 h-4" />
         </button>
-        <div className="flex items-center gap-1.5">
+        <div className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">
+          {artifact.title}
+        </div>
+        <div className="flex items-center gap-0.5 relative">
           {artifact.is_text !== false && (
-            <button type="button" onClick={() => setEditing((v) => !v)} className="btn-small">
-              {editing ? <Eye className="w-3.5 h-3.5" /> : <Edit3 className="w-3.5 h-3.5" />}
-              <span>{editing ? "预览" : "编辑"}</span>
+            <button
+              type="button"
+              onClick={() => setEditing((v) => !v)}
+              className="btn-icon"
+              aria-label={editing ? "预览" : "编辑"}
+              title={editing ? "预览" : "编辑"}
+            >
+              {editing ? <Eye className="w-4 h-4" /> : <Edit3 className="w-4 h-4" />}
             </button>
           )}
           {editing && (
-            <button
-              type="button"
-              disabled={saving}
-              onClick={handleSave}
-              className="btn-primary !h-[28px] !px-3 !text-[13px] !rounded-[8px]"
-            >
+            <button type="button" disabled={saving} onClick={handleSave} className="btn-small-dark">
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "保存中" : "保存"}</span>
             </button>
@@ -71,62 +137,97 @@ export function ArtifactReaderPanel({ artifact, spaces, onClose, onUpdated, onDe
                 artifact.rel_path.split("/").pop() || `${artifact.title}.md`
               )
             }
+            aria-label="下载"
             title="下载原文件"
             className="btn-icon"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-4 h-4" />
           </button>
           <button
             type="button"
-            onClick={async () => {
-              if (!confirm(`确定永久删除「${artifact.title}」？`)) return;
-              await api.deleteArtifact(artifact.id);
-              onDeleted(artifact.id);
-            }}
-            title="删除"
+            onClick={() => setMoveOpen((v) => !v)}
+            aria-label="移动到"
+            title="移动到"
+            aria-expanded={moveOpen}
             className="btn-icon"
           >
-            <Trash2 className="w-3.5 h-3.5" />
+            <FolderInput className="w-4 h-4" />
           </button>
+          {moveOpen && (
+            <div className="popover absolute right-0 top-9 z-20 w-[200px] max-h-[260px] overflow-y-auto p-1">
+              <div className="px-2 py-1 hint">移动到</div>
+              {[{ id: null as string | null, name: "主云盘" }, ...spaces.map((s) => ({ id: s.id as string | null, name: s.name }))].map(
+                (opt) => (
+                  <button
+                    key={opt.id ?? "main"}
+                    type="button"
+                    onClick={() => void handleMove(opt.id)}
+                    aria-current={(artifact.space_id || null) === opt.id}
+                    className="side-item !h-8"
+                  >
+                    <span className="truncate">{opt.name}</span>
+                  </button>
+                )
+              )}
+            </div>
+          )}
+          {confirmDelete ? (
+            <button type="button" onClick={handleDelete} className="btn-danger" aria-label="确认删除">
+              确认删除？
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleDelete}
+              aria-label="删除"
+              title="删除"
+              className="btn-icon"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-4">
-        {editing ? (
-          <input
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            className="w-full text-[18px] font-bold px-3.5 py-2 rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1]"
-          />
-        ) : (
-          <div className="pb-3 border-b border-[#dedcd1]">
-            <div className="font-mono-label text-[10px] text-[#87867f]">
-              {spaceName} · {Math.max(1, Math.round(artifact.size_bytes / 1024))} KB
+        <div className="max-w-[760px] mx-auto space-y-4">
+          {editing ? (
+            <input
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              aria-label="标题"
+              className="field !text-[16px] !font-semibold !min-h-[40px]"
+            />
+          ) : (
+            <div className="text-[12px] text-subtle truncate">
+              {[spaceName, formatBytes(artifact.size_bytes), formatWhen(artifact.updated_at)]
+                .filter(Boolean)
+                .join(" · ")}
             </div>
-            <h3 className="text-[20px] font-bold text-[#141413] mt-1">{artifact.title}</h3>
-            <div className="font-mono text-[11px] text-[#87867f] mt-1 truncate">
-              {artifact.rel_path}
-            </div>
-          </div>
-        )}
+          )}
 
-        {artifact.is_text === false ? (
-          <div className="bg-[#f5f4ed] border border-[#dedcd1] rounded-[12px] p-6 text-center text-[13px] text-[#5e5d59]">
-            二进制文件 <span className="code-chip">{artifact.mime_type}</span>，请点击右上角下载查看。
-          </div>
-        ) : editing ? (
-          <textarea
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            className="w-full h-[65%] min-h-[280px] text-[13px] font-mono leading-[1.65] p-4 rounded-[8px] bg-[#f5f4ed] border border-[#dedcd1] text-[#141413] focus:outline-none focus:bg-[#faf9f5] focus:border-[#141413]"
-          />
-        ) : (
-          <div className="prose-anthropic">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>
-              {artifact.content || "（空文档）"}
-            </ReactMarkdown>
-          </div>
-        )}
+          {artifact.is_text === false ? (
+            <div className="empty">
+              <div className="title">无法预览此文件</div>
+              <div>
+                <span className="code-chip">{artifact.mime_type}</span> 请下载后查看
+              </div>
+            </div>
+          ) : editing ? (
+            <textarea
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+              aria-label="正文"
+              className="field num !text-[13px] h-[65vh] min-h-[280px] !py-3 leading-[1.65]"
+            />
+          ) : (
+            <div className="prose-anthropic anim-fade">
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                {artifact.content || "（空文档）"}
+              </ReactMarkdown>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -141,13 +242,16 @@ interface DriveProps {
 
 export function DriveViewer({ artifacts, spaces, onOpenArtifact, onRefresh }: DriveProps) {
   const [filter, setFilter] = useState<string>("all");
+  const [query, setQuery] = useState("");
   const [showNew, setShowNew] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newContent, setNewContent] = useState("");
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  const q = query.trim().toLowerCase();
   const filtered = artifacts.filter((a) => {
+    if (q && !a.title.toLowerCase().includes(q)) return false;
     if (filter === "all") return true;
     if (filter === "main") return !a.space_id;
     return a.space_id === filter;
@@ -186,20 +290,21 @@ export function DriveViewer({ artifacts, spaces, onOpenArtifact, onRefresh }: Dr
     onOpenArtifact(created.id);
   };
 
+  const pills: { id: string; label: string; count: number }[] = [
+    { id: "all", label: "全部", count: artifacts.length },
+    { id: "main", label: "主云盘", count: artifacts.filter((a) => !a.space_id).length },
+    ...spaces.map((sp) => ({
+      id: sp.id,
+      label: sp.name,
+      count: artifacts.filter((a) => a.space_id === sp.id).length,
+    })),
+  ];
+
   return (
-    <div className="h-full overflow-y-auto bg-[#faf9f5] px-5 sm:px-8 py-6">
-      <div className="max-w-[880px] mx-auto space-y-6">
-        <div className="pb-4 border-b border-[#dedcd1] flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <div className="font-mono-label text-[12px] text-[#141413]">
-              {String(filtered.length).padStart(2, "0")}{" "}
-              <span className="text-[#87867f]">ARTIFACTS</span>
-            </div>
-            <h2 className="text-[24px] font-bold text-[#141413] mt-1">云盘文件柜</h2>
-            <p className="font-serif-editorial text-[14px] text-[#5e5d59] mt-0.5">
-              主云盘与专属空间共享单一物理实体，派生空间自动无损归属迁移。
-            </p>
-          </div>
+    <div className="h-full overflow-y-auto bg-canvas px-5 sm:px-8 py-6">
+      <div className="max-w-[880px] mx-auto space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-[20px] font-semibold text-ink">云盘</h2>
           <div className="flex items-center gap-2">
             <input
               ref={fileRef}
@@ -212,108 +317,133 @@ export function DriveViewer({ artifacts, spaces, onOpenArtifact, onRefresh }: Dr
               type="button"
               disabled={uploading}
               onClick={() => fileRef.current?.click()}
-              className="btn-secondary"
+              className="btn-primary"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>{uploading ? "上传中" : "上传文件"}</span>
+              <span>{uploading ? "上传中" : "上传"}</span>
             </button>
-            <button type="button" onClick={() => setShowNew((v) => !v)} className="btn-primary">
-              <Plus className="w-3.5 h-3.5" />
-              <span>新建笔记</span>
+            <button type="button" onClick={() => setShowNew((v) => !v)} className="btn-secondary">
+              新建笔记
             </button>
           </div>
         </div>
 
-        {/* Nav-pill Filter Row */}
-        <div className="flex flex-wrap gap-1.5">
-          <button
-            type="button"
-            onClick={() => setFilter("all")}
-            className={filter === "all" ? "nav-pill-active" : "nav-pill"}
-          >
-            全部 ({artifacts.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilter("main")}
-            className={filter === "main" ? "nav-pill-active" : "nav-pill"}
-          >
-            主云盘 ({artifacts.filter((a) => !a.space_id).length})
-          </button>
-          {spaces.map((sp) => (
-            <button
-              key={sp.id}
-              type="button"
-              onClick={() => setFilter(sp.id)}
-              className={filter === sp.id ? "nav-pill-active" : "nav-pill"}
-            >
-              {sp.name} ({artifacts.filter((a) => a.space_id === sp.id).length})
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="筛选">
+            {pills.map((p) => {
+              const active = filter === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  aria-pressed={active}
+                  title={p.label}
+                  onClick={() => setFilter(p.id)}
+                  className={
+                    active
+                      ? "nav-pill-active !bg-ink !text-canvas !border-ink max-w-[200px]"
+                      : "nav-pill max-w-[200px]"
+                  }
+                >
+                  <span className="truncate">{p.label}</span>
+                  <span className="num text-[11.5px] opacity-75 shrink-0">{p.count}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="relative flex-1 min-w-[160px] max-w-[240px]">
+            <Search className="w-3.5 h-3.5 text-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索标题"
+              aria-label="搜索标题"
+              className="field !pl-8"
+            />
+          </div>
         </div>
 
         {showNew && (
           <form
             onSubmit={handleCreateNote}
-            className="bg-[#f5f4ed] border border-[#dedcd1] rounded-[16px] p-6 space-y-3"
+            className="card p-4 space-y-3 anim-rise"
           >
-            <div className="font-mono-label text-[11px] text-[#5e5d59]">NEW MARKDOWN NOTE</div>
             <input
               value={newTitle}
               onChange={(e) => setNewTitle(e.target.value)}
-              placeholder="文档标题"
-              className="w-full h-[38px] px-3.5 text-[14px] rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
+              placeholder="标题"
+              aria-label="标题"
+              autoFocus
+              className="field"
             />
             <textarea
               rows={5}
               value={newContent}
               onChange={(e) => setNewContent(e.target.value)}
-              placeholder="Markdown 正文..."
-              className="w-full p-3.5 text-[13px] font-mono rounded-[8px] bg-[#faf9f5] border border-[#dedcd1]"
+              placeholder="Markdown 正文"
+              aria-label="正文"
+              className="field num !text-[13px]"
             />
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowNew(false)} className="btn-small">
+              <button type="button" onClick={() => setShowNew(false)} className="btn-ghost">
                 取消
               </button>
-              <button type="submit" className="btn-primary !h-[28px] !px-4 !text-[13px] !rounded-[8px]">
+              <button type="submit" disabled={!newTitle.trim()} className="btn-primary">
                 创建
               </button>
             </div>
           </form>
         )}
 
-        {/* Hairline-ruled Editorial File Table */}
         {filtered.length === 0 ? (
-          <div className="py-8 font-serif-editorial text-[15px] text-[#87867f] text-center">
-            当前筛选下暂无文档
+          <div className="empty">
+            <div className="title">{q ? "没有匹配的文件" : "还没有文件"}</div>
           </div>
         ) : (
-          <div className="border-t border-[#dedcd1]">
-            {filtered.map((art) => (
-              <button
-                key={art.id}
-                type="button"
-                onClick={() => onOpenArtifact(art.id)}
-                className="w-full text-left py-4 border-b border-[#dedcd1] hover:bg-[#f5f4ed]/70 px-2 flex items-start justify-between gap-4 transition-colors"
-              >
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="related-dots">···</span>
-                    <span className="font-mono-label text-[10px] text-[#87867f]">
-                      {art.space_id ? spaceNameMap[art.space_id] || "SPACE" : "GENERAL"} ·{" "}
-                      {Math.max(1, Math.round(art.size_bytes / 1024))} KB
+          <div className="border-t border-line">
+            {filtered.map((art) => {
+              const spaceName = art.space_id ? spaceNameMap[art.space_id] : null;
+              return (
+                <div key={art.id} className="list-row is-interactive">
+                  <button
+                    type="button"
+                    onClick={() => onOpenArtifact(art.id)}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                  >
+                    <span className="grid place-items-center w-8 h-8 shrink-0 rounded-[8px] bg-oat-strong text-muted">
+                      <KindIcon art={art} />
                     </span>
-                  </div>
-                  <div className="text-[16px] font-bold text-[#141413] truncate">{art.title}</div>
-                  {art.summary && (
-                    <div className="font-serif-editorial text-[14px] text-[#5e5d59] line-clamp-1">
-                      {art.summary}
-                    </div>
-                  )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[14px] font-medium text-ink">{art.title}</span>
+                      <span className="flex items-center gap-2 text-[12px] text-subtle">
+                        <span className="truncate">
+                          {[formatAgo(art.updated_at) || formatWhen(art.updated_at), formatBytes(art.size_bytes)]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                        {filter === "all" && spaceName && <span className="chip">{spaceName}</span>}
+                      </span>
+                    </span>
+                  </button>
+                  <span data-reveal className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label="下载"
+                      title="下载"
+                      className="btn-icon"
+                      onClick={() =>
+                        void api.downloadArtifactFile(
+                          art.id,
+                          art.rel_path.split("/").pop() || `${art.title}.md`
+                        )
+                      }
+                    >
+                      <Download className="w-4 h-4" />
+                    </button>
+                  </span>
                 </div>
-                <ArrowRight className="w-4 h-4 text-[#5e5d59] mt-2 shrink-0" />
-              </button>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
