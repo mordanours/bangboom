@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Play, Plus, Shield } from "lucide-react";
 import { api } from "../lib/api";
 import { formatAgo, formatTokens, formatWhen } from "../lib/format";
 import type { ActivityResponse, ApprovalItem, SpaceItem } from "../lib/types";
+import { SegmentedControl } from "./SegmentedControl";
 
 const APPROVAL_ACTION_LABEL: Record<string, string> = {
   connector_call: "云端连接器写操作",
@@ -572,7 +573,7 @@ export function ActivityHub({
           {view !== "log" && <NewButton />}
         </div>
 
-        <div className="seg" role="tablist" aria-label="活动视图">
+        <SegmentedControl role="tablist" aria-label="活动视图">
           <button
             type="button"
             role="tab"
@@ -599,7 +600,7 @@ export function ActivityHub({
           >
             后台记录
           </button>
-        </div>
+        </SegmentedControl>
 
         {loading && (
           <div className="space-y-3" aria-busy="true">

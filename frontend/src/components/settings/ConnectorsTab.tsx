@@ -21,6 +21,7 @@ import type {
   FeishuBotConfigResponse,
 } from "../../lib/types";
 import { ConfirmButton, InlineAlert, MoreInfo, SavedBadge, useSavedFlash } from "./shared";
+import { SegmentedControl } from "../SegmentedControl";
 
 const FALLBACK_CATALOG: ConnectorCatalogItem[] = [
   {
@@ -405,7 +406,7 @@ export function ConnectorsTab() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="seg" role="tablist" aria-label="连接器类型">
+        <SegmentedControl role="tablist" aria-label="连接器类型">
           <button
             type="button"
             role="tab"
@@ -422,7 +423,7 @@ export function ConnectorsTab() {
           >
             本机浏览器
           </button>
-        </div>
+        </SegmentedControl>
       </div>
 
       {subTab === "connectors" ? (
@@ -513,7 +514,7 @@ export function ConnectorsTab() {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="seg">
+                  <SegmentedControl>
                     {activeCatalog.auth_kinds.map((kind) => (
                       <button
                         key={kind}
@@ -524,7 +525,7 @@ export function ConnectorsTab() {
                         {kind === "api_token" ? "API 令牌" : "OAuth 授权"}
                       </button>
                     ))}
-                  </div>
+                  </SegmentedControl>
                   {activeCatalog.token_help_url && newConn.auth_kind === "api_token" && (
                     <a
                       href={activeCatalog.token_help_url}

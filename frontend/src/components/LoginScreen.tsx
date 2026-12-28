@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { ArrowRight } from "lucide-react";
 import { api, setToken } from "../lib/api";
 import type { AuthUser } from "../lib/types";
+import { SegmentedControl } from "./SegmentedControl";
 
 interface Props {
   usingDefaultPassword: boolean;
@@ -182,7 +183,7 @@ export function LoginScreen({ usingDefaultPassword, registrationMode, onSuccess 
           {/* Right: auth card */}
           <div className="card space-y-5 p-6 sm:p-7 md:col-span-5">
             <div className="flex justify-center">
-              <div className="seg w-full" role="tablist" aria-label="登录或邀请码注册">
+              <SegmentedControl className="w-full" role="tablist" aria-label="登录或邀请码注册">
                 <button
                   type="button"
                   role="tab"
@@ -201,7 +202,7 @@ export function LoginScreen({ usingDefaultPassword, registrationMode, onSuccess 
                 >
                   邀请码注册
                 </button>
-              </div>
+              </SegmentedControl>
             </div>
 
             {tab === "login" ? (

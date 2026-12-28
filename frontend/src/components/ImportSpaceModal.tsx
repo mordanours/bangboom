@@ -3,6 +3,7 @@ import { Check, ChevronRight, Copy, FileCode2, Loader2, Upload, X } from "lucide
 import { api } from "../lib/api";
 import { formatBytes } from "../lib/format";
 import type { SpaceItem } from "../lib/types";
+import { SegmentedControl } from "./SegmentedControl";
 
 interface Props {
   open: boolean;
@@ -185,7 +186,7 @@ export function ImportSpaceModal({
             <h3 id="import-space-title" className="title">
               导入空间
             </h3>
-            <div className="seg" role="tablist" aria-label="导入方式">
+            <SegmentedControl role="tablist" aria-label="导入方式">
               <button
                 type="button"
                 role="tab"
@@ -202,7 +203,7 @@ export function ImportSpaceModal({
               >
                 模板
               </button>
-            </div>
+            </SegmentedControl>
           </div>
           <button type="button" onClick={onClose} className="btn-icon" aria-label="关闭" title="关闭">
             <X className="h-4 w-4" />

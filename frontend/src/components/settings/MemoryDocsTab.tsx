@@ -3,6 +3,7 @@ import { Loader2 } from "lucide-react";
 import { api } from "../../lib/api";
 import type { SettingsResponse } from "../../lib/types";
 import { InlineAlert, SavedBadge, useSavedFlash } from "./shared";
+import { SegmentedControl } from "../SegmentedControl";
 
 type MemoryDocKey = "profile" | "persona" | "memory";
 
@@ -113,7 +114,7 @@ export function MemoryDocsTab({
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="seg" role="tablist" aria-label="记忆文档">
+        <SegmentedControl role="tablist" aria-label="记忆文档">
           {DOC_TABS.map((tab) => (
             <button
               key={tab.key}
@@ -125,7 +126,7 @@ export function MemoryDocsTab({
               {tab.label}
             </button>
           ))}
-        </div>
+        </SegmentedControl>
         <span className="num text-[12px] text-subtle">
           {settings.memory_files_dir
             ? `${settings.memory_files_dir.replace(/[\\/]+$/, "")}/${currentTab.filename}`

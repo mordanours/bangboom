@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { formatAgo, formatDuration } from "../lib/format";
 import type { ProgressSnapshot, ProgressStepStatus } from "../lib/types";
+import { SegmentedControl } from "./SegmentedControl";
 
 interface Props {
   progress: ProgressSnapshot | null;
@@ -122,7 +123,7 @@ export function ProgressBoardPanel({
     <div className="flex h-full min-h-0 flex-col bg-canvas">
       {/* Segmented sub-tabs */}
       <div className="flex shrink-0 items-center border-b border-line px-4 py-2.5">
-        <div className="seg" role="tablist" aria-label="进度视图">
+        <SegmentedControl role="tablist" aria-label="进度视图">
           <button
             type="button"
             role="tab"
@@ -149,7 +150,7 @@ export function ProgressBoardPanel({
           >
             历史
           </button>
-        </div>
+        </SegmentedControl>
       </div>
 
       {/* Body */}
@@ -287,7 +288,7 @@ export function ProgressBoardPanel({
         {tab === "lessons" && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="seg">
+              <SegmentedControl>
                 <button
                   type="button"
                   aria-pressed={!showResolved}
@@ -302,7 +303,7 @@ export function ProgressBoardPanel({
                 >
                   全部 <span className="num text-[11px] opacity-75">{lessons.length}</span>
                 </button>
-              </div>
+              </SegmentedControl>
               <div className="flex items-center gap-1">
                 <button type="button" onClick={() => void copyLessonsMarkdown()} className="btn-ghost">
                   <Copy className="h-3.5 w-3.5" />

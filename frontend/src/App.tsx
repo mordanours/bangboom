@@ -31,6 +31,7 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { ProgressBoardPanel } from "./components/ProgressBoardPanel";
 import { SpaceMicroApp } from "./components/SpaceMicroApp";
 import { NavOilIcon } from "./components/NavOilIcon";
+import { SegmentedControl } from "./components/SegmentedControl";
 
 type ViewMode = "chat" | "spaces" | "activity" | "drive" | "settings";
 
@@ -503,7 +504,7 @@ export default function App() {
         <div className="h-full flex flex-col min-h-0">
           {!isDesktop && (
             <div className="shrink-0 flex items-center px-4 py-2.5 bg-canvas border-b border-line">
-              <div className="seg" role="tablist">
+              <SegmentedControl role="tablist">
                 <button
                   type="button"
                   role="tab"
@@ -525,7 +526,7 @@ export default function App() {
                     <span className="tabular-nums opacity-70">{progress.metrics.percent}%</span>
                   )}
                 </button>
-              </div>
+              </SegmentedControl>
             </div>
           )}
           <div className="flex-1 min-h-0">
@@ -620,7 +621,7 @@ export default function App() {
               </button>
             )}
 
-            <div className="seg shrink-0" role="tablist">
+            <SegmentedControl className="shrink-0" role="tablist">
               {(isDesktop
                 ? ([["app", "应用"], ["chat", "对话"]] as const)
                 : ([["app", "应用"], ["chat", "对话"], ["board", "看板"]] as const)
@@ -646,7 +647,7 @@ export default function App() {
                   </button>
                 );
               })}
-            </div>
+            </SegmentedControl>
           </div>
 
           <div className="flex-1 min-h-0">
@@ -840,7 +841,7 @@ export default function App() {
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         {(view === "drive" || view === "settings") && (
           <div className="flex shrink-0 items-center border-b border-line bg-canvas px-4 py-2.5 lg:hidden">
-            <div className="seg">
+            <SegmentedControl>
               <button
                 type="button"
                 aria-pressed={view === "drive"}
@@ -861,7 +862,7 @@ export default function App() {
               >
                 设置
               </button>
-            </div>
+            </SegmentedControl>
           </div>
         )}
 
@@ -910,7 +911,7 @@ export default function App() {
           ) : (
             <div className="flex h-full min-h-0 flex-col">
               <div className="flex h-12 shrink-0 items-center overflow-x-auto border-b border-line px-3">
-                <div className="seg" role="tablist">
+                <SegmentedControl role="tablist">
                   <button
                     type="button"
                     role="tab"
@@ -940,7 +941,7 @@ export default function App() {
                     进度
                     {planPercent !== null && <span className="tabular-nums opacity-70">{planPercent}%</span>}
                   </button>
-                </div>
+                </SegmentedControl>
               </div>
               <div className="min-h-0 flex-1">
                 {inSpace && spaceCenterTab === "app" && (
