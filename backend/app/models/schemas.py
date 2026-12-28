@@ -26,6 +26,7 @@ class ProviderCreateRequest(BaseModel):
     strong_model: str = Field(..., min_length=1, max_length=120)
     is_default: bool = False
     enabled: bool = True
+    supports_vision: bool | None = None
 
 
 class ProviderUpdateRequest(BaseModel):
@@ -38,6 +39,7 @@ class ProviderUpdateRequest(BaseModel):
     strong_model: str | None = Field(default=None, min_length=1, max_length=120)
     is_default: bool | None = None
     enabled: bool | None = None
+    supports_vision: bool | None = None
 
 
 class SettingsUpdateRequest(BaseModel):

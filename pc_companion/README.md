@@ -1,17 +1,17 @@
-# Mini-Muse PC Companion（个人电脑联动守护进程）
+# BangBoom PC Companion（个人电脑联动守护进程）
 
 `pc_companion` 是运行在你个人 **Windows PC** 或 **Mac mini** 上的轻量反向隧道守护进程。  
-它主动通过加密 WebSocket（`wss://mordanours.site/api/bridge/ws`）连向云端 Mini-Muse 网关，无需家庭公网 IP、Tailscale 或 FRP 即可让云端安全地：
+它主动通过加密 WebSocket（`wss://mordanours.site/api/bridge/ws`）连向云端 BangBoom 网关，无需家庭公网 IP、Tailscale 或 FRP 即可让云端安全地：
 
-1. **穿透调用本机 Ollama**（在 Mini-Muse 设置中将 Ollama Provider 的 `Base URL` 设为 `bridge://ollama`）。
+1. **穿透调用本机 Ollama**（在 BangBoom 设置中将 Ollama Provider 的 `Base URL` 设为 `bridge://ollama`）。
 2. **受控工作区命令执行**（需显式开启 `--allow-shell`，并受 `--workspace` 目录沙箱与云端 Mini Sentinel L2 审批双重保护）。
 3. **Tier-2 隔离浏览器协同与人工接管**（需显式开启 `--allow-browser`）：使用独立浏览器 Profile 运行可见 Chromium，支持网页打开、脱敏快照、受控操作与暂停/恢复人工接管；未安装 Playwright 时自动诚实回退为 `system_fallback`（仅用系统默认浏览器打开网址）。
 
 ---
 
-## 第一步：在 Mini-Muse 网页端生成配对 Token
+## 第一步：在 BangBoom 网页端生成配对 Token
 
-1. 登录你的 Mini-Muse（`https://mordanours.site` 或本地开发环境）。
+1. 登录你的 BangBoom（`https://mordanours.site` 或本地开发环境）。
 2. 打开 **系统设置 → PC Companion 个人电脑联动桥**。
 3. 点击 **生成 / 重置配对 Token**，复制生成的 `muse_pc_...` Token（仅在生成当次完整显示）。
 
@@ -114,7 +114,7 @@ muse-companion \
 ## 第五步：穿透使用本地 Ollama
 
 1. 确保本机 Ollama 已启动（默认监听 `http://127.0.0.1:11434`）。
-2. 在 Mini-Muse **系统设置 → 模型服务商（BYOK）** 中新增或编辑 Ollama Provider：
+2. 在 BangBoom **系统设置 → 模型服务商（BYOK）** 中新增或编辑 Ollama Provider：
    - **协议**：`ollama`
    - **Base URL**：填写 `bridge://ollama`（或 `pc-companion://ollama`）
    - **Fast / Strong Model**：填写你本机已 `ollama pull` 的模型名（如 `qwen2.5:7b`、`qwen2.5:14b`）

@@ -90,6 +90,11 @@ def init_db() -> None:
     now = config.now_cst_iso()
     with get_conn() as conn:
         conn.executescript(schema_sql)
+        provider_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(llm_providers)").fetchall()
+        }
+        if "supports_vision" not in provider_cols:
+            conn.execute("ALTER TABLE llm_providers ADD COLUMN supports_vision INTEGER DEFAULT NULL")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 """

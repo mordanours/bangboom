@@ -160,7 +160,7 @@ async def promote_from_main_thread(
         {
             "role": "system",
             "content": (
-                "你是 Mini-Muse 的空间派生引擎（Context Promoter）。"
+                "你是 BangBoom 的空间派生引擎（Context Promoter）。"
                 "请从用户主对话记录、主云盘文档、待触发提醒中，仅筛选与用户目标主题强相关的内容，"
                 "并严格输出一个 JSON 对象（不要加额外说明）：\n"
                 "{\n"

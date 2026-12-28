@@ -1,4 +1,4 @@
-# Personal Mini-Muse 演进路线图（迈向 24h 贴身智慧 AI 管家与出海竞争 Muse）
+# BangBoom 演进路线图（迈向 24h 贴身智慧 AI 管家与出海竞争 Muse）
 
 > 当前基线：`v0.2`（Phase 1 + Phase 2 + Phase A + Phase B）已上线运行于 `https://mordanours.site`（`4 vCPU / 3.6 GiB RAM / 40 GB SSD`），完成主对话优先 + 派生空间微应用 + `profile/persona/memory` 三文档 + `search_provider=auto` + Tier-1 云端连接器（GitHub/Notion/飞书/OAuth 2.1 PKCE）+ Tier-2 本机隔离浏览器（PC Companion + Sentinel L2）。
 

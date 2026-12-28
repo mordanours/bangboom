@@ -1,4 +1,4 @@
-# Personal Mini-Muse（个人版 24h 云端数字管家）
+# BangBoom（个人版 24h 云端数字管家）
 
 > **Phase 1 MVP 已落地** — 基于 `e:\NotebookMyBuild` 升级构建，适配国内网络环境与 `4 vCPU / 3.6 GiB RAM / 40 GB SSD` 云服务器（`https://mordanours.site`）。
 
@@ -86,7 +86,7 @@ nano .env.production
 chmod 600 .env.production
 ```
 
-### 3. 构建并启动 Mini-Muse（已限制内存上限与日志轮转）
+### 3. 构建并启动 BangBoom（已限制内存上限与日志轮转）
 
 ```bash
 docker compose -f docker-compose.prod.yml up -d --build

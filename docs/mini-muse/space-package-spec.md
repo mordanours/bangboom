@@ -1,10 +1,10 @@
-# Personal Mini-Muse 空间生成规范 & 外部免费 AI 提示词模板（`mini-muse-space-v1`）
+# BangBoom 空间生成规范 & 外部免费 AI 提示词模板（`mini-muse-space-v1`）
 
-> **设计目标**：让不懂 API、不想为 API 充值的普通用户，可以直接把本模板丢给**豆包电脑版 / DeepSeek 网页版 / Kimi / 腾讯元宝 / ChatGPT / Claude** 等任意免费聊天 AI，生成标准单文件 HTML（内置空间元数据）或 JSON 空间包，再一键导入到 Mini-Muse 账号中立即运行。
+> **设计目标**：让不懂 API、不想为 API 充值的普通用户，可以直接把本模板丢给**豆包电脑版 / DeepSeek 网页版 / Kimi / 腾讯元宝 / ChatGPT / Claude** 等任意免费聊天 AI，生成标准单文件 HTML（内置空间元数据）或 JSON 空间包，再一键导入到 BangBoom 账号中立即运行。
 
 ---
 
-## 一、当前 Mini-Muse 空间的真实底层格式
+## 一、当前 BangBoom 空间的真实底层格式
 
 每个空间（Space）在后端由 **SQLite 结构化记录 + 本地目录文件** 两部分组成：
 
@@ -26,7 +26,7 @@
 - 关联定时提醒（SQLite `reminders` 表）：`title`, `detail`, `trigger_at`（东八区 `+08:00` ISO 8601）, `kind`（`once \| cron`）, `cron_expr`
 
 ### 3. 微应用 `app.html` 桥接契约（前端 `SpaceMicroApp.tsx` 自动注入）
-Mini-Muse 加载 `app.html` 时会自动在 `<head>` 注入以下全局对象：
+BangBoom 加载 `app.html` 时会自动在 `<head>` 注入以下全局对象：
 
 - **只读上下文 `window.__MUSE_SPACE_DATA__`**：
   ```json
@@ -53,7 +53,7 @@ Mini-Muse 加载 `app.html` 时会自动在 `<head>` 注入以下全局对象：
 
 > **为什么首选「单文件 `.html` + 内嵌 `<script id="muse-space-manifest">`」而不是把 HTML 塞进 JSON 字符串？**
 > 1. 豆包电脑版 / DeepSeek 网页版 / Kimi 生成单个完整 HTML 时几乎不会出现转义语法错误，用户还能一键下载或双击预览；
-> 2. 导入 Mini-Muse 时，后端只需用标准解析器提取 `<script type="application/json" id="muse-space-manifest">` 里的元数据，并把整份 HTML 存为 `app.html`，一次落地完整空间！
+> 2. 导入 BangBoom 时，后端只需用标准解析器提取 `<script type="application/json" id="muse-space-manifest">` 里的元数据，并把整份 HTML 存为 `app.html`，一次落地完整空间！
 
 ### 标准内嵌元数据块（放在 `app.html` 的 `<head>` 或 `<body>` 内）
 
@@ -103,7 +103,7 @@ Mini-Muse 加载 `app.html` 时会自动在 `<head>` 注入以下全局对象：
 把下面整段提示词发给**豆包 / DeepSeek 网页版 / Kimi / 元宝 / ChatGPT / Claude**，只需把最后一行的 `【我的需求】` 替换成自己的想法，然后把 AI 输出的代码保存为 `.html` 文件（例如 `my-space.html`）即可：
 
 ```text
-请你为我设计并生成一个可直接导入「Personal Mini-Muse」的专属交互空间。
+请你为我设计并生成一个可直接导入「BangBoom」的专属交互空间。
 请严格输出 **一个完整的、自包含的单文件 HTML（不要拆成多个文件，不要省略代码，不要依赖需要编译的 React/Vue 脚手架）**，并遵守以下规范：
 
 ### 1. 必须内嵌空间元数据块

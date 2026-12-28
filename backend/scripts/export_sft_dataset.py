@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Mini-Muse SFT tool-calling trajectories to standard training JSONL.
+"""Export BangBoom SFT tool-calling trajectories to standard training JSONL.
 
 Examples:
     # View current collected trajectory statistics
@@ -39,7 +39,7 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="导出 Mini-Muse SFT 多轮工具调用轨迹为标准训练数据集（OpenAI / ShareGPT JSONL）"
+        description="导出 BangBoom SFT 多轮工具调用轨迹为标准训练数据集（OpenAI / ShareGPT JSONL）"
     )
     parser.add_argument(
         "--logs-dir",

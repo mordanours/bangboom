@@ -93,7 +93,9 @@ def redact_value(val: Any, *, redact_pii: bool = True) -> Any:
         out: dict[str, Any] = {}
         for k, v in val.items():
             key_lower = str(k).lower()
-            if key_lower in {"api_key", "secret", "password", "passcode", "access_token", "fernet_key"} and isinstance(
+            if key_lower == "data_b64" and isinstance(v, str) and v:
+                out[k] = "[截图已省略：SFT 日志不保存图像数据]"
+            elif key_lower in {"api_key", "secret", "password", "passcode", "access_token", "fernet_key"} and isinstance(
                 v, str
             ) and v:
                 out[k] = "[REDACTED_SECRET]"

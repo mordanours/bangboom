@@ -2,7 +2,7 @@
 set -euo pipefail
 trap 'echo "[deploy] ERROR at line $LINENO (exit $?)" >&2' ERR
 
-# Safe, idempotent production deploy script for Personal Mini-Muse.
+# Safe, idempotent production deploy script for BangBoom.
 # Target host: 4 vCPU / 3.6 GiB RAM / 40 GB SSD (mordanours.site).
 # NEVER wipes data/ or prunes live Docker volumes.
 
@@ -218,7 +218,7 @@ WS_BASE="${WS_BASE/http:\/\//ws://}"
 
 echo ""
 echo "========================================"
-echo " Personal Mini-Muse Deploy Complete"
+echo " BangBoom Deploy Complete"
 echo "========================================"
 docker compose -f "$COMPOSE_FILE" ps
 echo ""

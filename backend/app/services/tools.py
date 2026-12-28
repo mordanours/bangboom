@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -8,6 +9,8 @@ from urllib.parse import urlparse
 
 import httpx
 from croniter import croniter
+
+logger = logging.getLogger(__name__)
 
 from app import config
 from app.db.database import get_conn, new_id
@@ -74,7 +77,13 @@ def scrub_sensitive_text(text: str) -> str:
     return out
 
 
-def scrub_sensitive_data(obj: Any, *, mask_keys: set[str] | None = None, depth: int = 0) -> Any:
+def scrub_sensitive_data(
+    obj: Any,
+    *,
+    mask_keys: set[str] | None = None,
+    depth: int = 0,
+    _in_screenshot: bool = False,
+) -> Any:
     """Recursively mask secret-like keys and token strings without altering boolean flags."""
     if depth > 8:
         return "[truncated]"
@@ -83,6 +92,9 @@ def scrub_sensitive_data(obj: Any, *, mask_keys: set[str] | None = None, depth: 
         for k, v in obj.items():
             key_s = str(k)
             lower_k = key_s.lower()
+            if _in_screenshot and lower_k == "data_b64" and isinstance(v, str):
+                cleaned[key_s] = v
+                continue
             is_flag = (
                 lower_k.startswith(("has_", "is_"))
                 or lower_k.endswith(_SAFE_KEY_SUFFIXES)
@@ -91,7 +103,12 @@ def scrub_sensitive_data(obj: Any, *, mask_keys: set[str] | None = None, depth: 
             if (mask_keys and lower_k in mask_keys) or (not is_flag and _SENSITIVE_KEY_RE.search(key_s)):
                 cleaned[key_s] = "***" if v not in (None, "") else v
             else:
-                cleaned[key_s] = scrub_sensitive_data(v, mask_keys=mask_keys, depth=depth + 1)
+                cleaned[key_s] = scrub_sensitive_data(
+                    v,
+                    mask_keys=mask_keys,
+                    depth=depth + 1,
+                    _in_screenshot=(lower_k == "screenshot" and isinstance(v, dict)),
+                )
         return cleaned
     if isinstance(obj, list):
         return [scrub_sensitive_data(item, mask_keys=mask_keys, depth=depth + 1) for item in obj]
@@ -504,11 +521,26 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_browser_snapshot",
-        description="【L0】抓取个人电脑隔离浏览器当前页面的脱敏快照与可交互元素引用（ref）；自动标记是否需要人工接管（登录/扫码/验证码/支付）。",
+        description=(
+            "【L0】抓取个人电脑隔离浏览器当前页面的视觉 + DOM 双通道脱敏快照与可交互元素引用（ref），"
+            "并自动返回当前域名匹配的站点技能卡摘要（matched_skills）。"
+            "默认仅返回 DOM 文本与元素；按需设 include_screenshot=true 可附带当前视口低分辨率 JPEG 截图（截图前自动遮蔽密码与敏感输入框）。"
+            "安全跳过规则：当处于人工接管（takeover_active）、命中登录/密码/验证码/支付门禁，或截图压缩后仍超过 600KB 时，自动跳过截图并返回 screenshot_skipped_reason。"
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "max_chars": {"type": "integer", "description": "最大返回字符数（500-12000，默认 6000）", "default": 6000},
+                "include_screenshot": {
+                    "type": "boolean",
+                    "description": "可选：是否附加当前视口低分辨率 JPEG 截图（默认 false）；处于人工接管或命中敏感门禁时自动跳过",
+                    "default": False,
+                },
+                "screenshot_quality": {
+                    "type": "integer",
+                    "description": "可选：JPEG 压缩质量（30-80，默认 55；仅在 include_screenshot=true 时生效）",
+                    "default": 55,
+                },
             },
         },
     ),
@@ -945,7 +977,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             risk_reason=f"删除文档「{rec['title']}」：{reason}",
             payload={"artifact_id": art_id, "title": rec["title"], "rel_path": rec["rel_path"], "reason": reason},
             notify_title="🛡️ Mini Sentinel 待审批：删除文档",
-            notify_markdown=f"**操作**：删除文档「{rec['title']}」（`{art_id}`）\n\n**原因**：{reason}\n\n请打开 Mini-Muse「活动与审批」确认放行或拒绝。",
+            notify_markdown=f"**操作**：删除文档「{rec['title']}」（`{art_id}`）\n\n**原因**：{reason}\n\n请打开 BangBoom「活动与审批」确认放行或拒绝。",
             notify_plain=f"待审批删除文档「{rec['title']}」：{reason}",
             card_extra={"title": rec["title"], "artifact_id": art_id, "reason": reason},
             intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户在手机端「活动与审批」手动确认后才会真正删除。",
@@ -1018,7 +1050,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             risk_reason=f"云端沙箱执行 {language}（{timeout_sec}s）：{reason}",
             payload=payload,
             notify_title="🛡️ Mini Sentinel 待审批：云端沙箱执行",
-            notify_markdown=f"**操作**：云端沙箱执行 `{language}` 代码（超时 {timeout_sec}s）\n\n**原因**：{reason}\n\n请打开 Mini-Muse「活动与审批」确认放行或拒绝。",
+            notify_markdown=f"**操作**：云端沙箱执行 `{language}` 代码（超时 {timeout_sec}s）\n\n**原因**：{reason}\n\n请打开 BangBoom「活动与审批」确认放行或拒绝。",
             notify_plain=f"待审批云端沙箱执行（{language}）：{reason}",
             card_extra={"title": f"{language} 沙箱代码（{timeout_sec}s）", "reason": reason},
             intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户批准后才会在隔离云端沙盒中执行。",
@@ -1052,7 +1084,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             risk_reason=f"使用凭据「{cred['label']}」（{cred.get('domain') or '未指定域名'}）：{purpose}",
             payload=payload,
             notify_title="🛡️ Mini Sentinel 待审批：调用凭据",
-            notify_markdown=f"**操作**：授权使用凭据「{cred['label']}」（`{cred.get('domain') or '-'}`）\n\n**用途**：{purpose}\n\n请打开 Mini-Muse「活动与审批」确认授权或拒绝。",
+            notify_markdown=f"**操作**：授权使用凭据「{cred['label']}」（`{cred.get('domain') or '-'}`）\n\n**用途**：{purpose}\n\n请打开 BangBoom「活动与审批」确认授权或拒绝。",
             notify_plain=f"待审批使用凭据「{cred['label']}」：{purpose}",
             card_extra={"title": cred["label"], "reason": purpose},
             intercept_message="已由 Mini Sentinel 拦截并挂起（明文密码不会暴露给模型），等待用户确认授权。",
@@ -1081,7 +1113,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             risk_reason=f"个人电脑执行命令 `{command[:80]}`：{reason}",
             payload=payload,
             notify_title="🛡️ Mini Sentinel 待审批：个人电脑执行命令",
-            notify_markdown=f"**操作**：PC Companion 执行 `{command[:120]}`" + (f"（目录 `{cwd}`）" if cwd else "") + f"\n\n**原因**：{reason}\n\n请打开 Mini-Muse「活动与审批」确认放行或拒绝。",
+            notify_markdown=f"**操作**：PC Companion 执行 `{command[:120]}`" + (f"（目录 `{cwd}`）" if cwd else "") + f"\n\n**原因**：{reason}\n\n请打开 BangBoom「活动与审批」确认放行或拒绝。",
             notify_plain=f"待审批本机命令 `{command[:60]}`：{reason}",
             card_extra={"title": command[:80], "reason": reason},
             intercept_message="已由 Mini Sentinel 拦截并挂起，等待用户批准后才会下发至 PC Companion 执行。",
@@ -1155,7 +1187,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                     f"**连接器**：「{label}」（`{provider}`）\n\n"
                     f"**动作**：`{action}`\n\n"
                     f"**参数字段**：`{params_keys}`\n\n"
-                    "请打开 Mini-Muse「活动与审批」确认放行或拒绝。"
+                    "请打开 BangBoom「活动与审批」确认放行或拒绝。"
                 ),
                 notify_plain=f"待审批连接器写操作：{label} · {action}",
                 card_extra={
@@ -1211,10 +1243,31 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             max_chars = 6000 if raw_max_chars is None else max(500, min(int(raw_max_chars), 12000))
         except (TypeError, ValueError):
             max_chars = 6000
+        rpc_params: dict[str, Any] = {"max_chars": max_chars}
+        if "include_screenshot" in args and args.get("include_screenshot") is not None:
+            raw_inc = args.get("include_screenshot")
+            rpc_params["include_screenshot"] = raw_inc if isinstance(raw_inc, bool) else False
+        if "screenshot_quality" in args and args.get("screenshot_quality") is not None:
+            raw_q = args.get("screenshot_quality")
+            if isinstance(raw_q, bool):
+                sq = 55
+            elif isinstance(raw_q, float):
+                sq = max(30, min(int(raw_q), 80)) if raw_q.is_integer() else 55
+            else:
+                try:
+                    sq = max(30, min(int(raw_q), 80))
+                except (TypeError, ValueError):
+                    sq = 55
+            rpc_params["screenshot_quality"] = sq
         try:
-            res = await pc_bridge.call_pc_rpc("browser_snapshot", {"max_chars": max_chars})
+            res = await pc_bridge.call_pc_rpc("browser_snapshot", rpc_params)
             if not isinstance(res, dict):
-                return {"ok": True, "needs_human_takeover": False, "rpc_result": scrub_sensitive_data(res)}
+                return {
+                    "ok": True,
+                    "needs_human_takeover": False,
+                    "matched_skills": [],
+                    "rpc_result": scrub_sensitive_data(res),
+                }
             if isinstance(res.get("takeover_active"), bool):
                 pc_bridge.set_takeover_active(res["takeover_active"])
             cleaned = scrub_sensitive_data(res)
@@ -1224,6 +1277,20 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             if needs_takeover or takeover_active:
                 reason = str(cleaned.get("takeover_reason") or ("人工接管暂停中" if takeover_active else ""))
                 cleaned["guidance"] = _takeover_guidance(reason)
+            current_url = str(cleaned.get("url") or "").strip()
+            matched_skills: list[dict[str, str]] = []
+            if current_url:
+                try:
+                    from app.services import site_skills
+
+                    matched_skills = [
+                        {"name": s["name"], "description": s["description"]}
+                        for s in site_skills.match_skills(current_url)
+                    ]
+                except Exception:
+                    logger.warning("Failed to match site skills for URL %s", current_url, exc_info=True)
+                    matched_skills = []
+            cleaned["matched_skills"] = matched_skills
             return {"ok": bool(cleaned.get("ok", True)), **cleaned}
         except pc_bridge.BridgeOfflineError as exc:
             return {"ok": False, "offline": True, "error": str(exc)}
@@ -1287,7 +1354,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                 notify_markdown=(
                     f"**操作**：隔离浏览器 `{action}`（目标 `{target_desc[:80]}`）{val_note}\n\n"
                     f"**触发原因**：{reason_detail}\n\n"
-                    "请打开 Mini-Muse「活动与审批」确认放行或拒绝。"
+                    "请打开 BangBoom「活动与审批」确认放行或拒绝。"
                 ),
                 notify_plain=f"待审批浏览器敏感操作 {action}（{target_desc[:40]}）：{reason_detail}",
                 card_extra={

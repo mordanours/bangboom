@@ -29,6 +29,7 @@ router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depe
 
 def _serialize_provider(row: dict) -> dict:
     plain_key = decrypt_secret(row.get("api_key_enc", ""))
+    raw_vision = row.get("supports_vision")
     return {
         "id": row["id"],
         "name": row["name"],
@@ -38,6 +39,7 @@ def _serialize_provider(row: dict) -> dict:
         "strong_model": row["strong_model"],
         "is_default": bool(row["is_default"]),
         "enabled": bool(row["enabled"]),
+        "supports_vision": None if raw_vision is None else bool(raw_vision),
         "has_api_key": bool(plain_key),
         "api_key_masked": mask_secret(plain_key),
         "reachability_hint": ollama_reachability_hint(row["base_url"]) if row["protocol"] == "ollama" else None,
@@ -211,12 +213,13 @@ async def create_provider(body: ProviderCreateRequest) -> dict:
     with get_conn() as conn:
         if body.is_default:
             conn.execute("UPDATE llm_providers SET is_default = 0")
+        supports_vision_db = None if body.supports_vision is None else (1 if body.supports_vision else 0)
         conn.execute(
             """
             INSERT INTO llm_providers
             (id, name, protocol, base_url, api_key_enc, fast_model, strong_model,
-             is_default, enabled, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             is_default, enabled, supports_vision, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pid,
@@ -228,6 +231,7 @@ async def create_provider(body: ProviderCreateRequest) -> dict:
                 body.strong_model.strip(),
                 1 if body.is_default else 0,
                 1 if body.enabled else 0,
+                supports_vision_db,
                 now,
                 now,
             ),
@@ -255,6 +259,11 @@ async def update_provider(provider_id: str, body: ProviderUpdateRequest) -> dict
         if is_default:
             conn.execute("UPDATE llm_providers SET is_default = 0")
 
+        if "supports_vision" in body.model_fields_set:
+            supports_vision_db = None if body.supports_vision is None else (1 if body.supports_vision else 0)
+        else:
+            supports_vision_db = current.get("supports_vision")
+
         conn.execute(
             """
             UPDATE llm_providers SET
@@ -266,6 +275,7 @@ async def update_provider(provider_id: str, body: ProviderUpdateRequest) -> dict
                 strong_model = ?,
                 is_default = ?,
                 enabled = ?,
+                supports_vision = ?,
                 updated_at = ?
             WHERE id = ?
             """,
@@ -278,6 +288,7 @@ async def update_provider(provider_id: str, body: ProviderUpdateRequest) -> dict
                 body.strong_model.strip() if body.strong_model is not None else current["strong_model"],
                 is_default,
                 int(body.enabled) if body.enabled is not None else current["enabled"],
+                supports_vision_db,
                 now,
                 provider_id,
             ),
@@ -322,9 +333,9 @@ async def test_provider(provider_id: str) -> dict:
 async def test_notifications() -> dict:
     now_human = config.now_cst_human()
     res = await dispatch_notification(
-        title="Mini-Muse 通知连通性测试",
-        markdown_body=f"恭喜！你的 **Mini-Muse** 推送通道已成功连通。\n\n测试时间：`{now_human}`",
-        plain_body=f"Mini-Muse 推送通道测试成功（{now_human}）",
+        title="BangBoom 通知连通性测试",
+        markdown_body=f"恭喜！你的 **BangBoom** 推送通道已成功连通。\n\n测试时间：`{now_human}`",
+        plain_body=f"BangBoom 推送通道测试成功（{now_human}）",
         channels=["feishu", "bark"],
         link_url=config.APP_PUBLIC_URL,
         color="green",
