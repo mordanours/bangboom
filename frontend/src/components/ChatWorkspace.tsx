@@ -35,6 +35,7 @@ import type {
 import {
   ApprovalActionCard,
   getApprovalCardMeta,
+  getApprovalItemMeta,
   useApprovalResolver,
 } from "./ApprovalActionCard";
 
@@ -195,6 +196,14 @@ export function ChatWorkspace({
     bytes: number;
   } | null>(null);
   const [streamSteps, setStreamSteps] = useState<ToolStep[]>([]);
+  const [streamApprovals, setStreamApprovals] = useState<MessageAttachment[]>([]);
+  const [retryStatus, setRetryStatus] = useState<{
+    attempt: number;
+    maxAttempts: number;
+    delaySec: number;
+    message: string;
+  } | null>(null);
+  const [stickyUnattachedIds, setStickyUnattachedIds] = useState<string[]>([]);
   const [turnSteps, setTurnSteps] = useState<Record<string, ToolStep[]>>({});
   const [elapsedSec, setElapsedSec] = useState(0);
 
@@ -232,8 +241,12 @@ export function ChatWorkspace({
   const voiceBaseRef = useRef<string>("");
   const lastConsumedPromptIdRef = useRef<number | null>(null);
   const streamStepsRef = useRef<ToolStep[]>([]);
+  const sendingRef = useRef(false);
+  const pendingResumeTaskIdRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const lastStreamActivityRef = useRef<number>(0);
+
+  sendingRef.current = sending;
 
   // Detect stalled SSE stream (>45s without any byte/heartbeat; server sends heartbeat every 20s) or browser offline.
   useEffect(() => {
@@ -275,11 +288,24 @@ export function ChatWorkspace({
   // Stick to bottom while content grows, unless the user scrolled up.
   useEffect(() => {
     if (stickRef.current) scrollToBottom();
-  }, [messages.length, streamText, streamSteps.length, sending, toolStreamProgress?.step, streamError]);
+  }, [
+    messages.length,
+    streamText,
+    streamSteps.length,
+    streamApprovals.length,
+    retryStatus?.attempt,
+    sending,
+    toolStreamProgress?.step,
+    streamError,
+  ]);
 
   useEffect(() => {
     stickRef.current = true;
     setAtBottom(true);
+    setStickyUnattachedIds([]);
+    setStreamApprovals([]);
+    setRetryStatus(null);
+    pendingResumeTaskIdRef.current = null;
     scrollToBottom();
   }, [space?.id]);
 
@@ -369,14 +395,17 @@ export function ChatWorkspace({
     stickRef.current = true;
     setAtBottom(true);
     setSending(true);
+    sendingRef.current = true;
     setStreamError(null);
     setStreamDisconnected(false);
     setStreamStalled(false);
+    setRetryStatus(null);
     setStreamText("");
     setStreamReasoning("");
     setReasoningExpanded(false);
     setToolStreamProgress(null);
     setStreamSteps([]);
+    setStreamApprovals([]);
     streamStepsRef.current = [];
     setStepsExpanded(false);
 
@@ -401,17 +430,29 @@ export function ChatWorkspace({
           lastStreamActivityRef.current = Date.now();
           setStreamStalled(false);
           if (event === "delta") {
+            setRetryStatus(null);
             setStreamText((prev) => prev + String(data.text || ""));
             setToolStreamProgress(null);
           } else if (event === "reasoning") {
+            setRetryStatus(null);
             setStreamReasoning((prev) => prev + String(data.text || ""));
+          } else if (event === "retry") {
+            setStreamError(null);
+            setRetryStatus({
+              attempt: Number(data.attempt || 1),
+              maxAttempts: Number(data.max_attempts || 5),
+              delaySec: Number(data.delay_sec || 0),
+              message: String(data.message || "模型繁忙，正在重试…"),
+            });
           } else if (event === "tool_progress") {
+            setRetryStatus(null);
             setToolStreamProgress({
               step: Number(data.step || 1),
               tool: String(data.tool || "tool"),
               bytes: Number(data.bytes || 0),
             });
           } else if (event === "tool_start") {
+            setRetryStatus(null);
             const step = data as unknown as ToolStep;
             setToolStreamProgress(null);
             updateSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
@@ -425,11 +466,20 @@ export function ChatWorkspace({
           } else if (event === "space_app_updated") {
             onSpaceAppUpdated?.();
             onSpaceOrDataMutated();
+          } else if (event === "approval_created") {
+            const card = data as unknown as MessageAttachment;
+            if (card.approval_id) {
+              setStreamApprovals((prev) =>
+                prev.some((a) => a.approval_id === card.approval_id)
+                  ? prev
+                  : [...prev, { ...card, card_type: "approval_created" }]
+              );
+            }
+            onSpaceOrDataMutated();
           } else if (
             event === "artifact_created" ||
             event === "reminder_created" ||
-            event === "space_created" ||
-            event === "approval_created"
+            event === "space_created"
           ) {
             onSpaceOrDataMutated();
           } else if (event === "done") {
@@ -446,19 +496,24 @@ export function ChatWorkspace({
             }
             setStreamText("");
             setStreamReasoning("");
+            setRetryStatus(null);
             setToolStreamProgress(null);
+            setStreamApprovals([]);
             streamStepsRef.current = [];
             setStreamSteps([]);
             setSending(false);
+            sendingRef.current = false;
             setStreamStalled(false);
             setStreamDisconnected(false);
             onSpaceOrDataMutated();
           } else if (event === "error") {
             receivedTerminal = true;
+            setRetryStatus(null);
             setStreamError(String(data.message || "任务执行失败"));
             setStreamDisconnected(false);
             setToolStreamProgress(null);
             setSending(false);
+            sendingRef.current = false;
             setStreamStalled(false);
             onSpaceOrDataMutated();
           }
@@ -473,10 +528,12 @@ export function ChatWorkspace({
       );
 
       if (!receivedTerminal && !ctrl.signal.aborted) {
+        setRetryStatus(null);
         setStreamDisconnected(true);
         setStreamError("流式连接已断开，任务可能仍在后台运行，请刷新同步最新回复。");
         setToolStreamProgress(null);
         setSending(false);
+        sendingRef.current = false;
         setStreamStalled(false);
         onSpaceOrDataMutated();
       }
@@ -497,8 +554,16 @@ export function ChatWorkspace({
         }
         onSpaceOrDataMutated();
       }
+      setRetryStatus(null);
       setSending(false);
+      sendingRef.current = false;
       setStreamStalled(false);
+    } finally {
+      const queuedResume = pendingResumeTaskIdRef.current;
+      if (queuedResume && (!ctrl || !ctrl.signal.aborted)) {
+        pendingResumeTaskIdRef.current = null;
+        void attachTaskStream(queuedResume);
+      }
     }
   };
 
@@ -582,8 +647,12 @@ export function ChatWorkspace({
     errorMap: approvalErrors,
     resolve: resolveApproval,
   } = useApprovalResolver(onResolveApproval, (_id, decision, outcome) => {
-    if (decision === "approve" && outcome.resumedTaskId && !sending) {
-      void attachTaskStream(outcome.resumedTaskId);
+    if (decision === "approve" && outcome.resumedTaskId) {
+      if (sendingRef.current) {
+        pendingResumeTaskIdRef.current = outcome.resumedTaskId;
+      } else {
+        void attachTaskStream(outcome.resumedTaskId);
+      }
     }
   });
 
@@ -674,6 +743,7 @@ export function ChatWorkspace({
           detail={meta.detail}
           approval={liveApproval}
           statusHint={att.status}
+          grantScopeHint={att.grant_scope}
           supportsTaskGrantFlag={att.supports_task_grant}
           busyAction={busyApprovals[approvalId]}
           localOutcome={resolvedApprovals[approvalId]}
@@ -686,6 +756,55 @@ export function ChatWorkspace({
     return null;
   };
 
+  const renderedMsgApprovalIds = new Set<string>();
+  for (const m of messages) {
+    for (const att of m.attachments || []) {
+      if (att.card_type === "approval_created" && att.approval_id) {
+        renderedMsgApprovalIds.add(att.approval_id);
+      }
+    }
+  }
+  const visibleStreamApprovals = streamApprovals.filter(
+    (att) => att.approval_id && !renderedMsgApprovalIds.has(att.approval_id)
+  );
+  const renderedAllApprovalIds = new Set<string>(renderedMsgApprovalIds);
+  for (const att of visibleStreamApprovals) {
+    if (att.approval_id) renderedAllApprovalIds.add(att.approval_id);
+  }
+  const currentSpaceId = space?.id || null;
+  const stickyUnattachedSet = new Set(stickyUnattachedIds);
+  const unattachedApprovals = (approvals || []).filter((apr) => {
+    if ((apr.space_id || null) !== currentSpaceId) return false;
+    if (renderedAllApprovalIds.has(apr.id)) return false;
+    return (
+      apr.status === "pending" ||
+      Boolean(resolvedApprovals[apr.id]) ||
+      stickyUnattachedSet.has(apr.id)
+    );
+  });
+
+  // Remember unattached pending approvals shown in this chat so they flip to "已批准" instead of vanishing.
+  const unattachedPendingKey = unattachedApprovals
+    .filter((apr) => apr.status === "pending")
+    .map((apr) => apr.id)
+    .join(",");
+  useEffect(() => {
+    if (!unattachedPendingKey) return;
+    const ids = unattachedPendingKey.split(",");
+    setStickyUnattachedIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const id of ids) {
+        if (!next.has(id)) {
+          next.add(id);
+          changed = true;
+        }
+      }
+      return changed ? Array.from(next) : prev;
+    });
+    if (stickRef.current) scrollToBottom();
+  }, [unattachedPendingKey]);
+
   const plan = activeProgress?.active_task || null;
   const showPlanChip =
     !!plan &&
@@ -695,7 +814,9 @@ export function ChatWorkspace({
   const planRunning = (activeProgress?.metrics.in_progress ?? 0) > 0;
 
   const runningStep = streamSteps.find((s) => s.status === "running");
-  const streamStatus = runningStep
+  const streamStatus = retryStatus
+    ? retryStatus.message || "模型繁忙，正在重试…"
+    : runningStep
     ? toolLabel(runningStep.tool)
     : toolStreamProgress
     ? `准备${toolLabel(toolStreamProgress.tool)}`
@@ -909,6 +1030,31 @@ export function ChatWorkspace({
               );
             })}
 
+            {/* Unattached pending (or just-resolved) approvals for this conversation */}
+            {unattachedApprovals.length > 0 && (
+              <div className={`${messages.length > 0 ? "mt-5" : ""} space-y-2 anim-rise`}>
+                {unattachedApprovals.map((apr) => {
+                  const meta = getApprovalItemMeta(apr);
+                  return (
+                    <ApprovalActionCard
+                      key={`unattached_${apr.id}`}
+                      variant="chat"
+                      approvalId={apr.id}
+                      actionType={apr.action_type}
+                      title={meta.title}
+                      detail={meta.detail}
+                      createdAt={apr.created_at}
+                      approval={apr}
+                      busyAction={busyApprovals[apr.id]}
+                      localOutcome={resolvedApprovals[apr.id]}
+                      errorMessage={approvalErrors[apr.id]}
+                      onResolve={resolveApproval}
+                    />
+                  );
+                })}
+              </div>
+            )}
+
             {/* Streaming assistant state */}
             {sending && (
               <article
@@ -920,9 +1066,13 @@ export function ChatWorkspace({
                     onClick={() => setStepsExpanded((v) => !v)}
                     disabled={streamSteps.length === 0 && !toolStreamProgress}
                     aria-expanded={stepsExpanded}
-                    className="inline-flex items-center gap-2 text-muted hover:text-ink transition-colors disabled:hover:text-muted disabled:cursor-default"
+                    className={`inline-flex items-center gap-2 transition-colors disabled:cursor-default ${
+                      retryStatus
+                        ? "text-warn"
+                        : "text-muted hover:text-ink disabled:hover:text-muted"
+                    }`}
                   >
-                    <span className="dot is-live" />
+                    <span className={`dot ${retryStatus ? "is-warn-live" : "is-live"}`} />
                     <span>{streamStatus}</span>
                     <span className="num text-subtle">{formatDuration(elapsedSec)}</span>
                     {(streamSteps.length > 0 || toolStreamProgress) &&
@@ -950,6 +1100,14 @@ export function ChatWorkspace({
                     </>
                   )}
                 </div>
+
+                {visibleStreamApprovals.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    {visibleStreamApprovals.map((att, i) =>
+                      renderAttachmentCard(att, `stream_apr_${att.approval_id || i}`)
+                    )}
+                  </div>
+                )}
 
                 {streamReasoning && (
                   <div className="text-[13px]">

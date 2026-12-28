@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 from urllib.parse import urlparse
 
 import httpx
@@ -22,6 +26,8 @@ from app.services.quota_pricing import (
 )
 from app.services.security import decrypt_secret
 
+logger = logging.getLogger("mini-muse.llm")
+
 
 class BudgetExceededError(RuntimeError):
     """Raised when daily token consumption hits configured cap."""
@@ -33,6 +39,33 @@ class QuotaExceededError(BudgetExceededError):
 
 class ProviderNotConfiguredError(RuntimeError):
     """Raised when no usable LLM provider/API key is configured."""
+
+
+class LLMUpstreamError(RuntimeError):
+    """Structured upstream LLM error with friendly Chinese message and retry metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = False,
+        retry_after: float | None = None,
+        provider_name: str = "",
+        protocol: str = "",
+        error_code: str = "",
+        raw_body: str = "",
+        retries_performed: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+        self.retry_after = retry_after
+        self.provider_name = provider_name
+        self.protocol = protocol
+        self.error_code = error_code
+        self.raw_body = raw_body
+        self.retries_performed = retries_performed
 
 
 @dataclass
@@ -64,6 +97,234 @@ class LLMResponse:
 DeltaCallback = Callable[[str], Awaitable[None]]
 ReasoningCallback = Callable[[str], Awaitable[None]]
 ToolProgressCallback = Callable[[str, int], Awaitable[None]]
+RetryCallback = Callable[[int, int, float, str], Awaitable[None]]
+
+# Upstream 429 / 5xx automatic backoff retry defaults (~5 retries / 1 minute budget)
+LLM_RETRY_MAX_RETRIES = 5
+LLM_RETRY_BASE_DELAY = 5.0
+LLM_RETRY_MAX_SINGLE_DELAY = 30.0
+LLM_RETRY_MAX_TOTAL_WAIT = 60.0
+
+_RETRY_HINT_RE = re.compile(
+    r"(?:retry|try\s+again|wait|after)\s+(?:in\s+|after\s+)?(\d+(?:\.\d+)?)\s*"
+    r"(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?)\b",
+    re.IGNORECASE,
+)
+_CONTEXT_HINT_RE = re.compile(
+    r"(?:context_length_exceeded|maximum context length|context window|too many tokens|"
+    r"prompt is too long|input is too long|exceeds the maximum|token limit|max_prompt_tokens|num_ctx)",
+    re.IGNORECASE,
+)
+
+
+async def _async_sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _is_retryable_status(status_code: int | None) -> bool:
+    if status_code is None:
+        return False
+    return status_code == 429 or (500 <= status_code < 600)
+
+
+def _is_transient_httpx_error(exc: BaseException) -> bool:
+    transient_names = ("TimeoutException", "NetworkError", "RemoteProtocolError")
+    transient_types = tuple(
+        t for name in transient_names if isinstance((t := getattr(httpx, name, None)), type)
+    )
+    return bool(transient_types and isinstance(exc, transient_types))
+
+
+def _extract_error_fields(body_text: str) -> tuple[str, str]:
+    """Extract (error_code, human_message) from upstream JSON/text body without leaking raw JSON."""
+    raw = (body_text or "").strip()
+    if not raw:
+        return "", ""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return "", raw[:240]
+    if not isinstance(parsed, dict):
+        return "", raw[:240]
+
+    err_obj = parsed.get("error")
+    if isinstance(err_obj, dict):
+        code = str(err_obj.get("type") or err_obj.get("code") or parsed.get("type") or "").strip()
+        msg = str(err_obj.get("message") or err_obj.get("detail") or "").strip()
+        return code, msg
+    if isinstance(err_obj, str):
+        return str(parsed.get("type") or parsed.get("code") or "").strip(), err_obj.strip()
+    code = str(parsed.get("code") or parsed.get("type") or "").strip()
+    msg = str(parsed.get("message") or parsed.get("detail") or "").strip()
+    return code, msg
+
+
+def parse_retry_after_seconds(
+    headers: Mapping[str, str] | None = None,
+    body_text: str = "",
+) -> float | None:
+    """Parse retry delay in seconds from Retry-After header or upstream error body."""
+    if headers:
+        raw_hdr: str | None = None
+        for k, v in headers.items():
+            if str(k).lower() == "retry-after":
+                raw_hdr = str(v).strip()
+                break
+        if raw_hdr:
+            try:
+                val = float(raw_hdr)
+                if val > 0:
+                    return val
+            except ValueError:
+                try:
+                    dt = parsedate_to_datetime(raw_hdr)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                    if delta > 0:
+                        return delta
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+    raw = (body_text or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                candidates = [parsed.get("retry_after")]
+                err_obj = parsed.get("error")
+                if isinstance(err_obj, dict):
+                    candidates.append(err_obj.get("retry_after"))
+                for cand in candidates:
+                    if isinstance(cand, (int, float)) and cand > 0:
+                        return float(cand)
+                    if isinstance(cand, str):
+                        try:
+                            val = float(cand.strip())
+                            if val > 0:
+                                return val
+                        except ValueError:
+                            pass
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+        match = _RETRY_HINT_RE.search(raw)
+        if match:
+            try:
+                amount = float(match.group(1))
+                unit = match.group(2).lower()
+                if unit.startswith("ms") or unit.startswith("millisecond"):
+                    sec = amount / 1000.0
+                elif unit.startswith("m"):
+                    sec = amount * 60.0
+                else:
+                    sec = amount
+                if sec > 0:
+                    return sec
+            except ValueError:
+                pass
+
+    return None
+
+
+def _format_upstream_error_message(
+    *,
+    status_code: int | None,
+    error_code: str = "",
+    error_message: str = "",
+    retries_performed: int = 0,
+    hint: str | None = None,
+    is_network_error: bool = False,
+) -> str:
+    """Return a clean Chinese user-facing message that never dumps raw upstream JSON."""
+    retry_suffix = (
+        f"，已自动重试 {retries_performed} 次仍未恢复，请稍后再试。"
+        if retries_performed > 0
+        else "，请稍后再试。"
+    )
+    code_lower = (error_code or "").lower()
+    msg_lower = (error_message or "").lower()
+
+    if is_network_error:
+        base = f"连接模型服务超时或网络中断{retry_suffix}"
+    elif status_code == 429 or "rate_limit" in code_lower or "concurrency" in code_lower or "at capacity" in msg_lower:
+        base = f"模型当前繁忙（请求并发或频率超限）{retry_suffix}"
+    elif status_code is not None and 500 <= status_code < 600:
+        if status_code == 529 or "overload" in code_lower or "overload" in msg_lower:
+            base = f"模型服务当前负载过高{retry_suffix}"
+        else:
+            base = f"模型服务暂时不可用（上游异常 HTTP {status_code}）{retry_suffix}"
+    elif status_code in {401, 403}:
+        base = f"模型接口鉴权失败（HTTP {status_code}），请前往「系统设置」检查 API Key 或权限配置。"
+    elif status_code == 402 or "insufficient" in code_lower or "insufficient balance" in msg_lower or "balance" in code_lower:
+        base = "模型服务商账户余额不足或配额已用尽，请检查服务商账单或切换其他模型。"
+    elif status_code == 404:
+        base = "模型接口地址或模型名称不存在（HTTP 404），请前往「系统设置」核对配置。"
+    elif _CONTEXT_HINT_RE.search(f"{error_code} {error_message}"):
+        base = "对话内容超出当前模型上下文长度限制，请精简上下文或开启新对话后重试。"
+    elif status_code is not None and 400 <= status_code < 500:
+        base = f"模型请求参数异常（HTTP {status_code}），请稍后重试或检查模型配置。"
+    else:
+        base = f"模型服务调用失败{retry_suffix}"
+
+    return f"{base} {hint}" if hint else base
+
+
+def _build_upstream_error(
+    *,
+    protocol: str,
+    status_code: int | None,
+    headers: Mapping[str, str] | None,
+    body_text: str,
+    provider_name: str = "",
+    hint: str | None = None,
+) -> LLMUpstreamError:
+    error_code, error_message = _extract_error_fields(body_text)
+    retry_after = parse_retry_after_seconds(headers, body_text)
+    code_lower = error_code.lower()
+    msg_lower = error_message.lower()
+    retryable = (
+        _is_retryable_status(status_code)
+        or "rate_limit" in code_lower
+        or "overloaded" in code_lower
+        or "at capacity" in msg_lower
+    )
+    friendly = _format_upstream_error_message(
+        status_code=status_code,
+        error_code=error_code,
+        error_message=error_message,
+        retries_performed=0,
+        hint=hint,
+    )
+    return LLMUpstreamError(
+        friendly,
+        status_code=status_code,
+        retryable=retryable,
+        retry_after=retry_after,
+        provider_name=provider_name,
+        protocol=protocol,
+        error_code=error_code,
+        raw_body=(body_text or "")[:600],
+    )
+
+
+def format_friendly_llm_error(exc: BaseException) -> str:
+    """Ensure any LLM error shown to the user is friendly Chinese with no raw JSON."""
+    if isinstance(exc, LLMUpstreamError):
+        return str(exc)
+    raw = str(exc or "").strip()
+    if not raw:
+        return "模型调用失败，请稍后重试。"
+    # Strip/convert raw upstream HTTP + JSON dumps if any ever bubble up
+    if ("HTTP 429" in raw or "rate_limit" in raw.lower() or "at capacity" in raw.lower()):
+        return _format_upstream_error_message(status_code=429)
+    m_http = re.search(r"HTTP\s+(5\d\d)\b", raw)
+    if m_http:
+        return _format_upstream_error_message(status_code=int(m_http.group(1)))
+    if raw.startswith("{") and raw.endswith("}"):
+        code, msg = _extract_error_fields(raw)
+        return _format_upstream_error_message(status_code=None, error_code=code, error_message=msg)
+    return raw[:600]
 
 # Multimodal screenshot assembly limits & placeholder labels
 MAX_SCREENSHOTS_PER_REQUEST = 2
@@ -1236,7 +1497,13 @@ class OpenAICompatibleAdapter:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
                     err_body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
-                    raise RuntimeError(f"OpenAI 兼容接口返回 HTTP {resp.status_code}: {err_body}")
+                    raise _build_upstream_error(
+                        protocol="openai",
+                        status_code=resp.status_code,
+                        headers=resp.headers,
+                        body_text=err_body,
+                        provider_name=str(provider.get("name") or ""),
+                    )
 
                 async for line in resp.aiter_lines():
                     raw = line.strip()
@@ -1251,6 +1518,23 @@ class OpenAICompatibleAdapter:
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
+
+                    if isinstance(chunk.get("error"), dict):
+                        err_obj = chunk["error"]
+                        err_code = str(err_obj.get("type") or err_obj.get("code") or "").lower()
+                        err_msg = str(err_obj.get("message") or "").lower()
+                        inferred_status = (
+                            429
+                            if ("rate_limit" in err_code or "concurrency" in err_code or "at capacity" in err_msg)
+                            else (503 if ("overload" in err_code or "server_error" in err_code) else 400)
+                        )
+                        raise _build_upstream_error(
+                            protocol="openai",
+                            status_code=inferred_status,
+                            headers=resp.headers,
+                            body_text=data_str,
+                            provider_name=str(provider.get("name") or ""),
+                        )
 
                     usage = chunk.get("usage")
                     if isinstance(usage, dict):
@@ -1387,7 +1671,13 @@ class AnthropicAdapter:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
                     err_body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
-                    raise RuntimeError(f"Anthropic 接口返回 HTTP {resp.status_code}: {err_body}")
+                    raise _build_upstream_error(
+                        protocol="anthropic",
+                        status_code=resp.status_code,
+                        headers=resp.headers,
+                        body_text=err_body,
+                        provider_name=str(provider.get("name") or ""),
+                    )
 
                 async for line in resp.aiter_lines():
                     raw = line.strip()
@@ -1402,6 +1692,26 @@ class AnthropicAdapter:
                         continue
 
                     etype = evt.get("type")
+                    if etype == "error":
+                        err_obj = evt.get("error") if isinstance(evt.get("error"), dict) else {}
+                        err_type = str(err_obj.get("type") or "").lower()
+                        err_msg = str(err_obj.get("message") or "").lower()
+                        inferred_status = (
+                            429
+                            if ("rate_limit" in err_type or "concurrency" in err_type or "at capacity" in err_msg)
+                            else (
+                                529
+                                if "overload" in err_type
+                                else (500 if err_type == "api_error" else 400)
+                            )
+                        )
+                        raise _build_upstream_error(
+                            protocol="anthropic",
+                            status_code=inferred_status,
+                            headers=resp.headers,
+                            body_text=data_str,
+                            provider_name=str(provider.get("name") or ""),
+                        )
                     if etype == "message_start":
                         usage = (evt.get("message") or {}).get("usage") or {}
                         raw_in = int(usage.get("input_tokens") or 0)
@@ -1742,8 +2052,14 @@ class OllamaAdapter:
                 if resp.status_code >= 400:
                     err_body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
                     hint = ollama_reachability_hint(provider["base_url"])
-                    detail = f"Ollama 接口返回 HTTP {resp.status_code}: {err_body}"
-                    raise RuntimeError(f"{detail} | {hint}" if hint else detail)
+                    raise _build_upstream_error(
+                        protocol="ollama",
+                        status_code=resp.status_code,
+                        headers=resp.headers,
+                        body_text=err_body,
+                        provider_name=str(provider.get("name") or ""),
+                        hint=hint,
+                    )
 
                 async for line in resp.aiter_lines():
                     raw = line.strip()
@@ -1753,6 +2069,17 @@ class OllamaAdapter:
                         chunk = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
+
+                    if chunk.get("error"):
+                        hint = ollama_reachability_hint(provider["base_url"])
+                        raise _build_upstream_error(
+                            protocol="ollama",
+                            status_code=500,
+                            headers=resp.headers,
+                            body_text=raw,
+                            provider_name=str(provider.get("name") or ""),
+                            hint=hint,
+                        )
 
                     message = chunk.get("message") or {}
                     thinking_delta = message.get("thinking")
@@ -1815,11 +2142,15 @@ async def stream_turn(
     on_delta: DeltaCallback | None = None,
     on_reasoning: ReasoningCallback | None = None,
     on_tool_progress: ToolProgressCallback | None = None,
+    on_retry: RetryCallback | None = None,
     temperature: float = 0.4,
     tool_steps_delta: int = 0,
     transport: httpx.AsyncBaseTransport | None = None,
     skip_budget_check: bool = False,
     user_id: str | None = None,
+    max_retries: int = LLM_RETRY_MAX_RETRIES,
+    base_retry_delay: float = LLM_RETRY_BASE_DELAY,
+    max_retry_wait: float = LLM_RETRY_MAX_TOTAL_WAIT,
 ) -> LLMResponse:
     uid = _resolve_uid(user_id)
     with config.user_scope(uid):
@@ -1848,20 +2179,161 @@ async def stream_turn(
 
         model = provider["fast_model"] if tier == "fast" else provider["strong_model"]
         adapter = ADAPTERS[protocol]
-        adapter_kwargs: dict[str, Any] = {
-            "provider": provider,
-            "model": model,
-            "messages": messages,
-            "tools": tools,
-            "on_delta": on_delta,
-            "on_reasoning": on_reasoning,
-            "on_tool_progress": on_tool_progress,
-            "temperature": temperature,
-            "transport": transport,
-        }
-        if protocol == "ollama" and tier == "fast":
-            adapter_kwargs["think"] = False
-        response = await adapter.stream_turn(**adapter_kwargs)
+
+        retries_allowed = max(0, int(max_retries))
+        base_delay = max(0.5, float(base_retry_delay))
+        total_budget = max(0.0, float(max_retry_wait))
+        total_waited = 0.0
+        retries_performed = 0
+        response: LLMResponse | None = None
+
+        while True:
+            emitted_any_output = False
+
+            async def _tracked_on_delta(chunk: str) -> None:
+                nonlocal emitted_any_output
+                if chunk:
+                    emitted_any_output = True
+                if on_delta:
+                    await on_delta(chunk)
+
+            async def _tracked_on_reasoning(chunk: str) -> None:
+                nonlocal emitted_any_output
+                if chunk:
+                    emitted_any_output = True
+                if on_reasoning:
+                    await on_reasoning(chunk)
+
+            async def _tracked_on_tool_progress(tool_name: str, byte_count: int) -> None:
+                nonlocal emitted_any_output
+                emitted_any_output = True
+                if on_tool_progress:
+                    await on_tool_progress(tool_name, byte_count)
+
+            adapter_kwargs: dict[str, Any] = {
+                "provider": provider,
+                "model": model,
+                "messages": messages,
+                "tools": tools,
+                "on_delta": _tracked_on_delta,
+                "on_reasoning": _tracked_on_reasoning,
+                "on_tool_progress": _tracked_on_tool_progress,
+                "temperature": temperature,
+                "transport": transport,
+            }
+            if protocol == "ollama" and tier == "fast":
+                adapter_kwargs["think"] = False
+
+            try:
+                response = await adapter.stream_turn(**adapter_kwargs)
+                break
+            except LLMUpstreamError as exc:
+                can_retry = (
+                    exc.retryable
+                    and not emitted_any_output
+                    and retries_performed < retries_allowed
+                )
+                remaining_budget = total_budget - total_waited
+                if can_retry and remaining_budget >= 0.5:
+                    next_retry = retries_performed + 1
+                    if exc.retry_after is not None and exc.retry_after > 0:
+                        delay = min(max(exc.retry_after, 0.5), LLM_RETRY_MAX_SINGLE_DELAY)
+                    else:
+                        delay = min(base_delay * (2 ** (next_retry - 1)), LLM_RETRY_MAX_SINGLE_DELAY)
+                    delay = min(delay, remaining_budget)
+                    retries_performed = next_retry
+                    total_waited += delay
+                    logger.warning(
+                        "Upstream LLM error (protocol=%s, model=%s, status=%s, code=%s); retrying %d/%d in %.1fs: %s",
+                        protocol,
+                        model,
+                        exc.status_code,
+                        exc.error_code,
+                        retries_performed,
+                        retries_allowed,
+                        delay,
+                        exc.raw_body[:200],
+                    )
+                    if on_retry:
+                        wait_sec_label = max(1, int(round(delay)))
+                        status_msg = (
+                            f"模型繁忙，正在重试（第 {retries_performed}/{retries_allowed} 次，约 {wait_sec_label} 秒后）…"
+                            if exc.status_code == 429 or "rate_limit" in exc.error_code.lower()
+                            else f"模型服务繁忙，正在重试（第 {retries_performed}/{retries_allowed} 次，约 {wait_sec_label} 秒后）…"
+                        )
+                        await on_retry(retries_performed, retries_allowed, delay, status_msg)
+                    await _async_sleep(delay)
+                    continue
+
+                if retries_performed > 0:
+                    hint = ollama_reachability_hint(provider["base_url"]) if protocol == "ollama" else None
+                    final_msg = _format_upstream_error_message(
+                        status_code=exc.status_code,
+                        error_code=exc.error_code,
+                        error_message=exc.raw_body,
+                        retries_performed=retries_performed,
+                        hint=hint,
+                    )
+                    raise LLMUpstreamError(
+                        final_msg,
+                        status_code=exc.status_code,
+                        retryable=exc.retryable,
+                        retry_after=exc.retry_after,
+                        provider_name=exc.provider_name,
+                        protocol=exc.protocol,
+                        error_code=exc.error_code,
+                        raw_body=exc.raw_body,
+                        retries_performed=retries_performed,
+                    ) from exc
+                raise
+            except Exception as exc:
+                if not _is_transient_httpx_error(exc):
+                    raise
+                can_retry = (not emitted_any_output) and retries_performed < retries_allowed
+                remaining_budget = total_budget - total_waited
+                if can_retry and remaining_budget >= 0.5:
+                    next_retry = retries_performed + 1
+                    delay = min(base_delay * (2 ** (next_retry - 1)), LLM_RETRY_MAX_SINGLE_DELAY, remaining_budget)
+                    retries_performed = next_retry
+                    total_waited += delay
+                    logger.warning(
+                        "Transient LLM transport error (protocol=%s, model=%s); retrying %d/%d in %.1fs: %s",
+                        protocol,
+                        model,
+                        retries_performed,
+                        retries_allowed,
+                        delay,
+                        exc,
+                    )
+                    if on_retry:
+                        wait_sec_label = max(1, int(round(delay)))
+                        await on_retry(
+                            retries_performed,
+                            retries_allowed,
+                            delay,
+                            f"模型连接波动，正在重试（第 {retries_performed}/{retries_allowed} 次，约 {wait_sec_label} 秒后）…",
+                        )
+                    await _async_sleep(delay)
+                    continue
+
+                hint = ollama_reachability_hint(provider["base_url"]) if protocol == "ollama" else None
+                final_msg = _format_upstream_error_message(
+                    status_code=None,
+                    retries_performed=retries_performed,
+                    hint=hint,
+                    is_network_error=True,
+                )
+                raise LLMUpstreamError(
+                    final_msg,
+                    status_code=None,
+                    retryable=True,
+                    provider_name=str(provider.get("name") or ""),
+                    protocol=protocol,
+                    raw_body=str(exc)[:400],
+                    retries_performed=retries_performed,
+                ) from exc
+
+        assert response is not None
         record_token_usage(
             provider["id"],
             response.input_tokens,
@@ -1896,6 +2368,8 @@ async def test_provider_connection(
             temperature=0.0,
             transport=transport,
             skip_budget_check=True,
+            max_retries=1,
+            max_retry_wait=6.0,
         )
         latency_ms = int((time.perf_counter() - t0) * 1000)
         return {
@@ -1914,5 +2388,5 @@ async def test_provider_connection(
             "model": provider.get("fast_model", ""),
             "reply_preview": "",
             "hint": hint,
-            "error_detail": str(exc),
+            "error_detail": format_friendly_llm_error(exc),
         }

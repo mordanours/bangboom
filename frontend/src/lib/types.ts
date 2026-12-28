@@ -131,6 +131,7 @@ export interface MessageAttachment {
   status?: string;
   action_type?: string;
   supports_task_grant?: boolean;
+  grant_scope?: ApprovalGrantScope | null;
   synced_messages?: number;
   synced_artifacts?: number;
   synced_reminders?: number;

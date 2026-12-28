@@ -91,8 +91,48 @@ export function getApprovalCardMeta(att: MessageAttachment): { title: string; de
       return { title: "在电脑上运行命令", detail: reason || att.title || "" };
     case "use_vault_credential":
       return { title: att.title ? `使用凭据「${att.title}」` : "使用凭据", detail: reason };
+    case "connector_call":
+      return { title: att.title ? `连接器写操作「${att.title}」` : "云端连接器写操作", detail: reason };
+    case "pc_browser_act":
+      return { title: att.title ? `隔离浏览器操作「${att.title}」` : "本机隔离浏览器敏感操作", detail: reason };
     default:
-      return { title: att.title || "高风险操作", detail: reason };
+      return { title: att.title || APPROVAL_ACTION_LABEL[actionType] || "高风险操作", detail: reason };
+  }
+}
+
+export function getApprovalItemMeta(apr: ApprovalItem): { title: string; detail: string } {
+  const payload = apr.payload || {};
+  const reason =
+    typeof payload.reason === "string" && payload.reason.trim()
+      ? payload.reason.trim()
+      : apr.risk_reason || "";
+  switch (apr.action_type) {
+    case "delete_artifact": {
+      const docTitle = typeof payload.title === "string" ? payload.title.trim() : "";
+      return { title: docTitle ? `删除文档「${docTitle}」` : "删除文档", detail: reason };
+    }
+    case "run_cloud_sandbox":
+      return { title: "在云端沙箱运行代码", detail: reason };
+    case "pc_run_command":
+      return { title: "在电脑上运行命令", detail: reason };
+    case "use_vault_credential": {
+      const label = typeof payload.label === "string" ? payload.label.trim() : "";
+      const purpose = typeof payload.purpose === "string" ? payload.purpose.trim() : reason;
+      return { title: label ? `使用凭据「${label}」` : "使用凭据", detail: purpose };
+    }
+    case "connector_call": {
+      const label = typeof payload.label === "string" ? payload.label.trim() : "";
+      const action = typeof payload.action === "string" ? payload.action.trim() : "";
+      const suffix = [label, action].filter(Boolean).join(" · ");
+      return { title: suffix ? `连接器写操作「${suffix}」` : "云端连接器写操作", detail: reason };
+    }
+    case "pc_browser_act":
+      return { title: "本机隔离浏览器敏感操作", detail: reason };
+    default:
+      return {
+        title: APPROVAL_ACTION_LABEL[apr.action_type] || "高风险操作",
+        detail: reason,
+      };
   }
 }
 
@@ -192,6 +232,20 @@ export function formatApprovalPayload(apr: ApprovalItem) {
     );
   }
 
+  if (apr.action_type === "pc_run_command") {
+    const command = typeof payload.command === "string" ? payload.command.trim() : "";
+    const cwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
+    if (!command) return null;
+    return (
+      <div className="rounded-[8px] bg-oat border border-line px-3 py-2 space-y-1 text-[12px]">
+        {cwd && <div className="num text-[11px] text-subtle break-all">目录：{cwd}</div>}
+        <pre className="m-0 num text-[11.5px] leading-[1.45] text-muted max-h-[100px] overflow-auto whitespace-pre-wrap break-all">
+          {truncatePreview(command, 400)}
+        </pre>
+      </div>
+    );
+  }
+
   return null;
 }
 
@@ -274,6 +328,7 @@ interface ApprovalActionCardProps {
   createdAt?: string;
   approval?: ApprovalItem | null;
   statusHint?: string;
+  grantScopeHint?: ApprovalGrantScope | null;
   supportsTaskGrantFlag?: boolean;
   variant?: "chat" | "detail" | "task";
   busyAction?: ApprovalBusyAction;
@@ -307,6 +362,7 @@ export function ApprovalActionCard({
   createdAt,
   approval,
   statusHint,
+  grantScopeHint,
   supportsTaskGrantFlag,
   variant = "chat",
   busyAction,
@@ -325,11 +381,19 @@ export function ApprovalActionCard({
   const actionLabel =
     APPROVAL_ACTION_LABEL[effectiveActionType] || effectiveActionType || "高风险操作";
 
+  const resolvedScope =
+    localOutcome?.grantScope ||
+    (approval?.payload?.grant_scope === "once" || approval?.payload?.grant_scope === "task"
+      ? approval.payload.grant_scope
+      : null) ||
+    grantScopeHint ||
+    null;
+
   const grantNote =
     finalStatus === "approved" && canTaskGrant
-      ? localOutcome?.grantScope === "once" || approval?.payload?.grant_scope === "once"
+      ? resolvedScope === "once"
         ? "仅本次"
-        : localOutcome?.grantScope === "task" || approval?.payload?.grant_scope === "task"
+        : resolvedScope === "task"
           ? "本任务同类自动放行"
           : ""
       : "";
@@ -416,6 +480,7 @@ export function ApprovalActionCard({
           </div>
           {actionButtons}
         </div>
+        {approval && formatApprovalPayload(approval)}
         {canTaskGrant && (
           <div className="text-[11.5px] text-subtle pl-7">
             点「允许」将在本任务内自动放行后续同类沙箱执行；选「仅本次」仅批准这一次。

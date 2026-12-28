@@ -1361,7 +1361,8 @@ async def compact_working_loop_messages(
 
 def is_context_length_error(exc: BaseException) -> bool:
     """Detect upstream context window / max-prompt-tokens overflow errors."""
-    msg = str(exc or "").lower()
+    raw_body = str(getattr(exc, "raw_body", "") or "")
+    msg = f"{exc or ''} {raw_body}".lower().strip()
     if not msg:
         return False
     return any(pat in msg for pat in _CONTEXT_ERROR_PATTERNS)

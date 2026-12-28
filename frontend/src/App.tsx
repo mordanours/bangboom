@@ -263,6 +263,11 @@ export default function App() {
     return () => document.removeEventListener("visibilitychange", onVisChange);
   }, []);
 
+  const hasActiveWork =
+    activityBadge.pending_approvals > 0 ||
+    activityBadge.running_tasks > 0 ||
+    activityBadge.waiting_approval_tasks > 0;
+
   useEffect(() => {
     if (!authed || !pageVisible) return;
     let cancelled = false;
@@ -302,7 +307,9 @@ export default function App() {
       };
     }
 
-    // Outside activity page: poll lightweight /api/activity/badge (+ /api/progress) every 15s (paused when hidden).
+    // Outside activity page: poll faster (4s) when approvals/tasks are active, else 15s lightweight badge poll.
+    const pollIntervalMs = hasActiveWork ? 4000 : 15000;
+
     const pollBadge = async () => {
       if (inFlight || cancelled) return;
       inFlight = true;
@@ -314,16 +321,20 @@ export default function App() {
           badge.pending_approvals !== prev.pending_approvals ||
           badge.running_tasks !== prev.running_tasks ||
           badge.waiting_approval_tasks !== prev.waiting_approval_tasks;
+        const approvalOrTaskResolved =
+          badge.pending_approvals < prev.pending_approvals ||
+          badge.running_tasks < prev.running_tasks ||
+          badge.waiting_approval_tasks < prev.waiting_approval_tasks;
         setActivityBadge(badge);
         lastBadgeRef.current = badge;
         setProgress(progRes);
-        if (changed) {
+        if (changed || hasActiveWork) {
           const actRes = await api.getActivity();
           if (!cancelled) syncActivity(actRes);
-          if (!cancelled && prev.running_tasks > 0 && badge.running_tasks < prev.running_tasks) {
-            void refreshMessages(activeSpaceId);
-            void refreshSpaceDetail(activeSpaceId);
-          }
+        }
+        if (!cancelled && approvalOrTaskResolved) {
+          void refreshMessages(activeSpaceId);
+          void refreshSpaceDetail(activeSpaceId);
         }
       } catch (err) {
         if (!cancelled) handlePollError(err);
@@ -332,12 +343,22 @@ export default function App() {
       }
     };
     void pollBadge();
-    const timer = window.setInterval(() => void pollBadge(), 15000);
+    const timer = window.setInterval(() => void pollBadge(), pollIntervalMs);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [authed, pageVisible, view, activeSpaceId, clearTenantState, syncActivity, refreshMessages, refreshSpaceDetail]);
+  }, [
+    authed,
+    pageVisible,
+    view,
+    activeSpaceId,
+    hasActiveWork,
+    clearTenantState,
+    syncActivity,
+    refreshMessages,
+    refreshSpaceDetail,
+  ]);
 
   const handleEnterSpace = (spaceId: string) => {
     setActiveSpaceId(spaceId);
@@ -464,11 +485,9 @@ export default function App() {
           return next;
         });
 
-        void Promise.all([
-          refreshGlobal(),
-          refreshMessages(activeSpaceId),
-          refreshSpaceDetail(activeSpaceId),
-        ]);
+        // Ensure the approval execution system_card is loaded before the chat attaches to resumedTaskId.
+        await Promise.resolve(refreshMessages(activeSpaceId)).catch(() => {});
+        void Promise.all([refreshGlobal(), refreshSpaceDetail(activeSpaceId)]);
         return {
           status: resolvedStatus,
           grantScope: resolvedGrantScope,

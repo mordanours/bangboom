@@ -812,6 +812,21 @@ async def _create_l2_approval(
             user_id=uid,
         )
         if dup_id:
+            dup_card = {
+                "card_type": "approval_created",
+                "approval_id": dup_id,
+                "action_type": action_type,
+                "status": "pending",
+                "supports_task_grant": action_type in TASK_GRANTABLE_ACTION_TYPES,
+                "space_id": space_id,
+                **card_extra,
+            }
+            if not any(
+                isinstance(a, dict) and a.get("approval_id") == dup_id
+                for a in ctx.attachments
+            ):
+                ctx.attachments.append(dup_card)
+            ctx.events.append(("approval_created", dup_card))
             return {
                 "ok": True,
                 "intercepted_by_sentinel": True,
@@ -850,6 +865,8 @@ async def _create_l2_approval(
         "action_type": action_type,
         "status": "pending",
         "supports_task_grant": action_type in TASK_GRANTABLE_ACTION_TYPES,
+        "space_id": space_id,
+        "created_at": now,
         **card_extra,
     }
     ctx.attachments.append(card)

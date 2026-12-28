@@ -21,6 +21,7 @@ from app.services.llm_router import (
     load_provider,
 )
 from app.services.security import require_auth
+from app.services.tools import TASK_GRANTABLE_ACTION_TYPES
 
 router = APIRouter(prefix="/api", tags=["chat"], dependencies=[Depends(require_auth)])
 
@@ -38,6 +39,49 @@ def _serialize_message(row: dict) -> dict:
         "output_tokens": int(row.get("output_tokens") or 0),
         "created_at": row["created_at"],
     }
+
+
+def _enrich_approval_attachments(conn, uid: str, messages: list[dict]) -> None:
+    """Sync approval_created attachments with live status and grant_scope from approvals table."""
+    approval_ids: set[str] = set()
+    for msg in messages:
+        for att in msg.get("attachments") or []:
+            if isinstance(att, dict) and att.get("card_type") == "approval_created" and att.get("approval_id"):
+                approval_ids.add(str(att["approval_id"]))
+    if not approval_ids:
+        return
+    id_list = sorted(approval_ids)
+    placeholders = ",".join("?" for _ in id_list)
+    rows = conn.execute(
+        f"SELECT id, action_type, status, payload_json FROM approvals WHERE user_id = ? AND id IN ({placeholders})",
+        (uid, *id_list),
+    ).fetchall()
+    live_map: dict[str, dict] = {}
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        live_map[str(row["id"])] = {
+            "status": str(row["status"] or ""),
+            "action_type": str(row["action_type"] or ""),
+            "supports_task_grant": str(row["action_type"] or "") in TASK_GRANTABLE_ACTION_TYPES,
+            "grant_scope": payload.get("grant_scope") if isinstance(payload, dict) else None,
+        }
+    for msg in messages:
+        for att in msg.get("attachments") or []:
+            if not (isinstance(att, dict) and att.get("card_type") == "approval_created" and att.get("approval_id")):
+                continue
+            live = live_map.get(str(att["approval_id"]))
+            if not live:
+                continue
+            if live["status"]:
+                att["status"] = live["status"]
+            if live["action_type"] and not att.get("action_type"):
+                att["action_type"] = live["action_type"]
+            att["supports_task_grant"] = live["supports_task_grant"]
+            if live["grant_scope"]:
+                att["grant_scope"] = live["grant_scope"]
 
 
 @router.get("/messages")
@@ -74,7 +118,9 @@ async def list_messages(
                 """,
                 (uid, space_id, limit),
             ).fetchall()
-    return {"messages": [_serialize_message(dict(r)) for r in reversed(rows)]}
+        messages = [_serialize_message(dict(r)) for r in reversed(rows)]
+        _enrich_approval_attachments(conn, uid, messages)
+    return {"messages": messages}
 
 
 @router.post("/chat/send")

@@ -22,7 +22,12 @@ from app.services.context_builder import (
     maybe_compress_history,
     prune_messages_for_budget,
 )
-from app.services.llm_router import estimate_messages_tokens, load_provider, stream_turn
+from app.services.llm_router import (
+    estimate_messages_tokens,
+    format_friendly_llm_error,
+    load_provider,
+    stream_turn,
+)
 from app.services.progress_store import build_snapshot as build_progress_snapshot
 from app.services.sft_logger import record_sft_trajectory
 from app.services.space_app_store import get_space_app, save_space_app
@@ -854,6 +859,18 @@ async def _run_agent_task_scoped(
                     {"step": step_idx, "tool": tool_name, "bytes": byte_count},
                 )
 
+            async def _on_retry(attempt: int, max_attempts: int, delay: float, reason: str) -> None:
+                bus.publish(
+                    "retry",
+                    {
+                        "step": step_idx,
+                        "attempt": attempt,
+                        "max_attempts": max_attempts,
+                        "delay_sec": round(delay, 2),
+                        "message": reason,
+                    },
+                )
+
             try:
                 resp = await stream_turn(
                     messages=messages,
@@ -863,6 +880,7 @@ async def _run_agent_task_scoped(
                     on_delta=_on_delta,
                     on_reasoning=_on_reasoning,
                     on_tool_progress=_on_tool_progress,
+                    on_retry=_on_retry,
                     tool_steps_delta=1 if step_idx > 1 else 0,
                     transport=transport,
                 )
@@ -911,6 +929,7 @@ async def _run_agent_task_scoped(
                     on_delta=_on_delta,
                     on_reasoning=_on_reasoning,
                     on_tool_progress=_on_tool_progress,
+                    on_retry=_on_retry,
                     tool_steps_delta=1 if step_idx > 1 else 0,
                     transport=transport,
                 )
@@ -1037,6 +1056,17 @@ async def _run_agent_task_scoped(
             async def _on_wrap_reasoning(chunk: str) -> None:
                 bus.publish("reasoning", {"text": chunk})
 
+            async def _on_wrap_retry(attempt: int, max_attempts: int, delay: float, reason: str) -> None:
+                bus.publish(
+                    "retry",
+                    {
+                        "attempt": attempt,
+                        "max_attempts": max_attempts,
+                        "delay_sec": round(delay, 2),
+                        "message": reason,
+                    },
+                )
+
             try:
                 if final_text_parts:
                     bus.publish("delta", {"text": "\n\n"})
@@ -1047,6 +1077,7 @@ async def _run_agent_task_scoped(
                     provider_id=provider_id,
                     on_delta=_on_wrap_delta,
                     on_reasoning=_on_wrap_reasoning,
+                    on_retry=_on_wrap_retry,
                     tool_steps_delta=1,
                     transport=transport,
                 )
@@ -1123,6 +1154,17 @@ async def _run_agent_task_scoped(
                         async def _on_repair_reasoning(chunk: str) -> None:
                             bus.publish("reasoning", {"text": chunk})
 
+                        async def _on_repair_retry(attempt: int, max_attempts: int, delay: float, reason: str) -> None:
+                            bus.publish(
+                                "retry",
+                                {
+                                    "attempt": attempt,
+                                    "max_attempts": max_attempts,
+                                    "delay_sec": round(delay, 2),
+                                    "message": reason,
+                                },
+                            )
+
                         repair_resp = await stream_turn(
                             messages=repair_messages,
                             tools=None,
@@ -1130,6 +1172,7 @@ async def _run_agent_task_scoped(
                             provider_id=provider_id,
                             on_delta=_on_repair_delta,
                             on_reasoning=_on_repair_reasoning,
+                            on_retry=_on_repair_retry,
                             tool_steps_delta=1,
                             transport=transport,
                         )
@@ -1340,7 +1383,7 @@ async def _run_agent_task_scoped(
     except Exception as exc:
         logger.exception("Agent task %s failed: %s", task_id, exc)
         now = config.now_cst_iso()
-        err_text = str(exc)[:600]
+        err_text = format_friendly_llm_error(exc)[:600]
         if messages:
             record_sft_trajectory(
                 task_id=task_id,
@@ -1355,7 +1398,29 @@ async def _run_agent_task_scoped(
                 error_text=err_text,
                 user_id=effective_uid,
             )
+        approval_cards = [
+            att
+            for att in ctx.attachments
+            if isinstance(att, dict) and att.get("card_type") == "approval_created" and att.get("approval_id")
+        ]
         with get_conn() as conn:
+            if approval_cards:
+                conn.execute(
+                    """
+                    INSERT INTO messages
+                    (id, user_id, space_id, task_id, role, content, attachments_json, created_at)
+                    VALUES (?, ?, ?, ?, 'system_card', ?, ?, ?)
+                    """,
+                    (
+                        new_id("msg"),
+                        effective_uid,
+                        space_id,
+                        task_id,
+                        "已提交待审批操作，请直接点击下方卡片处理。",
+                        json.dumps(approval_cards, ensure_ascii=False),
+                        now,
+                    ),
+                )
             conn.execute(
                 """
                 UPDATE tasks
