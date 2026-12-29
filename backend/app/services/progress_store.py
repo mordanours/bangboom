@@ -222,7 +222,15 @@ def build_snapshot(user_id: str | None = None) -> dict[str, Any]:
         td = dict(tr)
         try:
             raw_steps = json.loads(td.get("steps_json") or "[]")
-            steps = raw_steps if isinstance(raw_steps, list) else []
+            steps = [
+                {
+                    k: s[k]
+                    for k in ("step", "tool", "status", "summary", "ts")
+                    if k in s
+                }
+                for s in raw_steps
+                if isinstance(s, dict)
+            ] if isinstance(raw_steps, list) else []
         except json.JSONDecodeError:
             steps = []
         raw_title = str(td["title"] or "").strip()

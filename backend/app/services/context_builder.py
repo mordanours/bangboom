@@ -991,7 +991,15 @@ def compact_tool_result_payload(
             return
         d.pop("mounted_files", None)
         for k, v in list(d.items()):
-            if k in {"screenshot", "saved_artifacts", "truncation_hint", "exploration_budget_warning"}:
+            if k in {
+                "screenshot",
+                "saved_artifacts",
+                "truncation_hint",
+                "exploration_budget_warning",
+                "post_write_warning",
+                "post_write_check",
+                "action_required",
+            }:
                 continue
             if isinstance(v, str) and (k in _LARGE_TEXT_FIELDS or len(v) > char_limit):
                 if len(v) > char_limit:
@@ -1045,6 +1053,9 @@ def compact_tool_result_payload(
         "hint",
         "truncation_hint",
         "exploration_budget_warning",
+        "post_write_warning",
+        "post_write_check",
+        "action_required",
         "consecutive_readonly_calls",
         "stdout_truncated",
         "saved_artifacts",

@@ -42,7 +42,7 @@ import {
 import { RichMessageContent, SystemCardContent } from "./CollapsibleOutputBlock";
 
 const SSE_RETRY_DELAYS_MS = [1000, 2000, 3500, 5000, 8000, 10000];
-const SSE_STALL_RECONNECT_MS = 35_000;
+const SSE_STALL_RECONNECT_MS = 40_000;
 const SSE_RESUME_STALE_MS = 3_000;
 
 interface Props {
@@ -102,6 +102,8 @@ const TOOL_LABELS: Record<string, string> = {
   promote_to_space: "派生空间",
   delete_artifact: "删除文档",
   save_space_app: "保存空间应用",
+  patch_space_app: "修补空间应用",
+  inject_artifact_into_space_app: "注入文档到应用",
   read_space_app: "读取空间应用",
   run_cloud_sandbox: "云端沙箱",
   list_vault_credentials: "查看凭据",
@@ -302,8 +304,8 @@ export function ChatWorkspace({
     };
   }, []);
 
-  // Watchdog: server sends SSE heartbeat every 20s. If silent >35s (e.g. half-open TCP on iOS Safari),
-  // abort the hung fetch so attachTaskStream immediately auto-reconnects.
+  // Watchdog: server sends SSE heartbeat/ping every 15s (including during upstream 429 retries).
+  // If silent >40s (e.g. half-open TCP on iOS Safari), abort the hung fetch so attachTaskStream auto-reconnects.
   useEffect(() => {
     if (!sending) {
       setStreamStalled(false);
@@ -610,7 +612,19 @@ export function ChatWorkspace({
               setStreamStalled(false);
               setStreamReconnecting(null);
 
-              if (event === "delta") {
+              if (event === "ping") {
+                if (data.status === "retrying" && data.retry && typeof data.retry === "object") {
+                  const r = data.retry as Record<string, unknown>;
+                  setRetryStatus((prev) =>
+                    prev || {
+                      attempt: Number(r.attempt || 1),
+                      maxAttempts: Number(r.max_attempts || 5),
+                      delaySec: Number(r.delay_sec || 0),
+                      message: String(r.message || "模型繁忙，正在重试…"),
+                    }
+                  );
+                }
+              } else if (event === "delta") {
                 setRetryStatus(null);
                 attemptText += String(data.text || "");
                 if (attemptText.length >= highWaterTextLen) {
@@ -731,6 +745,20 @@ export function ChatWorkspace({
                 receivedTerminal = true;
                 completedTaskIdsRef.current.add(taskId);
                 onActiveTaskChangeRef.current?.(null);
+                const errMsg = data.assistant_message as unknown as ChatMessage | undefined;
+                if (errMsg && errMsg.id) {
+                  const finished = streamStepsRef.current;
+                  if (finished.length > 0) {
+                    setTurnSteps((prev) => ({ ...prev, [errMsg.id]: finished }));
+                  }
+                  onMessagesChange((prev) =>
+                    prev.some((m) => m.id === errMsg.id) ? prev : [...prev, errMsg]
+                  );
+                  setStreamText("");
+                  setStreamReasoning("");
+                  streamStepsRef.current = [];
+                  setStreamSteps([]);
+                }
                 setRetryStatus(null);
                 setContinuingStatus(null);
                 setStreamReconnecting(null);
@@ -814,7 +842,9 @@ export function ChatWorkspace({
           setContinuingStatus(null);
           setStreamReconnecting(null);
           setStreamDisconnected(true);
-          setStreamError("流式连接已断开，返回页面将自动重连，也可点击刷新同步最新回复。");
+          setStreamError(
+            "连接中断，自动重连已暂停（任务仍在后台正常运行，不受影响）。切回页面将自动重连，也可点击重新连接或刷新同步。"
+          );
           setToolStreamProgress(null);
           setSending(false);
           sendingRef.current = false;
@@ -948,6 +978,17 @@ export function ChatWorkspace({
       sendingRef.current = false;
       setStreamStalled(false);
     }
+  };
+
+  const reconnectAfterDisconnect = () => {
+    const targetTaskId = lastDisconnectedTaskIdRef.current;
+    if (!targetTaskId || sendingRef.current) {
+      void syncAfterDisconnect();
+      return;
+    }
+    completedTaskIdsRef.current.delete(targetTaskId);
+    lastDisconnectedTaskIdRef.current = null;
+    void attachTaskStream(targetTaskId);
   };
 
   const syncAfterDisconnect = async () => {
@@ -1181,7 +1222,7 @@ export function ChatWorkspace({
 
   const runningStep = streamSteps.find((s) => s.status === "running");
   const streamStatus = streamReconnecting
-    ? `连接中断，正在自动重连（${streamReconnecting.attempt}/${streamReconnecting.maxAttempts}）…`
+    ? `连接中断，自动重连中（${streamReconnecting.attempt}/${streamReconnecting.maxAttempts}）· 任务后台运行不受影响`
     : retryStatus
     ? retryStatus.message || "模型繁忙，正在重试…"
     : continuingStatus
@@ -1579,7 +1620,7 @@ export function ChatWorkspace({
                     className="flex flex-wrap items-center gap-2 text-[12.5px] text-warn anim-fade"
                   >
                     <span className="dot is-warn-live" />
-                    <span>连接长时间未收到响应，正在尝试自动重连…</span>
+                    <span>连接中断，正在自动重连… 任务仍在后台运行，不受影响</span>
                     <button
                       type="button"
                       disabled={syncingStream}
@@ -1607,23 +1648,37 @@ export function ChatWorkspace({
 
             {streamError && (
               <div
-                role="alert"
-                className="mt-4 flex flex-wrap items-center gap-2 text-[13px] text-muted"
+                role={streamDisconnected ? "status" : "alert"}
+                className={`mt-4 flex flex-wrap items-center gap-2 text-[13px] ${
+                  streamDisconnected ? "text-warn" : "text-muted"
+                }`}
               >
-                <span className="dot is-danger" />
-                <span className="min-w-0 break-words">{streamError}</span>
+                <span className={`dot ${streamDisconnected ? "is-warn" : "is-danger"}`} />
+                <span className="min-w-0 break-words">
+                  {streamDisconnected ? streamError : `任务失败：${streamError}`}
+                </span>
                 {streamDisconnected && (
-                  <button
-                    type="button"
-                    disabled={syncingStream}
-                    onClick={() => void syncAfterDisconnect()}
-                    className="btn-small !h-6 !px-2.5 !text-[12px]"
-                  >
-                    <RefreshCw
-                      className={`w-3 h-3 ${syncingStream ? "animate-spin" : ""}`}
-                    />
-                    <span>刷新同步</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={reconnectAfterDisconnect}
+                      className="btn-small !h-6 !px-2.5 !text-[12px]"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>重新连接</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={syncingStream}
+                      onClick={() => void syncAfterDisconnect()}
+                      className="btn-ghost !h-6 !px-2 !text-[12px]"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${syncingStream ? "animate-spin" : ""}`}
+                      />
+                      <span>刷新同步</span>
+                    </button>
+                  </>
                 )}
               </div>
             )}

@@ -298,6 +298,10 @@ def _extract_standalone_html_block(text: str) -> str | None:
 
 _BUS_FINISHED_TTL_SEC = 1800.0
 _BUS_PRUNE_THRESHOLD = 100
+SSE_HEARTBEAT_INTERVAL_SEC = 15.0
+SSE_REPLAY_TOOL_MAX_TOKENS = 220
+SSE_REPLAY_FIELD_MAX_CHARS = 600
+SSE_REPLAY_EVENT_MAX_CHARS = 1800
 
 
 @dataclass
@@ -307,9 +311,14 @@ class TaskStreamBus:
     subscribers: list[asyncio.Event] = field(default_factory=list)
     finished: bool = False
     finished_at: float | None = None
+    active_retry: dict[str, Any] | None = None
 
     def publish(self, event: str, data: dict[str, Any]) -> None:
         self.history.append((event, data))
+        if event == "retry":
+            self.active_retry = dict(data) if isinstance(data, dict) else {"message": str(data)}
+        elif event in {"delta", "reasoning", "tool_start", "tool_end", "continuing", "done", "error"}:
+            self.active_retry = None
         if event in {"done", "error"}:
             self.finished = True
             self.finished_at = time.monotonic()
@@ -328,6 +337,7 @@ DUPLICATE_TOOL_CALL_THRESHOLD = 3
 POLLING_DUPLICATE_TOOL_CALL_THRESHOLD = 6
 LARGE_TOOL_RESULT_DEDUP_CHARS = 20_000
 MAX_COMPLETION_GATE_RETRIES = 1
+MAX_COMPLETION_GATE_TOTAL_RETRIES = 2
 READ_ONLY_EXPLORATION_SOFT_LIMIT = 10
 READ_ONLY_EXPLORATION_HARD_LIMIT = 16
 COMPLETION_GATE_RETRY_PROMPT = (
@@ -337,6 +347,25 @@ COMPLETION_GATE_RETRY_PROMPT = (
     f"注意只读探索预算（连续只读达 {READ_ONLY_EXPLORATION_SOFT_LIMIT} 次提醒、达 {READ_ONLY_EXPLORATION_HARD_LIMIT} 次拦截），"
     "请尽快写入落盘或汇报明确卡点。"
 )
+
+
+def _build_last_write_failed_retry_prompt(tool_name: str, error_text: str) -> str:
+    err_detail = (error_text or "写入返回错误").strip()[:240]
+    return (
+        f"最后一次写入类工具 `{tool_name}` 执行失败（原因：{err_detail}），且之后尚未有成功的写入修复，"
+        "当前不能标记为完成！请立即定位原因并修复失败的写入"
+        "（大文件先用 read_space_app(search=...) 或 offset/limit 确认精确原文后再调用 patch_space_app，"
+        "大文档/题库数据优先用 inject_artifact_into_space_app 服务端直注）；"
+        "修复成功后再给出清晰的完成总结，不要以进度叙述收尾，也不要在写入未修复前声称已完成。"
+    )
+
+
+def _build_incomplete_narrative_after_write_retry_prompt() -> str:
+    return (
+        "虽然此前已有落盘操作，但你的回复仍以未完成的进度叙述收尾（如“接下来/准备/先定位…”），"
+        "当前不能直接判定任务完成。如仍有未完成的修补或验证步骤，请立即执行完毕；"
+        "如全部落盘均已就绪，请直接输出清晰、完整的最终完成总结（或明确说明卡点原因），不要以进度汇报收尾。"
+    )
 _POLLING_TOOL_NAMES = frozenset(
     {
         "pc_companion_status",
@@ -951,8 +980,177 @@ def can_access_task(task_id: str, user_id: str) -> bool:
     return bool(row and row["user_id"] == uid)
 
 
+def _compact_json_value_for_stream(
+    value: Any,
+    *,
+    tool_name: str | None = None,
+    max_tokens: int = SSE_REPLAY_TOOL_MAX_TOKENS,
+    max_chars: int = SSE_REPLAY_FIELD_MAX_CHARS,
+) -> Any:
+    """Compact a large dict/list/string payload using compact_tool_result_payload conventions."""
+    try:
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        serialized = str(value)
+    if len(serialized) <= max_chars:
+        return value
+    compacted_str = compact_tool_result_payload(
+        value,
+        max_tokens=max_tokens,
+        tool_name=tool_name,
+    )
+    try:
+        parsed = json.loads(compacted_str)
+        if isinstance(parsed, dict):
+            parsed.setdefault("_compacted_for_replay", True)
+            parsed.setdefault("orig_chars", len(serialized))
+        return parsed
+    except (json.JSONDecodeError, TypeError):
+        return compacted_str
+
+
+def _slim_step_dict(step: dict[str, Any], *, max_tokens: int = SSE_REPLAY_TOOL_MAX_TOKENS) -> dict[str, Any]:
+    """Keep step UI metadata intact while compacting oversized args/result/output payloads."""
+    if not isinstance(step, dict):
+        return {}
+    tool_name = str(step.get("tool") or "") or None
+    out: dict[str, Any] = {}
+    for k, v in step.items():
+        if k in {"step", "tool", "status", "summary", "ts"}:
+            out[k] = v
+        elif k in {"args", "result", "output", "data", "payload", "html", "content", "stdout", "stderr"}:
+            out[k] = _compact_json_value_for_stream(
+                v,
+                tool_name=tool_name,
+                max_tokens=max_tokens,
+                max_chars=SSE_REPLAY_FIELD_MAX_CHARS,
+            )
+        else:
+            out[k] = _compact_json_value_for_stream(
+                v,
+                tool_name=tool_name,
+                max_tokens=max_tokens,
+                max_chars=SSE_REPLAY_FIELD_MAX_CHARS,
+            )
+    try:
+        total_len = len(json.dumps(out, ensure_ascii=False, default=str))
+    except Exception:
+        total_len = 0
+    if total_len > SSE_REPLAY_EVENT_MAX_CHARS:
+        compact_str = compact_tool_result_payload(out, max_tokens=max_tokens, tool_name=tool_name)
+        try:
+            compact_obj = json.loads(compact_str)
+            if isinstance(compact_obj, dict):
+                for keep in ("step", "tool", "status", "summary", "ts"):
+                    if keep in step:
+                        compact_obj[keep] = step[keep]
+                compact_obj["_compacted_for_replay"] = True
+                return compact_obj
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return out
+
+
+def _slim_progress_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Ensure runtime task steps inside a progress_updated snapshot carry compact step summaries."""
+    if not isinstance(snapshot, dict):
+        return {}
+    out = dict(snapshot)
+    rt = snapshot.get("runtime_tasks")
+    if isinstance(rt, list):
+        slim_rt: list[dict[str, Any]] = []
+        for item in rt:
+            if not isinstance(item, dict):
+                continue
+            item_copy = dict(item)
+            raw_steps = item.get("steps")
+            if isinstance(raw_steps, list):
+                item_copy["steps"] = [
+                    {
+                        k: s[k]
+                        for k in ("step", "tool", "status", "summary", "ts")
+                        if isinstance(s, dict) and k in s
+                    }
+                    for s in raw_steps
+                ]
+            slim_rt.append(item_copy)
+        out["runtime_tasks"] = slim_rt
+    return out
+
+
+def _slim_event_for_replay(event: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Slim an SSE event payload for reconnect replay while preserving all UI semantics."""
+    if not isinstance(payload, dict):
+        return {}
+    if event in {"tool_start", "tool_end"}:
+        return _slim_step_dict(payload)
+    if event == "progress_updated":
+        return _slim_progress_snapshot(payload)
+    if event == "done" and isinstance(payload.get("steps"), list):
+        out = dict(payload)
+        out["steps"] = [
+            _slim_step_dict(s) if isinstance(s, dict) else s
+            for s in payload["steps"]
+        ]
+        return out
+    return payload
+
+
+def _build_replay_events(history: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
+    """Build a slimmed replay sequence from bus.history without dropping delta/reasoning/approvals."""
+    if not history:
+        return []
+
+    completed_steps: set[Any] = set()
+    last_progress_idx = -1
+    last_tool_progress_idx = -1
+    last_after_tool_progress_idx = -1
+
+    for idx, (ev, payload) in enumerate(history):
+        if ev == "tool_end" and isinstance(payload, dict) and "step" in payload:
+            completed_steps.add(payload["step"])
+            last_after_tool_progress_idx = idx
+        elif ev == "progress_updated":
+            last_progress_idx = idx
+        elif ev == "tool_progress":
+            last_tool_progress_idx = idx
+        elif ev in {"delta", "done", "error"}:
+            last_after_tool_progress_idx = idx
+
+    keep_tool_progress_idx = (
+        last_tool_progress_idx if last_tool_progress_idx > last_after_tool_progress_idx else -1
+    )
+
+    out: list[tuple[str, dict[str, Any]]] = []
+    for idx, (ev, payload) in enumerate(history):
+        if ev == "progress_updated" and idx != last_progress_idx:
+            continue
+        if ev == "tool_progress" and idx != keep_tool_progress_idx:
+            continue
+        if (
+            ev == "tool_start"
+            and isinstance(payload, dict)
+            and "step" in payload
+            and payload["step"] in completed_steps
+        ):
+            continue
+        out.append((ev, _slim_event_for_replay(ev, payload)))
+    return out
+
+
 def format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _format_heartbeat_sse(bus: TaskStreamBus | None = None) -> str:
+    active_retry = bus.active_retry if bus is not None else None
+    ping_payload: dict[str, Any] = {
+        "ts": config.now_cst_iso(),
+        "status": "retrying" if active_retry else "alive",
+    }
+    if active_retry:
+        ping_payload["retry"] = dict(active_retry)
+    return ": heartbeat\n" + format_sse("ping", ping_payload)
 
 
 async def subscribe_task_sse(task_id: str, user_id: str | None = None) -> AsyncIterator[str]:
@@ -982,7 +1180,7 @@ async def subscribe_task_sse(task_id: str, user_id: str | None = None) -> AsyncI
             ).fetchone()
         steps = json.loads(task.get("steps_json") or "[]")
         for s in steps:
-            yield format_sse("tool_end", s)
+            yield format_sse("tool_end", _slim_event_for_replay("tool_end", s))
         if task["status"] in {"succeeded", "waiting_approval"}:
             done_payload: dict[str, Any] = {"task_id": task_id, "status": task["status"]}
             if msg_row:
@@ -1013,11 +1211,22 @@ async def subscribe_task_sse(task_id: str, user_id: str | None = None) -> AsyncI
     bus.subscribers.append(waiter)
     cursor = 0
     try:
+        # Phase 1: Slimmed replay of history prefix already present at subscribe/reconnect time.
+        replay_end = len(bus.history)
+        if replay_end > 0:
+            replay_events = _build_replay_events(bus.history[:replay_end])
+            cursor = replay_end
+            for ev, payload in replay_events:
+                yield format_sse(ev, payload)
+                if ev in {"done", "error"}:
+                    return
+
+        # Phase 2: Live stream tail + periodic keepalive heartbeat.
         while True:
             while cursor < len(bus.history):
                 ev, payload = bus.history[cursor]
                 cursor += 1
-                yield format_sse(ev, payload)
+                yield format_sse(ev, _slim_event_for_replay(ev, payload))
                 if ev in {"done", "error"}:
                     return
             if bus.finished:
@@ -1026,9 +1235,9 @@ async def subscribe_task_sse(task_id: str, user_id: str | None = None) -> AsyncI
             if cursor < len(bus.history) or bus.finished:
                 continue
             try:
-                await asyncio.wait_for(waiter.wait(), timeout=20.0)
+                await asyncio.wait_for(waiter.wait(), timeout=SSE_HEARTBEAT_INTERVAL_SEC)
             except asyncio.TimeoutError:
-                yield ": heartbeat\n\n"
+                yield _format_heartbeat_sse(bus)
     finally:
         if waiter in bus.subscribers:
             bus.subscribers.remove(waiter)
@@ -1170,6 +1379,9 @@ async def _run_agent_task_scoped(
     final_turn_reasoning = ""
     saved_space_app_via_tool = False
     has_persistence_tool_success = False
+    last_persistence_tool_failed = False
+    last_persistence_tool_name = ""
+    last_persistence_tool_error = ""
     is_ollama_space = False
     lean_ollama_app_mode = False
     active_prov: dict[str, Any] | None = None
@@ -1182,6 +1394,7 @@ async def _run_agent_task_scoped(
     large_result_registry: dict[str, dict[str, Any]] = {}
     consecutive_readonly_calls = 0
     completion_gate_retries = 0
+    completion_gate_reason_counts: dict[str, int] = {}
     completion_gate_failed = False
     completion_gate_reason = ""
     completion_gate_error = ""
@@ -1554,11 +1767,10 @@ async def _run_agent_task_scoped(
                     candidate_final = clean_content.strip() or "\n\n".join(
                         p.strip() for p in final_text_parts if p.strip()
                     ).strip()
-                    if (
+                    persistence_expected_final = (
                         not lean_ollama_app_mode
                         and not waiting_approval
                         and not sandbox_circuit_broken
-                        and not has_persistence_tool_success
                         and _is_persistence_expected_task(
                             user_prompt_text=user_prompt_text,
                             space_id=space_id,
@@ -1566,10 +1778,41 @@ async def _run_agent_task_scoped(
                             steps_log=steps_log,
                             resume_context=resume_context,
                         )
-                        and _looks_like_incomplete_progress_narrative(candidate_final)
-                    ):
-                        if completion_gate_retries < MAX_COMPLETION_GATE_RETRIES:
+                    )
+                    gate_reason = ""
+                    if persistence_expected_final:
+                        is_progress_narrative = _looks_like_incomplete_progress_narrative(candidate_final)
+                        if last_persistence_tool_failed:
+                            gate_reason = "last_write_failed"
+                        elif is_progress_narrative:
+                            gate_reason = (
+                                "incomplete_narrative_after_write"
+                                if has_persistence_tool_success
+                                else "no_persistence_narrative"
+                            )
+
+                    if gate_reason:
+                        reason_retries = completion_gate_reason_counts.get(gate_reason, 0)
+                        can_retry_gate = (
+                            completion_gate_retries < MAX_COMPLETION_GATE_TOTAL_RETRIES
+                            and reason_retries < MAX_COMPLETION_GATE_RETRIES
+                        )
+                        if can_retry_gate:
                             completion_gate_retries += 1
+                            completion_gate_reason_counts[gate_reason] = reason_retries + 1
+                            if gate_reason == "last_write_failed":
+                                retry_prompt = _build_last_write_failed_retry_prompt(
+                                    last_persistence_tool_name,
+                                    last_persistence_tool_error,
+                                )
+                                continuing_msg = f"检测到写入工具 {last_persistence_tool_name} 失败未修复，自动续跑修复"
+                            elif gate_reason == "incomplete_narrative_after_write":
+                                retry_prompt = _build_incomplete_narrative_after_write_retry_prompt()
+                                continuing_msg = "检测到回复仍为进度叙述，自动续跑完成收尾"
+                            else:
+                                retry_prompt = COMPLETION_GATE_RETRY_PROMPT
+                                continuing_msg = "检测到未完成落盘，自动续跑继续执行"
+
                             assistant_gate_msg: dict[str, Any] = {
                                 "role": "assistant",
                                 "content": clean_content or "（进度汇报）",
@@ -1580,13 +1823,16 @@ async def _run_agent_task_scoped(
                             messages.append(
                                 {
                                     "role": "user",
-                                    "content": COMPLETION_GATE_RETRY_PROMPT,
+                                    "content": retry_prompt,
                                 }
                             )
                             logger.info(
-                                "Task %s completion gate triggered auto-retry %d/%d (no persistence tool succeeded)",
+                                "Task %s completion gate (%s) triggered auto-retry %d/%d (reason %d/%d)",
                                 task_id,
+                                gate_reason,
                                 completion_gate_retries,
+                                MAX_COMPLETION_GATE_TOTAL_RETRIES,
+                                reason_retries + 1,
                                 MAX_COMPLETION_GATE_RETRIES,
                             )
                             bus.publish(
@@ -1594,9 +1840,10 @@ async def _run_agent_task_scoped(
                                 {
                                     "task_id": task_id,
                                     "reason": "completion_gate",
+                                    "gate_reason": gate_reason,
                                     "retry": completion_gate_retries,
-                                    "max_retries": MAX_COMPLETION_GATE_RETRIES,
-                                    "message": "检测到未完成落盘，自动续跑继续执行",
+                                    "max_retries": MAX_COMPLETION_GATE_TOTAL_RETRIES,
+                                    "message": continuing_msg,
                                 },
                             )
                             if clean_content.strip():
@@ -1604,14 +1851,27 @@ async def _run_agent_task_scoped(
                             if round_step_idx >= round_step_limit:
                                 round_step_limit = round_step_idx + min(8, max(2, turn_max_steps))
                             continue
+
                         completion_gate_failed = True
-                        completion_gate_reason = "incomplete_narrative"
-                        completion_gate_error = (
-                            "未完成落盘：模型在自动续跑后仍仅输出进度叙述，未成功调用任何落盘工具"
-                        )
+                        completion_gate_reason = gate_reason
+                        if gate_reason == "last_write_failed":
+                            err_brief = (last_persistence_tool_error or "执行失败").strip()[:220]
+                            completion_gate_error = (
+                                f"写入修复未完成：最后一次写入工具 `{last_persistence_tool_name}` 失败（{err_brief}），"
+                                "自动续跑后仍未通过成功写入修复"
+                            )
+                        elif gate_reason == "incomplete_narrative_after_write":
+                            completion_gate_error = (
+                                "未完成收尾：虽已有部分落盘，但模型在自动续跑后仍以进度叙述收尾，未给出明确完成总结"
+                            )
+                        else:
+                            completion_gate_error = (
+                                "未完成落盘：模型在自动续跑后仍仅输出进度叙述，未成功调用任何落盘工具"
+                            )
                         logger.warning(
-                            "Task %s failed completion gate after %d retry(s)",
+                            "Task %s failed completion gate (%s) after %d total retry(s)",
                             task_id,
+                            gate_reason,
                             completion_gate_retries,
                         )
                     break
@@ -1802,6 +2062,10 @@ async def _run_agent_task_scoped(
                             if is_readonly_tool and persistence_expected_now:
                                 consecutive_readonly_calls += 1
                             dup_msg = _build_duplicate_tool_error(tc.name, next_repeat, dup_threshold)
+                            if tc.name in PERSISTENCE_TOOL_NAMES:
+                                last_persistence_tool_failed = True
+                                last_persistence_tool_name = tc.name
+                                last_persistence_tool_error = dup_msg[:240]
                             record_tool_call(
                                 tool_name=tc.name,
                                 success=False,
@@ -1814,14 +2078,14 @@ async def _run_agent_task_scoped(
                             dup_step = {
                                 "step": len(steps_log) + 1,
                                 "tool": tc.name,
-                                "args": safe_args,
+                                "args": _compact_json_value_for_stream(safe_args, tool_name=tc.name),
                                 "status": "error",
                                 "summary": dup_msg[:140],
                                 "ts": config.now_cst_iso(),
                             }
                             steps_log.append(dup_step)
-                            bus.publish("tool_start", dup_step)
-                            bus.publish("tool_end", dup_step)
+                            bus.publish("tool_start", dict(dup_step))
+                            bus.publish("tool_end", dict(dup_step))
                             _update_task_steps(
                                 task_id,
                                 steps_log,
@@ -1862,15 +2126,16 @@ async def _run_agent_task_scoped(
                             )
                             continue
 
+                    compact_step_args = _compact_json_value_for_stream(safe_args, tool_name=tc.name)
                     step_entry = {
                         "step": len(steps_log) + 1,
                         "tool": tc.name,
-                        "args": safe_args,
+                        "args": compact_step_args,
                         "status": "running",
                         "ts": config.now_cst_iso(),
                     }
                     steps_log.append(step_entry)
-                    bus.publish("tool_start", step_entry)
+                    bus.publish("tool_start", dict(step_entry))
                     _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
                     bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
 
@@ -1886,9 +2151,19 @@ async def _run_agent_task_scoped(
                                 tool_call_sig_counts.pop(k_sig, None)
                             for k_hash in [k for k, v in large_result_registry.items() if v.get("tool") == "read_space_app"]:
                                 large_result_registry.pop(k_hash, None)
-                        if tc.name in PERSISTENCE_TOOL_NAMES and tool_succeeded:
-                            has_persistence_tool_success = True
-                            consecutive_readonly_calls = 0
+                        if tc.name in PERSISTENCE_TOOL_NAMES:
+                            if tool_succeeded:
+                                has_persistence_tool_success = True
+                                last_persistence_tool_failed = False
+                                last_persistence_tool_name = tc.name
+                                last_persistence_tool_error = ""
+                                consecutive_readonly_calls = 0
+                            elif not result.get("intercepted_by_sentinel"):
+                                last_persistence_tool_failed = True
+                                last_persistence_tool_name = tc.name
+                                last_persistence_tool_error = str(
+                                    result.get("error") or result.get("message") or "写入失败"
+                                ).strip()[:240]
                         elif tc.name in READ_ONLY_EXPLORATION_TOOL_NAMES and not lean_ollama_app_mode:
                             if _is_persistence_expected_task(
                                 user_prompt_text=user_prompt_text,
@@ -1920,6 +2195,10 @@ async def _run_agent_task_scoped(
                         result = {"ok": False, "error": str(exc)}
                         step_entry["status"] = "error"
                         step_entry["summary"] = str(exc)[:140]
+                        if tc.name in PERSISTENCE_TOOL_NAMES:
+                            last_persistence_tool_failed = True
+                            last_persistence_tool_name = tc.name
+                            last_persistence_tool_error = str(exc).strip()[:240]
                         if tc.name == "run_cloud_sandbox":
                             consecutive_sandbox_calls += 1
                         elif tc.name in READ_ONLY_EXPLORATION_TOOL_NAMES and not lean_ollama_app_mode:
@@ -1937,7 +2216,7 @@ async def _run_agent_task_scoped(
                                         consecutive_readonly_calls
                                     )
 
-                    bus.publish("tool_end", step_entry)
+                    bus.publish("tool_end", dict(step_entry))
                     while ctx.events:
                         ev_name, ev_payload = ctx.events.pop(0)
                         bus.publish(ev_name, ev_payload)
@@ -2089,13 +2368,13 @@ async def _run_agent_task_scoped(
                 final_text_parts.append(fallback_report)
 
         # Completion gate for step exhaustion: persistence-expected tasks that exhaust steps without
-        # any successful persistence tool MUST be marked failed rather than succeeded.
+        # any successful persistence tool OR with an unfixed last write error MUST be marked failed.
         steps_exhausted = ended_with_tool_calls and not waiting_approval and not sandbox_circuit_broken
         if (
             steps_exhausted
             and not lean_ollama_app_mode
             and not completion_gate_failed
-            and not has_persistence_tool_success
+            and (not has_persistence_tool_success or last_persistence_tool_failed)
             and _is_persistence_expected_task(
                 user_prompt_text=user_prompt_text,
                 space_id=space_id,
@@ -2105,11 +2384,19 @@ async def _run_agent_task_scoped(
             )
         ):
             completion_gate_failed = True
-            completion_gate_reason = "steps_exhausted"
-            completion_gate_error = "未完成落盘：步数耗尽仍未写入"
+            if not has_persistence_tool_success:
+                completion_gate_reason = "steps_exhausted"
+                completion_gate_error = "未完成落盘：步数耗尽仍未写入"
+            else:
+                completion_gate_reason = "steps_exhausted_write_failed"
+                err_brief = (last_persistence_tool_error or "执行失败").strip()[:220]
+                completion_gate_error = (
+                    f"未完成修复：步数耗尽时最后一次写入工具 `{last_persistence_tool_name}` 仍处于失败状态（{err_brief}）"
+                )
             logger.warning(
-                "Task %s failed completion gate due to step exhaustion without persistence (steps=%d)",
+                "Task %s failed completion gate due to step exhaustion (%s, steps=%d)",
                 task_id,
+                completion_gate_reason,
                 len(steps_log),
             )
 
@@ -2277,6 +2564,14 @@ async def _run_agent_task_scoped(
             if completion_gate_reason == "steps_exhausted":
                 gate_warning = (
                     "\n\n> ⚠️ 未完成落盘：工具步数与自动续跑已耗尽，仍未成功写入目标文档或空间微应用，任务已标记为失败。"
+                )
+            elif completion_gate_reason in {"last_write_failed", "steps_exhausted_write_failed"}:
+                gate_warning = (
+                    f"\n\n> ⚠️ 写入修复未完成：{completion_gate_error}，任务已标记为失败。"
+                )
+            elif completion_gate_reason == "incomplete_narrative_after_write":
+                gate_warning = (
+                    "\n\n> ⚠️ 未完成收尾：自动续跑后仍仅输出进度叙述而未给出明确完成总结，任务已标记为失败。"
                 )
             else:
                 gate_warning = (

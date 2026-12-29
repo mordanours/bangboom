@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import bisect
+import difflib
 import html as html_mod
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -10,7 +12,12 @@ from typing import Any
 from app import config
 from app.db.database import get_conn
 from app.services.artifacts_store import _is_text_artifact, resolve_safe_path
-from app.services.space_app_verifier import verify_space_app_html
+from app.services.space_app_verifier import (
+    post_write_static_check_space_app_html,
+    verify_space_app_html,
+)
+
+logger = logging.getLogger("mini-muse.space_app_store")
 
 _MAX_APP_HTML_BYTES = 1_000_000
 INJECT_ARTIFACT_FORMATS = frozenset({"raw", "json_string", "json_raw", "html_escaped"})
@@ -338,6 +345,118 @@ def read_space_app_for_tool(
     }
 
 
+def _apply_edit_with_spans(
+    text: str,
+    target: str,
+    replacement: str,
+    spans: list[tuple[int, int]],
+) -> tuple[str, int, list[tuple[int, int]]]:
+    """Replace all occurrences of target with replacement while maintaining exact changed spans."""
+    t_len = len(target)
+    r_len = len(replacement)
+    delta = r_len - t_len
+    parts: list[str] = []
+    new_spans: list[tuple[int, int]] = list(spans)
+    pos = 0
+    count = 0
+    shift_acc = 0
+
+    while True:
+        idx = text.find(target, pos)
+        if idx == -1:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos:idx])
+        parts.append(replacement)
+        adj_idx = idx + shift_acc
+        adj_end = adj_idx + t_len
+        updated_spans: list[tuple[int, int]] = []
+        for s_start, s_end in new_spans:
+            if s_end <= adj_idx:
+                updated_spans.append((s_start, s_end))
+            elif s_start >= adj_end:
+                updated_spans.append((s_start + delta, s_end + delta))
+            else:
+                # Overlaps replaced range: merge conservatively
+                ns = min(s_start, adj_idx)
+                ne = max(s_end + delta, adj_idx + r_len)
+                updated_spans.append((ns, ne))
+        updated_spans.append((adj_idx, adj_idx + r_len))
+        new_spans = updated_spans
+        shift_acc += delta
+        pos = idx + t_len
+        count += 1
+
+    return "".join(parts), count, new_spans
+
+
+def _compute_added_spans_for_save(previous_html: str, new_html: str) -> list[tuple[int, int]] | None:
+    """Return changed character spans when overwriting an existing app.html, or None for brand-new files."""
+    if not previous_html or not previous_html.strip():
+        return None
+    if previous_html == new_html:
+        return []
+    if len(new_html) > 400_000:
+        return None
+    prev_lines = previous_html.splitlines(keepends=True)
+    new_lines = new_html.splitlines(keepends=True)
+    offsets: list[int] = [0]
+    acc = 0
+    for ln in new_lines:
+        acc += len(ln)
+        offsets.append(acc)
+    spans: list[tuple[int, int]] = []
+    matcher = difflib.SequenceMatcher(None, prev_lines, new_lines, autojunk=False)
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"replace", "insert"} and j2 > j1:
+            spans.append((offsets[j1], offsets[j2]))
+    return spans
+
+
+def _run_post_write_check_safe(
+    html: str,
+    *,
+    changed_spans: list[tuple[int, int]] | None = None,
+    pre_verification: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run post-write lightweight static check; never raises or blocks an already-succeeded write."""
+    try:
+        return post_write_static_check_space_app_html(
+            html,
+            changed_spans=changed_spans,
+            pre_verification=pre_verification,
+        )
+    except Exception as exc:
+        logger.warning("Post-write static check degraded to warning: %s", exc)
+        return {
+            "ok": True,
+            "engine": "error_fallback",
+            "scripts_checked": 0,
+            "syntax_ok": True,
+            "syntax_issues": [],
+            "undefined_functions": [],
+            "undefined_function_details": [],
+            "issues": [],
+            "warnings": [f"落盘后静态检查执行异常，已降级为警告（写入已生效）：{exc}"],
+        }
+
+
+def _attach_post_write_check(
+    result: dict[str, Any],
+    post_write_check: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach post_write_check diagnostics to a write tool response and surface fix instructions."""
+    result["post_write_check"] = post_write_check
+    if not post_write_check.get("ok", True):
+        action_msg = str(post_write_check.get("action_required") or "").strip()
+        if action_msg:
+            result["post_write_warning"] = action_msg
+            result["action_required"] = action_msg
+            existing_msg = str(result.get("message") or "").strip()
+            result["message"] = f"{existing_msg} {action_msg}".strip() if existing_msg else action_msg
+    return result
+
+
 def save_space_app(
     space_id: str,
     html: str,
@@ -357,6 +476,7 @@ def save_space_app(
         raise ValueError("微应用 HTML 体积超过 1MB 上限")
 
     app_path = get_space_app_path(space["slug"], user_id=uid)
+    previous_html = app_path.read_text(encoding="utf-8") if app_path.exists() else ""
     verification = verify_space_app_html(content)
     if verify and not verification["ok"]:
         return {
@@ -380,6 +500,13 @@ def save_space_app(
             (now, space_id, uid),
         )
 
+    changed_spans = _compute_added_spans_for_save(previous_html, content)
+    post_write_check = _run_post_write_check_safe(
+        content,
+        changed_spans=changed_spans,
+        pre_verification=verification if verify else None,
+    )
+
     result: dict[str, Any] = {
         "ok": True,
         "space_id": space_id,
@@ -387,7 +514,7 @@ def save_space_app(
     }
     if verify:
         result["verification"] = verification
-    return result
+    return _attach_post_write_check(result, post_write_check)
 
 
 def patch_space_app(
@@ -409,6 +536,7 @@ def patch_space_app(
     original = app_path.read_text(encoding="utf-8")
     updated = original
     applied = 0
+    changed_spans: list[tuple[int, int]] = []
     for idx, item in enumerate(edits, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"第 {idx} 条 edit 必须是对象（包含 target 与 replacement）")
@@ -416,11 +544,10 @@ def patch_space_app(
         replacement = str(item.get("replacement") if item.get("replacement") is not None else "")
         if not target:
             raise ValueError(f"第 {idx} 条 edit 的 target 不能为空")
-        count = updated.count(target)
+        updated, count, changed_spans = _apply_edit_with_spans(updated, target, replacement, changed_spans)
         if count == 0:
             snippet = target.replace("\n", "\\n")[:120]
             raise ValueError(f"第 {idx} 条 edit 未在 app.html 中找到精确匹配的 target：{snippet}")
-        updated = updated.replace(target, replacement)
         applied += count
 
     if len(updated.encode("utf-8")) > _MAX_APP_HTML_BYTES:
@@ -447,7 +574,13 @@ def patch_space_app(
             (now, space_id, uid),
         )
 
-    return {
+    post_write_check = _run_post_write_check_safe(
+        updated,
+        changed_spans=changed_spans,
+        pre_verification=verification if verify else None,
+    )
+
+    result: dict[str, Any] = {
         "ok": True,
         "space_id": space_id,
         "has_app": bool(updated.strip()),
@@ -455,6 +588,7 @@ def patch_space_app(
         "replacements": applied,
         "verification": verification,
     }
+    return _attach_post_write_check(result, post_write_check)
 
 
 def _resolve_injectable_artifact(
@@ -625,17 +759,19 @@ def inject_artifact_into_space_app(
         )
 
     if target_str:
-        updated = original.replace(target_str, formatted, 1)
+        insert_start = original.find(target_str)
+        updated = original[:insert_start] + formatted + original[insert_start + len(target_str) :]
         mode = "replace_target"
     elif pos_str == "before":
-        idx = original.find(anchor_str)
-        updated = original[:idx] + formatted + original[idx:]
+        insert_start = original.find(anchor_str)
+        updated = original[:insert_start] + formatted + original[insert_start:]
         mode = "insert_before"
     else:
         idx = original.find(anchor_str)
-        end_idx = idx + len(anchor_str)
-        updated = original[:end_idx] + formatted + original[end_idx:]
+        insert_start = idx + len(anchor_str)
+        updated = original[:insert_start] + formatted + original[insert_start:]
         mode = "insert_after"
+    injected_spans = [(insert_start, insert_start + len(formatted))]
 
     before_bytes = len(original.encode("utf-8"))
     after_bytes = len(updated.encode("utf-8"))
@@ -672,6 +808,12 @@ def inject_artifact_into_space_app(
             (now, space_id, uid),
         )
 
+    post_write_check = _run_post_write_check_safe(
+        updated,
+        changed_spans=injected_spans,
+        pre_verification=verification if verify else None,
+    )
+
     placeholder_removed = (target_str not in updated) if target_str else None
     anchor_preserved = (anchor_str in updated) if anchor_str else None
     verify_note = (
@@ -679,7 +821,7 @@ def inject_artifact_into_space_app(
         if placeholder_removed is True
         else (f"锚点已保留（{mode}）" if anchor_preserved else "已完成写入")
     )
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "space_id": space_id,
         "has_app": bool(updated.strip()),
@@ -701,6 +843,7 @@ def inject_artifact_into_space_app(
             f"{len(original)} -> {len(updated)} 字符（{verify_note}）。"
         ),
     }
+    return _attach_post_write_check(result, post_write_check)
 
 
 def _normalize_board(space: dict[str, Any]) -> dict[str, Any]:
