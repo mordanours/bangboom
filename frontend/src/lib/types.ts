@@ -131,6 +131,7 @@ export interface MessageAttachment {
   status?: string;
   action_type?: string;
   supports_task_grant?: boolean;
+  supports_space_grant?: boolean;
   grant_scope?: ApprovalGrantScope | null;
   synced_messages?: number;
   synced_artifacts?: number;
@@ -223,7 +224,7 @@ export interface ToolStep {
   ts?: string;
 }
 
-export type ApprovalGrantScope = "task" | "once";
+export type ApprovalGrantScope = "space" | "task" | "once";
 
 export interface ResumedTaskItem {
   id: string;
@@ -266,6 +267,7 @@ export interface ApprovalItem {
   risk_reason: string;
   payload: Record<string, unknown>;
   supports_task_grant?: boolean;
+  supports_space_grant?: boolean;
   status: "pending" | "approved" | "rejected" | "expired";
   created_at: string;
   resolved_at?: string | null;
@@ -306,6 +308,25 @@ export interface ApprovalResolveResult {
   grantScope?: ApprovalGrantScope | null;
   resumedTaskId?: string | null;
   resumeSkippedReason?: string | null;
+}
+
+export interface SpaceActionGrantItem {
+  id: string;
+  user_id: string;
+  space_id: string | null;
+  scope_type: "space" | "main";
+  space_name: string;
+  space_icon?: string | null;
+  action_type: string;
+  source_approval_id?: string | null;
+  granted_at: string;
+  expires_at: string | null;
+  expired?: boolean;
+}
+
+export interface ApprovalGrantsResponse {
+  grants: SpaceActionGrantItem[];
+  ttl_days: number;
 }
 
 export interface ActivityResponse {

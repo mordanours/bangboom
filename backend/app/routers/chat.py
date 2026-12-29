@@ -21,7 +21,7 @@ from app.services.llm_router import (
     load_provider,
 )
 from app.services.security import require_auth
-from app.services.tools import TASK_GRANTABLE_ACTION_TYPES
+from app.services.tools import SPACE_GRANTABLE_ACTION_TYPES
 
 router = APIRouter(prefix="/api", tags=["chat"], dependencies=[Depends(require_auth)])
 
@@ -62,10 +62,12 @@ def _enrich_approval_attachments(conn, uid: str, messages: list[dict]) -> None:
             payload = json.loads(row["payload_json"] or "{}")
         except json.JSONDecodeError:
             payload = {}
+        can_space_grant = str(row["action_type"] or "") in SPACE_GRANTABLE_ACTION_TYPES
         live_map[str(row["id"])] = {
             "status": str(row["status"] or ""),
             "action_type": str(row["action_type"] or ""),
-            "supports_task_grant": str(row["action_type"] or "") in TASK_GRANTABLE_ACTION_TYPES,
+            "supports_task_grant": can_space_grant,
+            "supports_space_grant": can_space_grant,
             "grant_scope": payload.get("grant_scope") if isinstance(payload, dict) else None,
         }
     for msg in messages:
@@ -80,6 +82,7 @@ def _enrich_approval_attachments(conn, uid: str, messages: list[dict]) -> None:
             if live["action_type"] and not att.get("action_type"):
                 att["action_type"] = live["action_type"]
             att["supports_task_grant"] = live["supports_task_grant"]
+            att["supports_space_grant"] = live["supports_space_grant"]
             if live["grant_scope"]:
                 att["grant_scope"] = live["grant_scope"]
 

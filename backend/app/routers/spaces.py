@@ -315,6 +315,10 @@ async def delete_space(space_id: str, user: dict = Depends(require_auth)) -> dic
             "DELETE FROM conversation_summaries WHERE scope_key = ? AND user_id = ?",
             (get_scope_key(space_id, user_id=uid), uid),
         )
+        conn.execute(
+            "DELETE FROM space_action_grants WHERE space_id = ? AND user_id = ?",
+            (space_id, uid),
+        )
         conn.execute("DELETE FROM spaces WHERE id = ? AND user_id = ?", (space_id, uid))
     space_dir = config.get_user_paths(uid)["spaces_files_dir"] / slug
     if space_dir.exists():

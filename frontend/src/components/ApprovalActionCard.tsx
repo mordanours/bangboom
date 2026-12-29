@@ -8,7 +8,8 @@ import type {
   MessageAttachment,
 } from "../lib/types";
 
-export const TASK_GRANTABLE_ACTION_TYPES = new Set(["run_cloud_sandbox"]);
+export const SPACE_GRANTABLE_ACTION_TYPES = new Set(["run_cloud_sandbox"]);
+export const TASK_GRANTABLE_ACTION_TYPES = SPACE_GRANTABLE_ACTION_TYPES;
 
 export const APPROVAL_ACTION_LABEL: Record<string, string> = {
   run_cloud_sandbox: "云端沙箱执行",
@@ -326,10 +327,12 @@ interface ApprovalActionCardProps {
   title: string;
   detail?: string;
   createdAt?: string;
+  spaceId?: string | null;
   approval?: ApprovalItem | null;
   statusHint?: string;
   grantScopeHint?: ApprovalGrantScope | null;
   supportsTaskGrantFlag?: boolean;
+  supportsSpaceGrantFlag?: boolean;
   variant?: "chat" | "detail" | "task";
   busyAction?: ApprovalBusyAction;
   localOutcome?: ApprovalResolveResult;
@@ -360,10 +363,12 @@ export function ApprovalActionCard({
   title,
   detail,
   createdAt,
+  spaceId,
   approval,
   statusHint,
   grantScopeHint,
   supportsTaskGrantFlag,
+  supportsSpaceGrantFlag,
   variant = "chat",
   busyAction,
   localOutcome,
@@ -371,32 +376,46 @@ export function ApprovalActionCard({
   onResolve,
 }: ApprovalActionCardProps) {
   const effectiveActionType = approval?.action_type || actionType || "";
-  const canTaskGrant = supportsTaskGrant(
+  const canSpaceGrant = supportsTaskGrant(
     effectiveActionType,
-    approval?.supports_task_grant ?? supportsTaskGrantFlag
+    approval?.supports_space_grant ??
+      approval?.supports_task_grant ??
+      supportsSpaceGrantFlag ??
+      supportsTaskGrantFlag
   );
+  const rawSpaceId = approval?.space_id ?? spaceId ?? null;
+  const effectiveSpaceId = rawSpaceId && rawSpaceId !== "main" ? rawSpaceId : null;
   const finalStatus = normalizeFinalStatus(localOutcome, approval?.status, statusHint);
   const statusMeta = finalStatus ? APPROVAL_STATUS_META[finalStatus] : null;
   const busy = Boolean(busyAction);
   const actionLabel =
     APPROVAL_ACTION_LABEL[effectiveActionType] || effectiveActionType || "高风险操作";
 
-  const resolvedScope =
+  const payloadGrantScope = approval?.payload?.grant_scope;
+  const resolvedScope: ApprovalGrantScope | null =
     localOutcome?.grantScope ||
-    (approval?.payload?.grant_scope === "once" || approval?.payload?.grant_scope === "task"
-      ? approval.payload.grant_scope
+    (payloadGrantScope === "once" ||
+    payloadGrantScope === "space" ||
+    payloadGrantScope === "task"
+      ? payloadGrantScope
       : null) ||
     grantScopeHint ||
     null;
 
   const grantNote =
-    finalStatus === "approved" && canTaskGrant
+    finalStatus === "approved" && canSpaceGrant
       ? resolvedScope === "once"
         ? "仅本次"
-        : resolvedScope === "task"
-          ? "本任务同类自动放行"
+        : resolvedScope === "space" || resolvedScope === "task"
+          ? effectiveSpaceId
+            ? "本空间后续沙箱自动放行"
+            : "主对话后续沙箱自动放行"
           : ""
       : "";
+
+  const grantHelperText = effectiveSpaceId
+    ? "点「允许（本空间内后续沙箱自动放行）」将在本空间内自动放行后续沙箱执行（7 天有效，可在设置 → 安全中随时撤销）；选「仅本次」仅批准这一次。"
+    : "点「允许（本空间内后续沙箱自动放行）」将在当前主对话会话内自动放行后续沙箱执行（7 天有效，可在设置 → 安全中随时撤销）；选「仅本次」仅批准这一次。";
 
   const actionButtons = (
     <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
@@ -415,12 +434,12 @@ export function ApprovalActionCard({
           "拒绝"
         )}
       </button>
-      {canTaskGrant && (
+      {canSpaceGrant && (
         <button
           type="button"
           disabled={busy}
           onClick={() => void onResolve(approvalId, "approve", "once")}
-          title="仅批准本次执行，本任务后续沙箱调用仍需再次确认"
+          title="仅批准本次执行，后续沙箱调用仍需再次确认"
           className="btn-small"
         >
           {busyAction === "approve_once" ? (
@@ -436,19 +455,23 @@ export function ApprovalActionCard({
       <button
         type="button"
         disabled={busy}
-        onClick={() => void onResolve(approvalId, "approve", canTaskGrant ? "task" : "once")}
+        onClick={() => void onResolve(approvalId, "approve", canSpaceGrant ? "space" : "once")}
         title={
-          canTaskGrant
-            ? "允许本次执行，并在当前任务内自动放行后续同类沙箱调用"
+          canSpaceGrant
+            ? effectiveSpaceId
+              ? "允许本次执行，并在本空间内自动放行后续沙箱调用（7 天有效，可在设置页撤销）"
+              : "允许本次执行，并在主对话会话内自动放行后续沙箱调用（7 天有效，可在设置页撤销）"
             : "允许执行此操作"
         }
-        className="btn-small-dark"
+        className={`btn-small-dark ${canSpaceGrant ? "!h-auto min-h-[28px] py-1 leading-snug whitespace-normal text-left" : ""}`.trim()}
       >
-        {busyAction === "approve_task" || (!canTaskGrant && busyAction === "approve_once") ? (
+        {busyAction === "approve_task" || (!canSpaceGrant && busyAction === "approve_once") ? (
           <>
             <Loader2 className="w-3 h-3 animate-spin" />
             <span>处理中…</span>
           </>
+        ) : canSpaceGrant ? (
+          "允许（本空间内后续沙箱自动放行）"
         ) : (
           "允许"
         )}
@@ -481,9 +504,9 @@ export function ApprovalActionCard({
           {actionButtons}
         </div>
         {approval && formatApprovalPayload(approval)}
-        {canTaskGrant && (
+        {canSpaceGrant && (
           <div className="text-[11.5px] text-subtle pl-7">
-            点「允许」将在本任务内自动放行后续同类沙箱执行；选「仅本次」仅批准这一次。
+            {grantHelperText}
           </div>
         )}
         {errorMessage && (
@@ -527,9 +550,9 @@ export function ApprovalActionCard({
           )}
         </div>
         {approval && formatApprovalPayload(approval)}
-        {!statusMeta && canTaskGrant && (
+        {!statusMeta && canSpaceGrant && (
           <div className="text-[11.5px] text-subtle">
-            点「允许」将在本任务内自动放行后续同类沙箱执行；选「仅本次」仅批准这一次。
+            {grantHelperText}
           </div>
         )}
         {errorMessage && (
@@ -550,9 +573,9 @@ export function ApprovalActionCard({
         {createdAt && <span>{formatAgo(createdAt)}</span>}
       </div>
       {approval && formatApprovalPayload(approval)}
-      {!statusMeta && canTaskGrant && (
+      {!statusMeta && canSpaceGrant && (
         <div className="text-[11.5px] text-subtle">
-          点「允许」将在本任务内自动放行后续同类沙箱执行；选「仅本次」仅批准这一次。
+          {grantHelperText}
         </div>
       )}
       {errorMessage && (

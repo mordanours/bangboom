@@ -156,4 +156,4 @@ class ReminderUpdateRequest(BaseModel):
 class ApprovalResolveRequest(BaseModel):
     decision: Literal["approve", "reject"]
     auto_resume: bool = True
-    grant_scope: Literal["task", "once"] = "task"
+    grant_scope: Literal["space", "task", "once"] = "space"

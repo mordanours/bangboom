@@ -247,6 +247,7 @@ async def test_agent_runner_recovers_from_context_overflow_and_wraps_up_step_lim
         )
 
     monkeypatch.setattr(agent_runner, "stream_turn", fake_stream_turn)
+    monkeypatch.setattr(agent_runner, "MAX_STEP_CONTINUATIONS", 0)
     res = await agent_runner.run_agent_task(
         task_id=task_id,
         space_id=None,

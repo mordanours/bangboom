@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -154,7 +155,196 @@ def _takeover_guidance(reason: str = "") -> str:
     )
 
 
-TASK_GRANTABLE_ACTION_TYPES = frozenset({"run_cloud_sandbox"})
+SPACE_GRANTABLE_ACTION_TYPES = frozenset({"run_cloud_sandbox"})
+TASK_GRANTABLE_ACTION_TYPES = SPACE_GRANTABLE_ACTION_TYPES
+SPACE_GRANT_TTL_DAYS = 7
+
+
+def normalize_grant_space_id(space_id: str | None) -> str:
+    """Normalize space_id for space_action_grants: '' represents main conversation (user session scope)."""
+    raw = str(space_id or "").strip()
+    if not raw or raw == "main":
+        return ""
+    return raw
+
+
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw or not str(raw).strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=config.CST)
+    return dt
+
+
+def _is_grant_expired(expires_at: str | None, *, now: datetime | None = None) -> bool:
+    exp_dt = _parse_iso_dt(expires_at)
+    if exp_dt is None:
+        return False
+    cur = now or datetime.now(config.CST)
+    return cur >= exp_dt
+
+
+def has_space_action_grant(
+    *,
+    space_id: str | None,
+    action_type: str,
+    user_id: str | None = None,
+    conn=None,
+) -> bool:
+    """Return True iff action_type is allowlisted and has an active (non-expired) grant
+    for (user_id, normalized_space_id). Only run_cloud_sandbox is allowlisted."""
+    if action_type not in SPACE_GRANTABLE_ACTION_TYPES:
+        return False
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    sid = normalize_grant_space_id(space_id)
+    sql = """
+        SELECT id, expires_at FROM space_action_grants
+        WHERE user_id = ? AND space_id = ? AND action_type = ?
+        LIMIT 1
+    """
+    if conn is not None:
+        row = conn.execute(sql, (uid, sid, action_type)).fetchone()
+    else:
+        with get_conn() as local_conn:
+            row = local_conn.execute(sql, (uid, sid, action_type)).fetchone()
+    if row is None:
+        return False
+    return not _is_grant_expired(row["expires_at"])
+
+
+def grant_space_action(
+    *,
+    space_id: str | None,
+    action_type: str,
+    source_approval_id: str | None = None,
+    user_id: str | None = None,
+    ttl_days: int | None = SPACE_GRANT_TTL_DAYS,
+    conn=None,
+) -> dict[str, Any] | None:
+    """Persist or renew a space/main-session grant for allowlisted action types only (e.g. run_cloud_sandbox)."""
+    if action_type not in SPACE_GRANTABLE_ACTION_TYPES:
+        return None
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    sid = normalize_grant_space_id(space_id)
+    now_dt = datetime.now(config.CST)
+    granted_at = now_dt.isoformat(timespec="seconds")
+    expires_at = (
+        (now_dt + timedelta(days=int(ttl_days))).isoformat(timespec="seconds")
+        if ttl_days is not None and int(ttl_days) > 0
+        else None
+    )
+    gid = new_id("sgr")
+    sql = """
+        INSERT INTO space_action_grants
+            (id, user_id, space_id, action_type, source_approval_id, granted_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, space_id, action_type) DO UPDATE SET
+            source_approval_id = excluded.source_approval_id,
+            granted_at = excluded.granted_at,
+            expires_at = excluded.expires_at
+    """
+    params = (gid, uid, sid, action_type, source_approval_id, granted_at, expires_at)
+    select_sql = """
+        SELECT id, user_id, space_id, action_type, source_approval_id, granted_at, expires_at
+        FROM space_action_grants
+        WHERE user_id = ? AND space_id = ? AND action_type = ?
+        LIMIT 1
+    """
+    if conn is not None:
+        conn.execute(sql, params)
+        row = conn.execute(select_sql, (uid, sid, action_type)).fetchone()
+    else:
+        with get_conn() as local_conn:
+            local_conn.execute(sql, params)
+            row = local_conn.execute(select_sql, (uid, sid, action_type)).fetchone()
+    if not row:
+        return None
+    return {
+        "id": str(row["id"]),
+        "user_id": str(row["user_id"]),
+        "space_id": str(row["space_id"]) or None,
+        "scope_type": "space" if row["space_id"] else "main",
+        "action_type": str(row["action_type"]),
+        "source_approval_id": row["source_approval_id"],
+        "granted_at": str(row["granted_at"]),
+        "expires_at": row["expires_at"],
+    }
+
+
+def list_space_action_grants(
+    *,
+    user_id: str | None = None,
+    include_expired: bool = False,
+    conn=None,
+) -> list[dict[str, Any]]:
+    """List space/main-session grants for a user, enriched with space name."""
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    sql = """
+        SELECT g.id, g.user_id, g.space_id, g.action_type, g.source_approval_id,
+               g.granted_at, g.expires_at, s.name AS space_name, s.icon AS space_icon
+        FROM space_action_grants g
+        LEFT JOIN spaces s ON s.id = g.space_id AND s.user_id = g.user_id
+        WHERE g.user_id = ?
+        ORDER BY g.granted_at DESC
+    """
+    if conn is not None:
+        rows = conn.execute(sql, (uid,)).fetchall()
+    else:
+        with get_conn() as local_conn:
+            rows = local_conn.execute(sql, (uid,)).fetchall()
+    now_dt = datetime.now(config.CST)
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        expired = _is_grant_expired(row["expires_at"], now=now_dt)
+        if expired and not include_expired:
+            continue
+        raw_sid = str(row["space_id"] or "")
+        is_space = bool(raw_sid)
+        space_name = (
+            (str(row["space_name"]).strip() if row["space_name"] else f"已删除空间 ({raw_sid})")
+            if is_space
+            else "主对话"
+        )
+        items.append(
+            {
+                "id": str(row["id"]),
+                "user_id": str(row["user_id"]),
+                "space_id": raw_sid or None,
+                "scope_type": "space" if is_space else "main",
+                "space_name": space_name,
+                "space_icon": row["space_icon"] if is_space else None,
+                "action_type": str(row["action_type"]),
+                "source_approval_id": row["source_approval_id"],
+                "granted_at": str(row["granted_at"]),
+                "expires_at": row["expires_at"],
+                "expired": expired,
+            }
+        )
+    return items
+
+
+def revoke_space_action_grant(
+    grant_id: str,
+    *,
+    user_id: str | None = None,
+    conn=None,
+) -> bool:
+    """Revoke a space/main-session grant owned by user_id."""
+    gid = str(grant_id or "").strip()
+    if not gid:
+        return False
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    sql = "DELETE FROM space_action_grants WHERE id = ? AND user_id = ?"
+    if conn is not None:
+        cur = conn.execute(sql, (gid, uid))
+        return cur.rowcount > 0
+    with get_conn() as local_conn:
+        cur = local_conn.execute(sql, (gid, uid))
+        return cur.rowcount > 0
 
 
 def resolve_task_chain_id(task_id: str, user_id: str | None = None, conn=None) -> str:
@@ -498,19 +688,19 @@ TOOL_SPECS: list[ToolSpec] = [
     ToolSpec(
         name="run_cloud_sandbox",
         description=(
-            "【L2 高危拦截】请求在云服务器隔离沙盒中执行 Python 代码（仅支持 python，上限 30s）。"
+            "【L2 高危拦截】请求在云服务器隔离沙盒中执行 Python 代码（仅支持 python，上限 60s）。"
             "执行前会自动将当前用户/当前空间的云盘文档（artifacts）以只读方式挂载到 `./files/` 下，"
             "并生成索引 `./files/manifest.json`（含 `artifact_id`、`title`、`filename`、`path`、`id_path`）与 `./files/by_id/<artifact_id><后缀>`。"
             "读取上传的 `.docx`/`.xlsx`/`.pdf` 等文件时请直接从 `./files/` 读取（解析 `.docx` 可直接使用 Python 标准库 `zipfile` + `xml.etree.ElementTree` 读取 `word/document.xml`）；"
             "**严禁全盘扫描**（禁止 `glob.glob('/**', recursive=True)`、`os.walk('/')`、`Path('/').rglob(...)` 等根目录扫描）。"
-            "由 Mini Sentinel 强制挂起，必须等用户批准（网页或手机均可）后才会执行；批准后系统会自动回传输出继续当前任务，同一任务内后续同类沙箱执行将自动放行（用户选「仅本次」则仍需逐次确认）。"
+            "由 Mini Sentinel 强制挂起，必须等用户批准（网页或手机均可）后才会执行；批准后系统会自动回传输出继续当前任务，同一空间（或主对话会话）内后续沙箱执行将自动放行（7 天有效，可在设置页随时撤销；用户选「仅本次」则仍需逐次确认）。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "code": {"type": "string", "description": "要执行的 Python 代码（读取用户文件请直接访问 ./files/ 或 ./files/manifest.json，禁止全盘 glob）"},
                 "language": {"type": "string", "default": "python", "description": "执行语言（当前仅支持 python）"},
-                "timeout_sec": {"type": "integer", "default": 20, "description": "超时秒数（1-30）"},
+                "timeout_sec": {"type": "integer", "default": 20, "description": "超时秒数（1-60）"},
                 "reason": {"type": "string", "description": "执行目的与预期结果说明"},
             },
             "required": ["code", "reason"],
@@ -817,7 +1007,8 @@ async def _create_l2_approval(
                 "approval_id": dup_id,
                 "action_type": action_type,
                 "status": "pending",
-                "supports_task_grant": action_type in TASK_GRANTABLE_ACTION_TYPES,
+                "supports_task_grant": action_type in SPACE_GRANTABLE_ACTION_TYPES,
+                "supports_space_grant": action_type in SPACE_GRANTABLE_ACTION_TYPES,
                 "space_id": space_id,
                 **card_extra,
             }
@@ -864,7 +1055,8 @@ async def _create_l2_approval(
         "approval_id": apr_id,
         "action_type": action_type,
         "status": "pending",
-        "supports_task_grant": action_type in TASK_GRANTABLE_ACTION_TYPES,
+        "supports_task_grant": action_type in SPACE_GRANTABLE_ACTION_TYPES,
+        "supports_space_grant": action_type in SPACE_GRANTABLE_ACTION_TYPES,
         "space_id": space_id,
         "created_at": now,
         **card_extra,
@@ -1208,15 +1400,15 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             return {"ok": False, "error": "执行代码不能为空"}
         language = str(args.get("language") or "python").strip() or "python"
         try:
-            timeout_sec = max(1, min(int(args.get("timeout_sec") or 20), 30))
+            timeout_sec = max(1, min(int(args.get("timeout_sec") or 20), 60))
         except (TypeError, ValueError):
             timeout_sec = 20
         reason = str(args.get("reason") or "执行云端沙箱代码").strip()
+        target_space = ctx.current_space_id
+        if target_space == "main":
+            target_space = None
         chain_id = ctx.task_chain_id or resolve_task_chain_id(ctx.task_id, user_id=uid)
-        if has_task_chain_grant(chain_id=chain_id, action_type="run_cloud_sandbox", user_id=uid):
-            target_space = ctx.current_space_id
-            if target_space == "main":
-                target_space = None
+        if has_space_action_grant(space_id=target_space, action_type="run_cloud_sandbox", user_id=uid):
             sbx_res = await sandbox_runner.run_cloud_sandbox(
                 code=code,
                 language=language,
@@ -1226,13 +1418,15 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                 space_id=target_space,
             )
             status_label = "成功" if sbx_res.get("ok") else ("超时" if sbx_res.get("timed_out") else "失败")
+            scope_label = "本空间" if target_space else "主对话会话"
             return {
                 **sbx_res,
                 "auto_authorized": True,
-                "authorized_scope": "task_chain",
+                "authorized_scope": "space" if target_space else "main",
+                "space_id": target_space,
                 "task_chain_id": chain_id,
                 "message": (
-                    f"已按本任务授权自动放行云端沙箱并执行{status_label}"
+                    f"已按{scope_label}授权自动放行云端沙箱并执行{status_label}"
                     f"（exit={sbx_res.get('exit_code')}，耗时 {sbx_res.get('duration_ms', 0)}ms）"
                 ),
             }
@@ -1241,14 +1435,14 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
             "language": language,
             "timeout_sec": timeout_sec,
             "reason": reason,
-            "space_id": ctx.current_space_id,
+            "space_id": target_space,
             "task_id": ctx.task_id,
             "task_chain_id": chain_id,
         }
         return await _create_l2_approval(
             ctx=ctx,
             action_type="run_cloud_sandbox",
-            space_id=ctx.current_space_id,
+            space_id=target_space,
             risk_reason=f"云端沙箱执行 {language}（{timeout_sec}s）：{reason}",
             payload=payload,
             notify_title="🛡️ Mini Sentinel 待审批：云端沙箱执行",

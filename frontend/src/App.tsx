@@ -90,6 +90,12 @@ export default function App() {
   const [pageVisible, setPageVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : document.visibilityState === "visible"
   );
+  const [isStreamingTask, setIsStreamingTask] = useState(false);
+  const [resumeEpoch, setResumeEpoch] = useState(0);
+  const activeSpaceIdRef = useRef<string | null>(null);
+  activeSpaceIdRef.current = activeSpaceId;
+  const resumeInFlightRef = useRef(false);
+  const lastResumeAtRef = useRef(0);
   const lastBadgeRef = useRef<ActivityBadgeResponse>({
     pending_approvals: 0,
     running_tasks: 0,
@@ -127,6 +133,7 @@ export default function App() {
     setOpenArtifact(null);
     setActiveSpaceId(null);
     setActiveSpaceDetail(null);
+    setIsStreamingTask(false);
     setQueuedPrompt(null);
     setPromoteOpen(false);
     setImportModal({ open: false, targetSpaceId: null, tab: "import" });
@@ -256,14 +263,86 @@ export default function App() {
     refreshSpaceDetail(activeSpaceId);
   }, [authed, activeSpaceId, refreshMessages, refreshSpaceDetail]);
 
+  const refreshActivityAndApprovals = useCallback(
+    async (opts?: { refreshMessages?: boolean; refreshSpace?: boolean }) => {
+      try {
+        const spaceId = activeSpaceIdRef.current;
+        const tasks: Promise<unknown>[] = [api.getActivity(), api.getProgress()];
+        if (opts?.refreshMessages) {
+          tasks.push(refreshMessages(spaceId));
+        }
+        if (opts?.refreshSpace && spaceId) {
+          tasks.push(refreshSpaceDetail(spaceId));
+        }
+        const [actRes, progRes] = (await Promise.all(tasks)) as [
+          ActivityResponse,
+          ProgressSnapshot,
+        ];
+        syncActivity(actRes);
+        setProgress(progRes);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setToken(null);
+          setAuthed(false);
+          setCurrentUser(null);
+          clearTenantState();
+        }
+      }
+    },
+    [clearTenantState, refreshMessages, refreshSpaceDetail, syncActivity]
+  );
+
   useEffect(() => {
-    if (typeof document === "undefined") return;
-    const onVisChange = () => setPageVisible(document.visibilityState === "visible");
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+
+    const triggerForegroundCatchUp = () => {
+      setPageVisible(true);
+      if (!authed) return;
+      const now = Date.now();
+      if (resumeInFlightRef.current || now - lastResumeAtRef.current < 500) {
+        return;
+      }
+      lastResumeAtRef.current = now;
+      resumeInFlightRef.current = true;
+      setResumeEpoch((n) => n + 1);
+      void refreshActivityAndApprovals({ refreshMessages: true, refreshSpace: true }).finally(
+        () => {
+          resumeInFlightRef.current = false;
+        }
+      );
+    };
+
+    const onVisChange = () => {
+      const visible = document.visibilityState === "visible";
+      setPageVisible(visible);
+      if (visible) triggerForegroundCatchUp();
+    };
+    const onFocus = () => {
+      if (document.visibilityState === "visible") {
+        triggerForegroundCatchUp();
+      }
+    };
+    const onPageShow = () => {
+      triggerForegroundCatchUp();
+    };
+    const onOnline = () => {
+      triggerForegroundCatchUp();
+    };
+
     document.addEventListener("visibilitychange", onVisChange);
-    return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, []);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisChange);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [authed, refreshActivityAndApprovals]);
 
   const hasActiveWork =
+    isStreamingTask ||
     activityBadge.pending_approvals > 0 ||
     activityBadge.running_tasks > 0 ||
     activityBadge.waiting_approval_tasks > 0;
@@ -283,7 +362,7 @@ export default function App() {
     };
 
     if (view === "activity") {
-      // Activity page open: poll full /api/activity + /api/progress every 5s (paused when hidden).
+      // Activity page open: poll full /api/activity + /api/progress every 4s (paused when hidden).
       const pollActivity = async () => {
         if (inFlight || cancelled) return;
         inFlight = true;
@@ -300,15 +379,15 @@ export default function App() {
         }
       };
       void pollActivity();
-      const timer = window.setInterval(() => void pollActivity(), 5000);
+      const timer = window.setInterval(() => void pollActivity(), 4000);
       return () => {
         cancelled = true;
         window.clearInterval(timer);
       };
     }
 
-    // Outside activity page: poll faster (4s) when approvals/tasks are active, else 15s lightweight badge poll.
-    const pollIntervalMs = hasActiveWork ? 4000 : 15000;
+    // Outside activity page: poll fast (3.5s) when approvals/tasks/streams are active, else 12s lightweight badge poll.
+    const pollIntervalMs = hasActiveWork ? 3500 : 12000;
 
     const pollBadge = async () => {
       if (inFlight || cancelled) return;
@@ -325,6 +404,7 @@ export default function App() {
           badge.pending_approvals < prev.pending_approvals ||
           badge.running_tasks < prev.running_tasks ||
           badge.waiting_approval_tasks < prev.waiting_approval_tasks;
+        const newApprovalArrived = badge.pending_approvals > prev.pending_approvals;
         setActivityBadge(badge);
         lastBadgeRef.current = badge;
         setProgress(progRes);
@@ -332,9 +412,11 @@ export default function App() {
           const actRes = await api.getActivity();
           if (!cancelled) syncActivity(actRes);
         }
-        if (!cancelled && approvalOrTaskResolved) {
+        if (!cancelled && (approvalOrTaskResolved || newApprovalArrived)) {
           void refreshMessages(activeSpaceId);
-          void refreshSpaceDetail(activeSpaceId);
+          if (approvalOrTaskResolved) {
+            void refreshSpaceDetail(activeSpaceId);
+          }
         }
       } catch (err) {
         if (!cancelled) handlePollError(err);
@@ -658,6 +740,9 @@ export default function App() {
       onResolveApproval={handleResolveApproval}
       approvals={activity?.approvals}
       onRefreshMessages={() => refreshMessages(activeSpaceId)}
+      onActivityHint={() => void refreshActivityAndApprovals()}
+      onStreamingChange={setIsStreamingTask}
+      resumeSignal={resumeEpoch}
       activeProgress={progress}
       onProgressUpdated={(snap) => {
         setProgress(snap);

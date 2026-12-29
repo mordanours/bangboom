@@ -715,6 +715,7 @@ export function ActivityHub({
                       actionType={apr.action_type}
                       title={apr.risk_reason}
                       createdAt={apr.created_at}
+                      spaceId={apr.space_id}
                       approval={apr}
                       busyAction={busyDecisions[apr.id]}
                       localOutcome={resolvedMap[apr.id]}
@@ -1016,6 +1017,7 @@ export function ActivityHub({
                                   actionType={apr.action_type}
                                   title={apr.risk_reason}
                                   createdAt={apr.created_at}
+                                  spaceId={apr.space_id}
                                   approval={apr}
                                   busyAction={busyDecisions[apr.id]}
                                   localOutcome={resolvedMap[apr.id]}

@@ -176,6 +176,19 @@ CREATE TABLE IF NOT EXISTS task_chain_grants (
 
 CREATE INDEX IF NOT EXISTS idx_task_chain_grants_lookup ON task_chain_grants(user_id, chain_id, action_type);
 
+CREATE TABLE IF NOT EXISTS space_action_grants (
+    id                 TEXT PRIMARY KEY,
+    user_id            TEXT NOT NULL DEFAULT 'usr_admin',
+    space_id           TEXT NOT NULL DEFAULT '',
+    action_type        TEXT NOT NULL,
+    source_approval_id TEXT,
+    granted_at         TEXT NOT NULL,
+    expires_at         TEXT,
+    UNIQUE(user_id, space_id, action_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_space_action_grants_lookup ON space_action_grants(user_id, space_id, action_type);
+
 CREATE TABLE IF NOT EXISTS token_usage_daily (
     date_cst       TEXT NOT NULL,
     user_id        TEXT NOT NULL DEFAULT 'usr_admin',

@@ -1,10 +1,19 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { KeyRound, Loader2, Plus, Trash2 } from "lucide-react";
+import { KeyRound, Loader2, Plus, ShieldCheck, Terminal, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
-import type { VaultCredentialItem } from "../../lib/types";
+import { formatWhen } from "../../lib/format";
+import type { SpaceActionGrantItem, VaultCredentialItem } from "../../lib/types";
+import { APPROVAL_ACTION_LABEL } from "../ApprovalActionCard";
 import { ConfirmButton, InlineAlert, MoreInfo, SavedBadge, useSavedFlash } from "./shared";
 
 export function SecurityTab() {
+  const [grants, setGrants] = useState<SpaceActionGrantItem[]>([]);
+  const [grantTtlDays, setGrantTtlDays] = useState<number>(7);
+  const [grantsLoading, setGrantsLoading] = useState(true);
+  const [grantsError, setGrantsError] = useState<string | null>(null);
+  const [revokingGrantId, setRevokingGrantId] = useState<string | null>(null);
+  const [grantRevokedFlash, flashGrantRevoked] = useSavedFlash();
+
   const [vaultItems, setVaultItems] = useState<VaultCredentialItem[]>([]);
   const [vaultLoading, setVaultLoading] = useState(true);
   const [vaultError, setVaultError] = useState<string | null>(null);
@@ -25,6 +34,22 @@ export function SecurityTab() {
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwSaved, flashPwSaved] = useSavedFlash();
 
+  const loadGrants = useCallback(async () => {
+    setGrantsLoading(true);
+    setGrantsError(null);
+    try {
+      const res = await api.getApprovalGrants();
+      setGrants(res.grants || []);
+      if (typeof res.ttl_days === "number" && res.ttl_days > 0) {
+        setGrantTtlDays(res.ttl_days);
+      }
+    } catch (err) {
+      setGrantsError(err instanceof Error ? err.message : "加载授权列表失败");
+    } finally {
+      setGrantsLoading(false);
+    }
+  }, []);
+
   const loadVault = useCallback(async () => {
     setVaultLoading(true);
     setVaultError(null);
@@ -39,8 +64,24 @@ export function SecurityTab() {
   }, []);
 
   useEffect(() => {
+    void loadGrants();
     void loadVault();
-  }, [loadVault]);
+  }, [loadGrants, loadVault]);
+
+  const revokeGrant = async (id: string) => {
+    setGrantsError(null);
+    setRevokingGrantId(id);
+    try {
+      await api.revokeApprovalGrant(id);
+      setGrants((prev) => prev.filter((item) => item.id !== id));
+      flashGrantRevoked();
+    } catch (err) {
+      setGrantsError(err instanceof Error ? err.message : "撤销授权失败");
+      await loadGrants();
+    } finally {
+      setRevokingGrantId(null);
+    }
+  };
 
   const addVaultCredential = async (e: FormEvent) => {
     e.preventDefault();
@@ -95,6 +136,86 @@ export function SecurityTab() {
 
   return (
     <div className="space-y-8">
+      {/* Sandbox Auto-Approval Grants */}
+      <section className="space-y-4">
+        <div className="section-head">
+          <span className="name">
+            沙箱自动放行授权
+            {grants.length > 0 && <span className="count">{grants.length}</span>}
+          </span>
+          <SavedBadge visible={grantRevokedFlash} label="已撤销" />
+        </div>
+
+        <p className="hint">
+          批准云端沙箱时选择自动放行，对应空间或主对话 {grantTtlDays} 天内后续任务免重复审批；凭据、个人电脑命令与删除操作仍始终逐次确认。
+        </p>
+
+        <MoreInfo summary="授权范围与安全边界说明">
+          <p>
+            仅云端沙箱（<code>run_cloud_sandbox</code>）支持按空间/主对话范围自动放行，且沙箱本身运行在隔离临时目录、云盘文档只读挂载。
+          </p>
+          <p>
+            授权默认 {grantTtlDays} 天后自动过期，也可随时在此点击「撤销」，撤销后下次调用云端沙箱将立即重新弹出审批。
+          </p>
+        </MoreInfo>
+
+        {grantsError && <InlineAlert>{grantsError}</InlineAlert>}
+
+        {grantsLoading && grants.length === 0 ? (
+          <div className="space-y-2 py-2">
+            <div className="skeleton h-11 w-full" />
+          </div>
+        ) : grants.length === 0 ? (
+          <div className="empty">
+            <div className="icon">
+              <ShieldCheck className="h-4 w-4" />
+            </div>
+            <div className="title">暂无生效中的沙箱自动放行授权</div>
+          </div>
+        ) : (
+          <div className="border-t border-line">
+            {grants.map((grant) => {
+              const actionLabel =
+                APPROVAL_ACTION_LABEL[grant.action_type] || grant.action_type;
+              const metaParts = [
+                grant.granted_at ? `授权于 ${formatWhen(grant.granted_at)}` : null,
+                grant.expires_at ? `有效期至 ${formatWhen(grant.expires_at)}` : "长期有效",
+              ].filter(Boolean);
+              return (
+                <div key={grant.id} className="list-row">
+                  <Terminal className="h-4 w-4 shrink-0 text-subtle" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[14px] font-medium text-ink">
+                        {grant.space_name}
+                      </span>
+                      <span className="chip">
+                        {grant.scope_type === "space" ? "空间" : "主对话会话"}
+                      </span>
+                      <span className="chip">{actionLabel}</span>
+                    </div>
+                    {metaParts.length > 0 && (
+                      <div className="mt-0.5 truncate text-[12px] text-subtle">
+                        {metaParts.join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                  <div className="shrink-0">
+                    <ConfirmButton
+                      label="撤销"
+                      confirmLabel="确认撤销？"
+                      disabled={revokingGrantId === grant.id}
+                      icon={<Trash2 className="h-3.5 w-3.5" />}
+                      onConfirm={() => revokeGrant(grant.id)}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* Credential Vault */}
       <section className="space-y-4">
         <div className="section-head">

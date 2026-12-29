@@ -12,7 +12,7 @@ SCHEMA_SQL_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 DEFAULT_SETTINGS = {
     "daily_token_cap": "500000",
-    "max_tool_steps": "12",
+    "max_tool_steps": "30",
     "search_provider": "auto",
     "search_api_key_enc": "",
     "searxng_base_url": "",
@@ -71,6 +71,7 @@ _TENANT_TABLES = (
     "tasks",
     "approvals",
     "task_chain_grants",
+    "space_action_grants",
     "token_usage_daily",
     "progress_plans",
     "progress_lessons",
@@ -199,6 +200,7 @@ _MULTI_TENANT_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_tasks_user_root ON tasks(user_id, root_task_id)",
     "CREATE INDEX IF NOT EXISTS idx_approvals_user_status ON approvals(user_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_task_chain_grants_lookup ON task_chain_grants(user_id, chain_id, action_type)",
+    "CREATE INDEX IF NOT EXISTS idx_space_action_grants_lookup ON space_action_grants(user_id, space_id, action_type)",
     "CREATE INDEX IF NOT EXISTS idx_progress_plans_user_space ON progress_plans(user_id, space_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_progress_lessons_user_space ON progress_lessons(user_id, space_id, scope)",
     "CREATE INDEX IF NOT EXISTS idx_credential_vault_user ON credential_vault(user_id)",
@@ -412,6 +414,15 @@ def init_db() -> None:
                 """,
                 (key, value, now),
             )
+        # Upgrade untouched legacy default max_tool_steps (12 -> 30) for existing DBs
+        conn.execute(
+            "UPDATE system_settings SET value_text = '30', updated_at = ? WHERE key = 'max_tool_steps' AND value_text = '12'",
+            (now,),
+        )
+        conn.execute(
+            "UPDATE user_settings SET value_text = '30', updated_at = ? WHERE key = 'max_tool_steps' AND value_text = '12'",
+            (now,),
+        )
         _seed_admin_user(conn, now)
         for row in DEFAULT_PROVIDERS:
             conn.execute(

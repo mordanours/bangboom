@@ -2,6 +2,7 @@ import type {
   ActivityBadgeResponse,
   ActivityResponse,
   ApprovalGrantScope,
+  ApprovalGrantsResponse,
   ApprovalItem,
   ArtifactItem,
   AuthSessionResponse,
@@ -204,7 +205,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const resp = await fetch(`${BASE_URL}${path}`, { ...init, headers });
+  const resp = await fetch(`${BASE_URL}${path}`, {
+    cache: "no-store",
+    ...init,
+    headers,
+  });
   if (!resp.ok) {
     let detail = formatApiErrorDetail(undefined, resp.status);
     try {
@@ -501,6 +506,12 @@ export const api = {
 
   getActivity: () => request<ActivityResponse>("/api/activity"),
   getActivityBadge: () => request<ActivityBadgeResponse>("/api/activity/badge"),
+  getApprovalGrants: () => request<ApprovalGrantsResponse>("/api/approvals/grants"),
+  revokeApprovalGrant: (id: string) =>
+    request<{ ok: boolean; revoked_id: string }>(
+      `/api/approvals/grants/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
   resolveApproval: (
     id: string,
     decision: "approve" | "reject",
@@ -665,6 +676,7 @@ export async function subscribeTaskStream(
 ): Promise<void> {
   const token = getToken();
   const resp = await fetch(`${BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/stream`, {
+    cache: "no-store",
     headers: {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       Accept: "text/event-stream",
@@ -700,21 +712,29 @@ export async function subscribeTaskStream(
     }
   };
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    options?.onActivity?.();
-    buffer += decoder.decode(value, { stream: true });
-    const chunks = buffer.split("\n\n");
-    buffer = chunks.pop() || "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      options?.onActivity?.();
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split("\n\n");
+      buffer = chunks.pop() || "";
 
-    for (const chunk of chunks) {
-      dispatchChunk(chunk);
+      for (const chunk of chunks) {
+        dispatchChunk(chunk);
+      }
     }
-  }
 
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    dispatchChunk(buffer);
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      dispatchChunk(buffer);
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel errors on already-closed streams
+    }
   }
 }

@@ -13,10 +13,13 @@ from app.services.artifacts_store import delete_artifact_hard
 from app.services.llm_router import ProviderNotConfiguredError, QuotaExceededError, check_user_quota, load_provider
 from app.services.security import decrypt_secret, require_auth
 from app.services.tools import (
-    TASK_GRANTABLE_ACTION_TYPES,
+    SPACE_GRANTABLE_ACTION_TYPES,
+    SPACE_GRANT_TTL_DAYS,
     _validate_http_url,
-    grant_task_chain_action,
+    grant_space_action,
+    list_space_action_grants,
     resolve_task_chain_id,
+    revoke_space_action_grant,
     scrub_sensitive_data,
     scrub_sensitive_text,
 )
@@ -281,7 +284,9 @@ def _serialize_approval_row(row: Any) -> dict[str, Any]:
     raw_json = item.pop("payload_json", "{}")
     payload = json.loads(raw_json or "{}")
     item["payload"] = _mask_approval_payload_for_view(item["action_type"], payload)
-    item["supports_task_grant"] = item["action_type"] in TASK_GRANTABLE_ACTION_TYPES
+    can_space_grant = item["action_type"] in SPACE_GRANTABLE_ACTION_TYPES
+    item["supports_task_grant"] = can_space_grant
+    item["supports_space_grant"] = can_space_grant
     return item
 
 
@@ -553,6 +558,25 @@ async def get_activity(user: dict = Depends(require_auth)) -> dict:
     }
 
 
+@router.get("/approvals/grants")
+async def get_approval_grants(user: dict = Depends(require_auth)) -> dict:
+    uid = user["user_id"]
+    grants = list_space_action_grants(user_id=uid)
+    return {"grants": grants, "ttl_days": SPACE_GRANT_TTL_DAYS}
+
+
+@router.delete("/approvals/grants/{grant_id}")
+async def delete_approval_grant(
+    grant_id: str,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
+    revoked = revoke_space_action_grant(grant_id, user_id=uid)
+    if not revoked:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="授权记录不存在")
+    return {"ok": True, "revoked_id": grant_id}
+
+
 @router.post("/approvals/{approval_id}/resolve")
 async def resolve_approval(
     approval_id: str,
@@ -593,8 +617,8 @@ async def resolve_approval(
             persisted_payload["value"] = "***"
     effective_grant_scope: str | None = None
     if body.decision == "approve":
-        if body.grant_scope == "task" and apr["action_type"] in TASK_GRANTABLE_ACTION_TYPES:
-            effective_grant_scope = "task"
+        if body.grant_scope in ("space", "task") and apr["action_type"] in SPACE_GRANTABLE_ACTION_TYPES:
+            effective_grant_scope = "space"
         else:
             effective_grant_scope = "once"
         persisted_payload["grant_scope"] = effective_grant_scope
@@ -623,17 +647,10 @@ async def resolve_approval(
         )
         should_check_resume = False
 
+    created_grant: dict[str, Any] | None = None
     with get_conn() as conn:
         if not task_chain_id:
             task_chain_id = resolve_task_chain_id(apr["task_id"], user_id=uid, conn=conn)
-        if effective_grant_scope == "task":
-            grant_task_chain_action(
-                chain_id=task_chain_id,
-                action_type=apr["action_type"],
-                source_approval_id=approval_id,
-                user_id=uid,
-                conn=conn,
-            )
         if target_space_id:
             owns_space = conn.execute(
                 "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
@@ -641,6 +658,14 @@ async def resolve_approval(
             ).fetchone()
             if not owns_space:
                 target_space_id = None
+        if effective_grant_scope == "space":
+            created_grant = grant_space_action(
+                space_id=target_space_id,
+                action_type=apr["action_type"],
+                source_approval_id=approval_id,
+                user_id=uid,
+                conn=conn,
+            )
         conn.execute(
             "UPDATE approvals SET status = ?, payload_json = ?, resolved_at = ? WHERE id = ? AND user_id = ?",
             (new_status, json.dumps(persisted_payload, ensure_ascii=False), now, approval_id, uid),
@@ -755,13 +780,17 @@ async def resolve_approval(
 
     approval_out = {k: v for k, v in dict(updated).items() if k != "payload_json"}
     approval_out["payload"] = updated_payload
-    approval_out["supports_task_grant"] = approval_out["action_type"] in TASK_GRANTABLE_ACTION_TYPES
+    can_space_grant = approval_out["action_type"] in SPACE_GRANTABLE_ACTION_TYPES
+    approval_out["supports_task_grant"] = can_space_grant
+    approval_out["supports_space_grant"] = can_space_grant
 
     return {
         "ok": True,
         "approval": approval_out,
         "result": exec_result,
         "grant_scope": effective_grant_scope,
+        "grant_space_id": target_space_id,
+        "grant": created_grant,
         "task_chain_id": task_chain_id,
         "resumed_task_id": resumed_task_id,
         "resume_skipped_reason": resume_skipped_reason,

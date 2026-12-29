@@ -94,6 +94,585 @@ class LLMResponse:
     provider_id: str = ""
 
 
+# ---------------------------------------------------------------------------
+# Text-encoded tool-call fallback parser & real-time stream suppressor
+# Handles DeepSeek DSML (<｜DSML｜...>, <|DSML|...>), <tool_call>, and fenced JSON
+# ---------------------------------------------------------------------------
+
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+_DSML_START_RE = re.compile(r"<[｜|]\s*DSML\s*[｜|]", re.IGNORECASE)
+_DSML_WRAPPER_OPEN_RE = re.compile(
+    r"<[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>",
+    re.IGNORECASE,
+)
+_DSML_WRAPPER_CLOSE_RE = re.compile(
+    r"</[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>",
+    re.IGNORECASE,
+)
+_DSML_WRAPPER_BLOCK_RE = re.compile(
+    r"<[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>([\s\S]*?)"
+    r"(?:</[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>|$)",
+    re.IGNORECASE,
+)
+_DSML_INVOKE_RE = re.compile(
+    r"<[｜|]\s*DSML\s*[｜|]\s*invoke\b([^>]*?)(?:/>|>([\s\S]*?)"
+    r"(?:</[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|</invoke\s*>|"
+    r"(?=<[｜|]\s*DSML\s*[｜|]\s*invoke\b)|"
+    r"(?=</[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>)|$))",
+    re.IGNORECASE,
+)
+_DSML_INVOKE_CLOSE_RE = re.compile(
+    r"</[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|</invoke\s*>",
+    re.IGNORECASE,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<[｜|]\s*DSML\s*[｜|]\s*parameter\b([^>]*)>([\s\S]*?)</[｜|]\s*DSML\s*[｜|]\s*parameter\s*>",
+    re.IGNORECASE,
+)
+_DSML_DANGLING_TAG_RE = re.compile(
+    r"</?[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?|invoke|parameter)\b[^>]*>",
+    re.IGNORECASE,
+)
+_ATTR_NAME_RE = re.compile(
+    r"""\bname\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'/>]+))""",
+    re.IGNORECASE,
+)
+_ATTR_STRING_RE = re.compile(
+    r"""\bstring\s*=\s*(?:"(true|false)"|'(true|false)'|(true|false))""",
+    re.IGNORECASE,
+)
+_XML_TOOL_CALL_RE = re.compile(
+    r"<(tool_call|function_call)\b[^>]*>([\s\S]*?)</\1\s*>",
+    re.IGNORECASE,
+)
+_XML_TOOL_CALL_OPEN_RE = re.compile(r"<(?:tool_call|function_call)\b[^>]*>", re.IGNORECASE)
+_XML_TOOL_CALL_CLOSE_RE = re.compile(r"</(?:tool_call|function_call)\s*>", re.IGNORECASE)
+_QWEN_XML_FN_RE = re.compile(
+    r"<function\s*=\s*([^\s>\"']+)\s*>([\s\S]*?)</function\s*>",
+    re.IGNORECASE,
+)
+_QWEN_XML_PARAM_RE = re.compile(
+    r"<parameter\s*=\s*([^\s>\"']+)\s*>([\s\S]*?)</parameter\s*>",
+    re.IGNORECASE,
+)
+_FENCED_TOOL_JSON_OPEN_RE = re.compile(r"```(?:json|tool_call)\b[^\n]*\n", re.IGNORECASE)
+_FENCED_TOOL_JSON_RE = re.compile(r"```(?:json|tool_call)\b[^\n]*\n([\s\S]*?)```", re.IGNORECASE)
+_FENCED_ANY_STRIP_RE = re.compile(r"^```(?:json|tool_call)?\b[^\n]*\n([\s\S]*?)```$", re.IGNORECASE)
+_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_DSML_PARTIAL_PREFIX_RE = re.compile(
+    r"^<(?:[｜|](?:\s*(?:d(?:s(?:m(?:l(?:\s*[｜|]?)?)?)?)?)?)?)?$",
+    re.IGNORECASE,
+)
+_ALLOWED_TOOL_JSON_KEYS = frozenset({"id", "type", "name", "tool", "arguments", "parameters", "input", "function"})
+
+
+def _extract_attr(pattern: re.Pattern[str], attrs: str) -> str | None:
+    m = pattern.search(attrs or "")
+    if not m:
+        return None
+    for grp in m.groups():
+        if grp is not None:
+            return grp.strip()
+    return None
+
+
+def _coerce_text_param_value(raw_val: str, string_flag: str | None) -> Any:
+    if string_flag is not None:
+        flag = string_flag.lower()
+        if flag == "true":
+            return raw_val
+        if flag == "false":
+            stripped = raw_val.strip()
+            if not stripped:
+                return ""
+            try:
+                return json.loads(stripped)
+            except json.JSONDecodeError:
+                low = stripped.lower()
+                if low == "true":
+                    return True
+                if low == "false":
+                    return False
+                if low == "null":
+                    return None
+                return stripped
+
+    stripped = raw_val.strip()
+    if stripped in {"true", "false", "null"} or _NUMBER_RE.match(stripped) or (
+        (stripped.startswith("{") and stripped.endswith("}"))
+        or (stripped.startswith("[") and stripped.endswith("]"))
+    ):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            pass
+    return raw_val
+
+
+def _parse_dsml_invokes(body: str) -> list[tuple[str, dict[str, Any]]]:
+    parsed: list[tuple[str, dict[str, Any]]] = []
+    for inv in _DSML_INVOKE_RE.finditer(body):
+        attrs = inv.group(1) or ""
+        inv_body = inv.group(2) or ""
+        name = _extract_attr(_ATTR_NAME_RE, attrs)
+        if not name:
+            continue
+        args: dict[str, Any] = {}
+        param_found = False
+        for pm in _DSML_PARAM_RE.finditer(inv_body):
+            param_found = True
+            p_attrs = pm.group(1) or ""
+            p_val = pm.group(2) or ""
+            p_name = _extract_attr(_ATTR_NAME_RE, p_attrs)
+            if not p_name:
+                continue
+            s_flag = _extract_attr(_ATTR_STRING_RE, p_attrs)
+            args[p_name] = _coerce_text_param_value(p_val, s_flag)
+        if not param_found:
+            trimmed = inv_body.strip()
+            if trimmed.startswith("{") and trimmed.endswith("}"):
+                args = _safe_parse_json(trimmed)
+        parsed.append((name, args))
+    return parsed
+
+
+def _parse_tool_call_json_payload(
+    raw_text: str,
+    *,
+    allowed_tool_names: set[str] | None,
+    strict_fenced: bool,
+) -> list[tuple[str, dict[str, Any]]]:
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return []
+    m_fence = _FENCED_ANY_STRIP_RE.match(cleaned)
+    if m_fence:
+        cleaned = m_fence.group(1).strip()
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return []
+
+    items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+    if not items:
+        return []
+
+    results: list[tuple[str, dict[str, Any]]] = []
+    for obj in items:
+        if not isinstance(obj, dict):
+            if strict_fenced:
+                return []
+            continue
+        if strict_fenced and not set(obj.keys()).issubset(_ALLOWED_TOOL_JSON_KEYS):
+            return []
+
+        fn = obj.get("function") if isinstance(obj.get("function"), dict) else None
+        raw_name = obj.get("name") or obj.get("tool") or (fn.get("name") if fn is not None else None)
+        name = str(raw_name).strip() if isinstance(raw_name, str) else ""
+        if not name:
+            if strict_fenced:
+                return []
+            continue
+
+        has_arg_key = any(k in obj for k in ("arguments", "parameters", "input")) or (
+            fn is not None and any(k in fn for k in ("arguments", "parameters", "input"))
+        )
+        if strict_fenced:
+            if allowed_tool_names is not None and name not in allowed_tool_names:
+                return []
+            if not has_arg_key and allowed_tool_names is None:
+                return []
+        elif not has_arg_key and allowed_tool_names is not None and name not in allowed_tool_names:
+            continue
+
+        raw_args: Any = {}
+        if "arguments" in obj and obj["arguments"] is not None:
+            raw_args = obj["arguments"]
+        elif "parameters" in obj and obj["parameters"] is not None:
+            raw_args = obj["parameters"]
+        elif "input" in obj and obj["input"] is not None:
+            raw_args = obj["input"]
+        elif fn is not None:
+            for k in ("arguments", "parameters", "input"):
+                if k in fn and fn[k] is not None:
+                    raw_args = fn[k]
+                    break
+
+        results.append((name, _safe_parse_json(raw_args)))
+    return results
+
+
+def _parse_qwen_xml_tool_calls(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+    parsed: list[tuple[str, dict[str, Any]]] = []
+    for fm in _QWEN_XML_FN_RE.finditer(raw_text or ""):
+        name = fm.group(1).strip()
+        body = fm.group(2) or ""
+        if not name:
+            continue
+        args: dict[str, Any] = {}
+        for pm in _QWEN_XML_PARAM_RE.finditer(body):
+            k = pm.group(1).strip()
+            v = pm.group(2) or ""
+            if k:
+                args[k] = _coerce_text_param_value(v, None)
+        parsed.append((name, args))
+    return parsed
+
+
+def _extract_text_tool_calls_segment(
+    segment: str,
+    *,
+    allowed_tool_names: set[str] | None,
+) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
+    if not segment:
+        return segment, []
+
+    working = segment
+    extracted: list[tuple[str, dict[str, Any]]] = []
+    modified = False
+
+    # 1a. DSML wrapped blocks (<｜DSML｜ calls> / <｜DSML｜function_calls> / <|DSML|...>)
+    if _DSML_START_RE.search(working):
+        def _replace_dsml_wrapper(match: re.Match[str]) -> str:
+            nonlocal modified
+            invokes = _parse_dsml_invokes(match.group(1) or "")
+            if invokes:
+                extracted.extend(invokes)
+                modified = True
+                return ""
+            return match.group(0)
+
+        working = _DSML_WRAPPER_BLOCK_RE.sub(_replace_dsml_wrapper, working)
+
+        # 1b. Bare DSML invokes without outer wrapper
+        def _replace_dsml_invoke(match: re.Match[str]) -> str:
+            nonlocal modified
+            invokes = _parse_dsml_invokes(match.group(0))
+            if invokes:
+                extracted.extend(invokes)
+                modified = True
+                return ""
+            return match.group(0)
+
+        working = _DSML_INVOKE_RE.sub(_replace_dsml_invoke, working)
+        if modified:
+            working = _DSML_DANGLING_TAG_RE.sub("", working)
+
+    # 2. <tool_call>...</tool_call> and <function_call>...</function_call>
+    if "<tool_call" in working.lower() or "<function_call" in working.lower():
+        def _replace_xml_tc(match: re.Match[str]) -> str:
+            nonlocal modified
+            body = match.group(2) or ""
+            found = _parse_tool_call_json_payload(
+                body,
+                allowed_tool_names=allowed_tool_names,
+                strict_fenced=False,
+            )
+            if not found:
+                found = _parse_qwen_xml_tool_calls(body)
+            if found:
+                extracted.extend(found)
+                modified = True
+                return ""
+            return match.group(0)
+
+        working = _XML_TOOL_CALL_RE.sub(_replace_xml_tc, working)
+
+    # 3. Fenced ```json {"name": ...}``` or ```tool_call ...``` blocks
+    if "```" in working:
+        def _replace_fenced_json(match: re.Match[str]) -> str:
+            nonlocal modified
+            body = match.group(1) or ""
+            found = _parse_tool_call_json_payload(
+                body,
+                allowed_tool_names=allowed_tool_names,
+                strict_fenced=True,
+            )
+            if found:
+                extracted.extend(found)
+                modified = True
+                return ""
+            return match.group(0)
+
+        working = _FENCED_TOOL_JSON_RE.sub(_replace_fenced_json, working)
+
+    if not modified:
+        return segment, []
+    return working, extracted
+
+
+def extract_text_tool_calls(
+    text: str,
+    *,
+    allowed_tool_names: set[str] | None = None,
+    id_prefix: str = "txt_call",
+    existing_ids: set[str] | None = None,
+) -> tuple[str, list[ToolCallItem]]:
+    """Extract leaked text-encoded tool calls (DSML, <tool_call>, fenced JSON) and strip them from prose.
+
+    Preserves <think>...</think> blocks untouched so internal reasoning never triggers tool calls.
+    """
+    if not text:
+        return text, []
+
+    raw_calls: list[tuple[str, dict[str, Any]]] = []
+    out_parts: list[str] = []
+    pos = 0
+    for m in _THINK_BLOCK_RE.finditer(text):
+        before = text[pos : m.start()]
+        cleaned_before, calls_before = _extract_text_tool_calls_segment(
+            before,
+            allowed_tool_names=allowed_tool_names,
+        )
+        out_parts.append(cleaned_before)
+        raw_calls.extend(calls_before)
+        out_parts.append(m.group(0))
+        pos = m.end()
+
+    tail = text[pos:]
+    cleaned_tail, calls_tail = _extract_text_tool_calls_segment(
+        tail,
+        allowed_tool_names=allowed_tool_names,
+    )
+    out_parts.append(cleaned_tail)
+    raw_calls.extend(calls_tail)
+
+    if not raw_calls:
+        return text, []
+
+    used = set(existing_ids or ())
+    tool_calls: list[ToolCallItem] = []
+    next_idx = 0
+    for name, args in raw_calls:
+        while f"{id_prefix}_{next_idx}" in used:
+            next_idx += 1
+        tc_id = f"{id_prefix}_{next_idx}"
+        used.add(tc_id)
+        next_idx += 1
+        tool_calls.append(ToolCallItem(id=tc_id, name=name, arguments=args))
+
+    cleaned = "".join(out_parts)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, tool_calls
+
+
+class TextToolCallStreamFilter:
+    """Incrementally suppress leaked DSML / <tool_call> / tool-call fenced JSON during delta streaming."""
+
+    def __init__(self, allowed_tool_names: set[str] | None = None) -> None:
+        self._allowed = allowed_tool_names
+        self._mode: str = "normal"  # normal | suppress_dsml | suppress_tool_call | buffer_fence
+        self._dsml_wrapper: bool = False
+        self._in_think: bool = False
+        self._pending: str = ""
+        self._buf: str = ""
+        self._reported_tool: str = ""
+        self._last_reported_bytes: int = -1
+
+    @staticmethod
+    def _find_partial_marker_hold_pos(text: str) -> int | None:
+        """Return start index of a trailing substring that could begin a tool-call or <think> marker."""
+        n = len(text)
+        if n == 0:
+            return None
+        window_start = max(0, n - 24)
+        hold_pos: int | None = None
+
+        lt = text.rfind("<", window_start)
+        if lt >= 0:
+            tail = text[lt:]
+            low = tail.lower()
+            is_partial = (
+                bool(_DSML_PARTIAL_PREFIX_RE.match(low))
+                or "<tool_call".startswith(low)
+                or "<function_call".startswith(low)
+                or "<think>".startswith(low)
+                or (low.startswith(("<tool_call", "<function_call")) and ">" not in low)
+            )
+            if is_partial:
+                hold_pos = lt
+
+        bt = text.rfind("`", window_start)
+        if bt >= 0:
+            # Walk back to start of contiguous backticks
+            start_bt = bt
+            while start_bt > 0 and text[start_bt - 1] == "`":
+                start_bt -= 1
+            tail = text[start_bt:]
+            low = tail.lower()
+            is_fence_partial = (
+                low in {"`", "``", "```"}
+                or "```json".startswith(low)
+                or "```tool_call".startswith(low)
+                or (low.startswith(("```json", "```tool_call")) and "\n" not in low)
+            )
+            if is_fence_partial:
+                hold_pos = start_bt if hold_pos is None else min(hold_pos, start_bt)
+
+        return hold_pos
+
+    def _check_dsml_progress(self, progress_out: list[tuple[str, int]]) -> None:
+        last_match: re.Match[str] | None = None
+        for m in re.finditer(r"<[｜|]\s*DSML\s*[｜|]\s*invoke\b([^>]*)", self._buf, re.IGNORECASE):
+            last_match = m
+        if not last_match:
+            return
+        name = _extract_attr(_ATTR_NAME_RE, last_match.group(1) or "")
+        if not name:
+            return
+        b_len = len(self._buf.encode("utf-8"))
+        if name != self._reported_tool or self._last_reported_bytes < 0 or (b_len - self._last_reported_bytes >= 512):
+            self._reported_tool = name
+            self._last_reported_bytes = b_len
+            progress_out.append((name, b_len))
+
+    def _drain_pending(self, text_out: list[str], progress_out: list[tuple[str, int]]) -> None:
+        while self._pending:
+            if self._in_think:
+                low = self._pending.lower()
+                close_idx = low.find("</think>")
+                if close_idx >= 0:
+                    end_pos = close_idx + len("</think>")
+                    text_out.append(self._pending[:end_pos])
+                    self._pending = self._pending[end_pos:]
+                    self._in_think = False
+                    continue
+                # Hold back possible partial </think> at tail
+                keep = 0
+                for k in range(min(len(low), len("</think>") - 1), 0, -1):
+                    if "</think>".startswith(low[-k:]):
+                        keep = k
+                        break
+                emit_len = len(self._pending) - keep
+                if emit_len > 0:
+                    text_out.append(self._pending[:emit_len])
+                    self._pending = self._pending[emit_len:]
+                return
+
+            candidates: list[tuple[int, str, re.Match[str] | None]] = []
+            m_think = re.search(r"<think>", self._pending, re.IGNORECASE)
+            if m_think:
+                candidates.append((m_think.start(), "think", m_think))
+            m_dsml = _DSML_START_RE.search(self._pending)
+            if m_dsml:
+                candidates.append((m_dsml.start(), "suppress_dsml", m_dsml))
+            m_xml = _XML_TOOL_CALL_OPEN_RE.search(self._pending)
+            if m_xml:
+                candidates.append((m_xml.start(), "suppress_tool_call", m_xml))
+            m_fence = _FENCED_TOOL_JSON_OPEN_RE.search(self._pending)
+            if m_fence:
+                candidates.append((m_fence.start(), "buffer_fence", m_fence))
+
+            if candidates:
+                candidates.sort(key=lambda item: item[0])
+                pos, kind, match_obj = candidates[0]
+                if kind == "think":
+                    assert match_obj is not None
+                    text_out.append(self._pending[: match_obj.end()])
+                    self._pending = self._pending[match_obj.end() :]
+                    self._in_think = True
+                    continue
+
+                if pos > 0:
+                    text_out.append(self._pending[:pos])
+                self._buf = self._pending[pos:]
+                self._pending = ""
+                self._mode = kind
+                self._dsml_wrapper = bool(kind == "suppress_dsml" and _DSML_WRAPPER_OPEN_RE.match(self._buf))
+                self._reported_tool = ""
+                self._last_reported_bytes = -1
+                self._process_buf(text_out, progress_out)
+                continue
+
+            hold_pos = self._find_partial_marker_hold_pos(self._pending)
+            if hold_pos is not None:
+                if hold_pos > 0:
+                    text_out.append(self._pending[:hold_pos])
+                    self._pending = self._pending[hold_pos:]
+                return
+            text_out.append(self._pending)
+            self._pending = ""
+            return
+
+    def _process_buf(self, text_out: list[str], progress_out: list[tuple[str, int]]) -> None:
+        if self._mode == "suppress_dsml":
+            if not self._dsml_wrapper and _DSML_WRAPPER_OPEN_RE.match(self._buf):
+                self._dsml_wrapper = True
+            self._check_dsml_progress(progress_out)
+            close_re = _DSML_WRAPPER_CLOSE_RE if self._dsml_wrapper else _DSML_INVOKE_CLOSE_RE
+            m_close = close_re.search(self._buf)
+            if m_close:
+                trailing = self._buf[m_close.end() :]
+                self._buf = ""
+                self._mode = "normal"
+                self._dsml_wrapper = False
+                self._reported_tool = ""
+                self._last_reported_bytes = -1
+                if trailing:
+                    self._pending = trailing + self._pending
+            return
+
+        if self._mode == "suppress_tool_call":
+            m_close = _XML_TOOL_CALL_CLOSE_RE.search(self._buf)
+            if m_close:
+                block = self._buf[: m_close.end()]
+                trailing = self._buf[m_close.end() :]
+                self._buf = ""
+                self._mode = "normal"
+                _, found = extract_text_tool_calls(block, allowed_tool_names=self._allowed)
+                if not found:
+                    text_out.append(block)
+                if trailing:
+                    self._pending = trailing + self._pending
+            return
+
+        if self._mode == "buffer_fence":
+            m_full = _FENCED_TOOL_JSON_RE.match(self._buf)
+            if m_full:
+                block = self._buf[: m_full.end()]
+                trailing = self._buf[m_full.end() :]
+                self._buf = ""
+                self._mode = "normal"
+                _, found = extract_text_tool_calls(block, allowed_tool_names=self._allowed)
+                if not found:
+                    text_out.append(block)
+                if trailing:
+                    self._pending = trailing + self._pending
+            return
+
+    def feed(self, chunk: str) -> tuple[list[str], list[tuple[str, int]]]:
+        if not chunk:
+            return [], []
+        text_out: list[str] = []
+        progress_out: list[tuple[str, int]] = []
+        if self._mode == "normal":
+            self._pending += chunk
+            self._drain_pending(text_out, progress_out)
+        else:
+            self._buf += chunk
+            self._process_buf(text_out, progress_out)
+            if self._mode == "normal" and self._pending:
+                self._drain_pending(text_out, progress_out)
+        return text_out, progress_out
+
+    def flush(self) -> tuple[list[str], list[tuple[str, int]]]:
+        text_out: list[str] = []
+        progress_out: list[tuple[str, int]] = []
+        if self._buf:
+            cleaned, found = extract_text_tool_calls(self._buf, allowed_tool_names=self._allowed)
+            if found:
+                if cleaned:
+                    text_out.append(cleaned)
+            elif self._mode != "suppress_dsml":
+                text_out.append(self._buf)
+            self._buf = ""
+            self._mode = "normal"
+        if self._pending:
+            text_out.append(self._pending)
+            self._pending = ""
+        return text_out, progress_out
+
+
 DeltaCallback = Callable[[str], Awaitable[None]]
 ReasoningCallback = Callable[[str], Awaitable[None]]
 ToolProgressCallback = Callable[[str, int], Awaitable[None]]
@@ -2187,13 +2766,29 @@ async def stream_turn(
         retries_performed = 0
         response: LLMResponse | None = None
 
+        allowed_tool_names = {t.name for t in tools} if tools else None
+
         while True:
             emitted_any_output = False
+            stream_filter = TextToolCallStreamFilter(allowed_tool_names=allowed_tool_names) if tools else None
 
             async def _tracked_on_delta(chunk: str) -> None:
                 nonlocal emitted_any_output
-                if chunk:
-                    emitted_any_output = True
+                if not chunk:
+                    return
+                if stream_filter is not None:
+                    text_pieces, progress_events = stream_filter.feed(chunk)
+                    for t_name, b_len in progress_events:
+                        emitted_any_output = True
+                        if on_tool_progress:
+                            await on_tool_progress(t_name, b_len)
+                    for piece in text_pieces:
+                        if piece:
+                            emitted_any_output = True
+                            if on_delta:
+                                await on_delta(piece)
+                    return
+                emitted_any_output = True
                 if on_delta:
                     await on_delta(chunk)
 
@@ -2226,6 +2821,14 @@ async def stream_turn(
 
             try:
                 response = await adapter.stream_turn(**adapter_kwargs)
+                if stream_filter is not None:
+                    flushed_texts, flushed_progress = stream_filter.flush()
+                    for t_name, b_len in flushed_progress:
+                        if on_tool_progress:
+                            await on_tool_progress(t_name, b_len)
+                    for piece in flushed_texts:
+                        if piece and on_delta:
+                            await on_delta(piece)
                 break
             except LLMUpstreamError as exc:
                 can_retry = (
@@ -2334,6 +2937,25 @@ async def stream_turn(
                 ) from exc
 
         assert response is not None
+        if tools and response.content:
+            cleaned_content, fallback_calls = extract_text_tool_calls(
+                response.content,
+                allowed_tool_names=allowed_tool_names,
+                existing_ids={tc.id for tc in response.tool_calls},
+            )
+            if fallback_calls:
+                logger.info(
+                    "Recovered %d text-encoded tool call(s) from assistant content (model=%s, protocol=%s): %s",
+                    len(fallback_calls),
+                    model,
+                    protocol,
+                    [tc.name for tc in fallback_calls],
+                )
+                response.tool_calls = [*response.tool_calls, *fallback_calls]
+                response.content = cleaned_content
+            elif cleaned_content != response.content:
+                response.content = cleaned_content
+
         record_token_usage(
             provider["id"],
             response.input_tokens,

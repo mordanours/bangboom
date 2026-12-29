@@ -16,7 +16,7 @@ from app.db.database import get_conn, new_id
 from app.services.artifacts_store import UnsafePathError, resolve_safe_path, sanitize_filename
 
 _DEFAULT_TIMEOUT_SEC = 20
-_MAX_TIMEOUT_SEC = 30
+_MAX_TIMEOUT_SEC = 60
 _MAX_OUTPUT_CHARS = 8000
 _MAX_CODE_CHARS = 100_000
 _MAX_STAGED_FILES = 50

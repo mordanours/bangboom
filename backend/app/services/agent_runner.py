@@ -24,6 +24,7 @@ from app.services.context_builder import (
 )
 from app.services.llm_router import (
     estimate_messages_tokens,
+    extract_text_tool_calls,
     format_friendly_llm_error,
     load_provider,
     stream_turn,
@@ -311,6 +312,9 @@ class TaskStreamBus:
 
 _BUSES: dict[str, TaskStreamBus] = {}
 _BG_TASKS: set[asyncio.Task] = set()
+DEFAULT_MAX_TOOL_STEPS = 30
+MAX_TOOL_STEPS_CAP = 60
+MAX_STEP_CONTINUATIONS = 2
 MAX_APPROVAL_RESUME_DEPTH = 3
 AUTO_RESUME_ACTION_TYPES = frozenset(
     {
@@ -449,7 +453,8 @@ def _build_approval_resume_turn(
     if exec_ok:
         continuation_instruction = (
             "审批已通过且执行成功。请直接基于上述真实执行输出继续完成用户的原始请求"
-            "（例如整理结构化要点、调用 `save_artifact` 落盘文档或给出最终回复），无需重复提交相同的审批。"
+            "（例如整理结构化要点、调用 `save_artifact` 落盘文档、调用 `save_space_app`/`patch_space_app` 写入空间微应用或给出最终回复），"
+            "长任务必须完成最终落盘才算完成，不得以进度汇报收尾，无需重复提交相同的审批。"
         )
     elif resume_depth < MAX_APPROVAL_RESUME_DEPTH:
         continuation_instruction = (
@@ -658,6 +663,51 @@ async def run_agent_task(
         )
 
 
+_CONTINUATION_MARKER = "## 自动续跑进度摘要"
+
+
+def _build_step_continuation_summary(
+    steps_log: list[dict[str, Any]],
+    *,
+    continuation_idx: int,
+    max_continuations: int,
+) -> str:
+    recent = steps_log[-10:]
+    lines = [
+        f"{_CONTINUATION_MARKER}（第 {continuation_idx}/{max_continuations} 次续跑，累计已执行 {len(steps_log)} 步）",
+        "近期已完成步骤：",
+    ]
+    for s in recent:
+        tool_name = str(s.get("tool") or "tool")
+        status = str(s.get("status") or "done")
+        summary = str(s.get("summary") or "").strip()[:120]
+        lines.append(f"- 第 {s.get('step', '?')} 步 `{tool_name}` [{status}]：{summary or '完成'}")
+    lines.append(
+        "请基于已有上下文与上述进度无缝继续执行剩余步骤，直到真正完成最终落盘（如写入空间微应用/保存文档）并交付最终结果，不要重复已完成步骤，也不要仅以进度汇报收尾。"
+    )
+    return "\n".join(lines)
+
+
+def _inject_continuation_summary(
+    messages: list[dict[str, Any]],
+    summary_text: str,
+) -> list[dict[str, Any]]:
+    """Insert/replace the auto-continuation summary among leading system messages for protocol safety."""
+    leading_sys: list[dict[str, Any]] = []
+    rest: list[dict[str, Any]] = []
+    in_prefix = True
+    for msg in messages:
+        if in_prefix and msg.get("role") == "system":
+            if _CONTINUATION_MARKER in str(msg.get("content") or ""):
+                continue
+            leading_sys.append(msg)
+        else:
+            in_prefix = False
+            rest.append(msg)
+    leading_sys.append({"role": "system", "content": summary_text})
+    return leading_sys + rest
+
+
 async def _run_agent_task_scoped(
     *,
     task_id: str,
@@ -670,7 +720,13 @@ async def _run_agent_task_scoped(
     resume_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bus = get_or_create_bus(task_id, user_id=effective_uid)
-    max_steps = max(1, min(int(get_setting("max_tool_steps", "12", user_id=effective_uid) or 12), 20))
+    max_steps = max(
+        1,
+        min(
+            int(get_setting("max_tool_steps", str(DEFAULT_MAX_TOOL_STEPS), user_id=effective_uid) or DEFAULT_MAX_TOOL_STEPS),
+            MAX_TOOL_STEPS_CAP,
+        ),
+    )
     resume_depth = int((resume_context or {}).get("resume_depth") or 0)
     task_chain_id = str((resume_context or {}).get("task_chain_id") or "").strip() or resolve_task_chain_id(
         task_id, user_id=effective_uid
@@ -761,6 +817,8 @@ async def _run_agent_task_scoped(
 
         turn_tools = None if lean_ollama_app_mode else TOOL_SPECS
         turn_max_steps = 1 if lean_ollama_app_mode else max_steps
+        max_continuations = 0 if lean_ollama_app_mode else max(0, int(MAX_STEP_CONTINUATIONS))
+        allowed_tool_names = {t.name for t in turn_tools} if turn_tools else None
 
         bus.publish("start", {"task_id": task_id, "space_id": space_id})
         if initial_resume_step is not None:
@@ -769,127 +827,11 @@ async def _run_agent_task_scoped(
             _update_task_steps(task_id, steps_log, 0, user_id=effective_uid)
         bus.publish("progress_updated", build_progress_snapshot())
 
-        for step_idx in range(1, turn_max_steps + 1):
-            # Proactive pre-step context guard: prune old tool outputs / history or compact working state before overflow.
-            est_tokens = estimate_messages_tokens(messages, turn_tools)
-            if est_tokens > ctx_budget.soft_limit:
-                messages, did_prune = prune_messages_for_budget(
-                    messages,
-                    ctx_budget,
-                    tools=turn_tools,
-                    keep_recent_tool_rounds=1,
-                )
-                est_after = estimate_messages_tokens(messages, turn_tools)
-                did_compact = False
-                if est_after > ctx_budget.hard_limit:
-                    messages, did_compact = await compact_working_loop_messages(
-                        messages,
-                        ctx_budget,
-                        tools=turn_tools,
-                        user_id=effective_uid,
-                        provider_id=provider_id,
-                        transport=transport,
-                    )
-                    est_after = estimate_messages_tokens(messages, turn_tools)
-                if did_prune or did_compact:
-                    logger.info(
-                        "Task %s step %d context compacted: %d -> %d tokens (limit=%d)",
-                        task_id,
-                        step_idx,
-                        est_tokens,
-                        est_after,
-                        ctx_budget.input_budget,
-                    )
-                    bus.publish(
-                        "context_compacted",
-                        {
-                            "step": step_idx,
-                            "before_tokens": est_tokens,
-                            "after_tokens": est_after,
-                            "mode": "checkpoint" if did_compact else "prune",
-                        },
-                    )
-
-            turn_deltas: list[str] = []
-            inline_reasoning_parts: list[str] = []
-            splitter = ThinkTagSplitter()
-            stream_html_state = {"started": False, "start_idx": -1, "last_bytes": -1}
-
-            async def _emit_split_items(items: list[tuple[str, str]]) -> None:
-                for kind, text_piece in items:
-                    if not text_piece:
-                        continue
-                    if kind == "reasoning":
-                        inline_reasoning_parts.append(text_piece)
-                        bus.publish("reasoning", {"text": text_piece})
-                    else:
-                        turn_deltas.append(text_piece)
-                        bus.publish("delta", {"text": text_piece})
-                        if is_ollama_space:
-                            joined = "".join(turn_deltas)
-                            if not stream_html_state["started"]:
-                                m_open = re.search(r"```(?:html|htm)\s*\n", joined, re.IGNORECASE)
-                                if m_open:
-                                    stream_html_state["started"] = True
-                                    stream_html_state["start_idx"] = m_open.end()
-                                    stream_html_state["last_bytes"] = 0
-                                    bus.publish(
-                                        "tool_progress",
-                                        {"step": step_idx, "tool": "save_space_app", "bytes": 0},
-                                    )
-                            if stream_html_state["started"]:
-                                body_so_far = joined[stream_html_state["start_idx"] :]
-                                b_len = len(body_so_far.encode("utf-8"))
-                                if b_len - stream_html_state["last_bytes"] >= 512:
-                                    stream_html_state["last_bytes"] = b_len
-                                    bus.publish(
-                                        "tool_progress",
-                                        {"step": step_idx, "tool": "save_space_app", "bytes": b_len},
-                                    )
-
-            async def _on_delta(chunk: str) -> None:
-                await _emit_split_items(splitter.feed(chunk))
-
-            async def _on_reasoning(chunk: str) -> None:
-                bus.publish("reasoning", {"text": chunk})
-
-            async def _on_tool_progress(tool_name: str, byte_count: int) -> None:
-                bus.publish(
-                    "tool_progress",
-                    {"step": step_idx, "tool": tool_name, "bytes": byte_count},
-                )
-
-            async def _on_retry(attempt: int, max_attempts: int, delay: float, reason: str) -> None:
-                bus.publish(
-                    "retry",
-                    {
-                        "step": step_idx,
-                        "attempt": attempt,
-                        "max_attempts": max_attempts,
-                        "delay_sec": round(delay, 2),
-                        "message": reason,
-                    },
-                )
-
-            try:
-                resp = await stream_turn(
-                    messages=messages,
-                    tools=turn_tools,
-                    tier="strong",
-                    provider_id=provider_id,
-                    on_delta=_on_delta,
-                    on_reasoning=_on_reasoning,
-                    on_tool_progress=_on_tool_progress,
-                    on_retry=_on_retry,
-                    tool_steps_delta=1 if step_idx > 1 else 0,
-                    transport=transport,
-                )
-            except Exception as step_exc:
-                if not is_context_length_error(step_exc):
-                    raise
-                # Reactive recovery: aggressively compact messages and retry once instead of aborting.
-                before_tok = estimate_messages_tokens(messages, turn_tools)
-                messages, did_recover = await compact_working_loop_messages(
+        global_step_idx = 0
+        for continuation_idx in range(0, max_continuations + 1):
+            if continuation_idx > 0:
+                est_before = estimate_messages_tokens(messages, turn_tools)
+                messages, _ = await compact_working_loop_messages(
                     messages,
                     ctx_budget,
                     tools=turn_tools,
@@ -898,123 +840,325 @@ async def _run_agent_task_scoped(
                     transport=transport,
                     force=True,
                 )
-                if not did_recover:
-                    raise
-                after_tok = estimate_messages_tokens(messages, turn_tools)
-                logger.warning(
-                    "Task %s step %d hit context limit; emergency compacted %d -> %d tokens and retrying",
+                cont_summary = _build_step_continuation_summary(
+                    steps_log,
+                    continuation_idx=continuation_idx,
+                    max_continuations=max_continuations,
+                )
+                messages = _inject_continuation_summary(messages, cont_summary)
+                est_after = estimate_messages_tokens(messages, turn_tools)
+                logger.info(
+                    "Task %s auto-continuing round %d/%d after %d tool steps (context %d -> %d tokens)",
                     task_id,
-                    step_idx,
-                    before_tok,
-                    after_tok,
+                    continuation_idx,
+                    max_continuations,
+                    len(steps_log),
+                    est_before,
+                    est_after,
                 )
                 bus.publish(
-                    "context_compacted",
+                    "continuing",
                     {
-                        "step": step_idx,
-                        "before_tokens": before_tok,
-                        "after_tokens": after_tok,
-                        "mode": "emergency_retry",
+                        "task_id": task_id,
+                        "continuation": continuation_idx,
+                        "max_continuations": max_continuations,
+                        "steps_completed": len(steps_log),
+                        "message": "继续执行中",
                     },
                 )
-                turn_deltas.clear()
-                inline_reasoning_parts.clear()
+
+            for round_step_idx in range(1, turn_max_steps + 1):
+                global_step_idx += 1
+                step_idx = global_step_idx
+                # Proactive pre-step context guard: prune old tool outputs / history or compact working state before overflow.
+                est_tokens = estimate_messages_tokens(messages, turn_tools)
+                if est_tokens > ctx_budget.soft_limit:
+                    messages, did_prune = prune_messages_for_budget(
+                        messages,
+                        ctx_budget,
+                        tools=turn_tools,
+                        keep_recent_tool_rounds=1,
+                    )
+                    est_after = estimate_messages_tokens(messages, turn_tools)
+                    did_compact = False
+                    if est_after > ctx_budget.hard_limit:
+                        messages, did_compact = await compact_working_loop_messages(
+                            messages,
+                            ctx_budget,
+                            tools=turn_tools,
+                            user_id=effective_uid,
+                            provider_id=provider_id,
+                            transport=transport,
+                        )
+                        est_after = estimate_messages_tokens(messages, turn_tools)
+                    if did_prune or did_compact:
+                        logger.info(
+                            "Task %s step %d context compacted: %d -> %d tokens (limit=%d)",
+                            task_id,
+                            step_idx,
+                            est_tokens,
+                            est_after,
+                            ctx_budget.input_budget,
+                        )
+                        bus.publish(
+                            "context_compacted",
+                            {
+                                "step": step_idx,
+                                "before_tokens": est_tokens,
+                                "after_tokens": est_after,
+                                "mode": "checkpoint" if did_compact else "prune",
+                            },
+                        )
+
+                turn_deltas: list[str] = []
+                inline_reasoning_parts: list[str] = []
                 splitter = ThinkTagSplitter()
                 stream_html_state = {"started": False, "start_idx": -1, "last_bytes": -1}
-                resp = await stream_turn(
-                    messages=messages,
-                    tools=turn_tools,
-                    tier="strong",
-                    provider_id=provider_id,
-                    on_delta=_on_delta,
-                    on_reasoning=_on_reasoning,
-                    on_tool_progress=_on_tool_progress,
-                    on_retry=_on_retry,
-                    tool_steps_delta=1 if step_idx > 1 else 0,
-                    transport=transport,
-                )
-            await _emit_split_items(splitter.flush())
 
-            last_model = resp.model
-            last_provider_id = resp.provider_id or last_provider_id
-            total_input_tokens += resp.input_tokens
-            total_output_tokens += resp.output_tokens
+                async def _emit_split_items(items: list[tuple[str, str]]) -> None:
+                    for kind, text_piece in items:
+                        if not text_piece:
+                            continue
+                        if kind == "reasoning":
+                            inline_reasoning_parts.append(text_piece)
+                            bus.publish("reasoning", {"text": text_piece})
+                        else:
+                            turn_deltas.append(text_piece)
+                            bus.publish("delta", {"text": text_piece})
+                            if is_ollama_space:
+                                joined = "".join(turn_deltas)
+                                if not stream_html_state["started"]:
+                                    m_open = re.search(r"```(?:html|htm)\s*\n", joined, re.IGNORECASE)
+                                    if m_open:
+                                        stream_html_state["started"] = True
+                                        stream_html_state["start_idx"] = m_open.end()
+                                        stream_html_state["last_bytes"] = 0
+                                        bus.publish(
+                                            "tool_progress",
+                                            {"step": step_idx, "tool": "save_space_app", "bytes": 0},
+                                        )
+                                if stream_html_state["started"]:
+                                    body_so_far = joined[stream_html_state["start_idx"] :]
+                                    b_len = len(body_so_far.encode("utf-8"))
+                                    if b_len - stream_html_state["last_bytes"] >= 512:
+                                        stream_html_state["last_bytes"] = b_len
+                                        bus.publish(
+                                            "tool_progress",
+                                            {"step": step_idx, "tool": "save_space_app", "bytes": b_len},
+                                        )
 
-            clean_content = "".join(turn_deltas)
-            merged_reasoning = (resp.reasoning or "") + "".join(inline_reasoning_parts)
+                async def _on_delta(chunk: str) -> None:
+                    await _emit_split_items(splitter.feed(chunk))
 
-            if clean_content:
-                final_text_parts.append(clean_content)
+                async def _on_reasoning(chunk: str) -> None:
+                    bus.publish("reasoning", {"text": chunk})
 
-            if not resp.tool_calls:
-                ended_with_tool_calls = False
-                final_turn_reasoning = merged_reasoning
-                break
+                async def _on_tool_progress(tool_name: str, byte_count: int) -> None:
+                    bus.publish(
+                        "tool_progress",
+                        {"step": step_idx, "tool": tool_name, "bytes": byte_count},
+                    )
 
-            ended_with_tool_calls = True
-            assistant_turn: dict[str, Any] = {
-                "role": "assistant",
-                "content": clean_content,
-                "tool_calls": [
-                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                    for tc in resp.tool_calls
-                ],
-            }
-            if merged_reasoning:
-                assistant_turn["reasoning_content"] = merged_reasoning
-            messages.append(assistant_turn)
-
-            for tc in resp.tool_calls:
-                safe_args = scrub_sensitive_data(
-                    tc.arguments,
-                    mask_keys={"value"} if tc.name == "pc_browser_act" else None,
-                )
-                step_entry = {
-                    "step": len(steps_log) + 1,
-                    "tool": tc.name,
-                    "args": safe_args,
-                    "status": "running",
-                    "ts": config.now_cst_iso(),
-                }
-                steps_log.append(step_entry)
-                bus.publish("tool_start", step_entry)
-                _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
-                bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
+                async def _on_retry(attempt: int, max_attempts: int, delay: float, reason: str) -> None:
+                    bus.publish(
+                        "retry",
+                        {
+                            "step": step_idx,
+                            "attempt": attempt,
+                            "max_attempts": max_attempts,
+                            "delay_sec": round(delay, 2),
+                            "message": reason,
+                        },
+                    )
 
                 try:
-                    result = await execute_tool(tc.name, tc.arguments, ctx)
-                    step_entry["status"] = "waiting_approval" if result.get("intercepted_by_sentinel") else ("done" if result.get("ok", True) else "error")
-                    step_entry["summary"] = str(result.get("message") or result.get("title") or result.get("error") or "完成")[:140]
-                    if tc.name in {"save_space_app", "patch_space_app"} and result.get("ok", True):
-                        saved_space_app_via_tool = True
-                    if result.get("intercepted_by_sentinel") and not result.get("deduplicated"):
-                        waiting_approval = True
-                except Exception as exc:
-                    result = {"ok": False, "error": str(exc)}
-                    step_entry["status"] = "error"
-                    step_entry["summary"] = str(exc)[:140]
+                    resp = await stream_turn(
+                        messages=messages,
+                        tools=turn_tools,
+                        tier="strong",
+                        provider_id=provider_id,
+                        on_delta=_on_delta,
+                        on_reasoning=_on_reasoning,
+                        on_tool_progress=_on_tool_progress,
+                        on_retry=_on_retry,
+                        tool_steps_delta=1 if step_idx > 1 else 0,
+                        transport=transport,
+                    )
+                except Exception as step_exc:
+                    if not is_context_length_error(step_exc):
+                        raise
+                    # Reactive recovery: aggressively compact messages and retry once instead of aborting.
+                    before_tok = estimate_messages_tokens(messages, turn_tools)
+                    messages, did_recover = await compact_working_loop_messages(
+                        messages,
+                        ctx_budget,
+                        tools=turn_tools,
+                        user_id=effective_uid,
+                        provider_id=provider_id,
+                        transport=transport,
+                        force=True,
+                    )
+                    if not did_recover:
+                        raise
+                    after_tok = estimate_messages_tokens(messages, turn_tools)
+                    logger.warning(
+                        "Task %s step %d hit context limit; emergency compacted %d -> %d tokens and retrying",
+                        task_id,
+                        step_idx,
+                        before_tok,
+                        after_tok,
+                    )
+                    bus.publish(
+                        "context_compacted",
+                        {
+                            "step": step_idx,
+                            "before_tokens": before_tok,
+                            "after_tokens": after_tok,
+                            "mode": "emergency_retry",
+                        },
+                    )
+                    turn_deltas.clear()
+                    inline_reasoning_parts.clear()
+                    splitter = ThinkTagSplitter()
+                    stream_html_state = {"started": False, "start_idx": -1, "last_bytes": -1}
+                    resp = await stream_turn(
+                        messages=messages,
+                        tools=turn_tools,
+                        tier="strong",
+                        provider_id=provider_id,
+                        on_delta=_on_delta,
+                        on_reasoning=_on_reasoning,
+                        on_tool_progress=_on_tool_progress,
+                        on_retry=_on_retry,
+                        tool_steps_delta=1 if step_idx > 1 else 0,
+                        transport=transport,
+                    )
+                await _emit_split_items(splitter.flush())
 
-                bus.publish("tool_end", step_entry)
-                while ctx.events:
-                    ev_name, ev_payload = ctx.events.pop(0)
-                    bus.publish(ev_name, ev_payload)
+                last_model = resp.model
+                last_provider_id = resp.provider_id or last_provider_id
+                total_input_tokens += resp.input_tokens
+                total_output_tokens += resp.output_tokens
 
-                _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
-                bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": compact_tool_result_payload(
-                            result,
-                            max_tokens=ctx_budget.tool_result_budget,
-                        ),
+                # Fallback when stream_turn returned content without invoking on_delta (e.g. non-streaming/mocked)
+                emitted_via_delta = bool(turn_deltas or inline_reasoning_parts)
+                if not emitted_via_delta and resp.content:
+                    fb_splitter = ThinkTagSplitter()
+                    fb_items = fb_splitter.feed(resp.content) + fb_splitter.flush()
+                    fb_text_parts: list[str] = []
+                    for kind, piece in fb_items:
+                        if not piece:
+                            continue
+                        if kind == "reasoning":
+                            inline_reasoning_parts.append(piece)
+                            bus.publish("reasoning", {"text": piece})
+                        else:
+                            fb_text_parts.append(piece)
+                    raw_turn_text = "".join(fb_text_parts)
+                else:
+                    raw_turn_text = "".join(turn_deltas)
+
+                # Defensive text-encoded tool-call recovery (covers DSML / <tool_call> / fenced JSON)
+                clean_content = raw_turn_text
+                if turn_tools and raw_turn_text:
+                    cleaned_txt, fallback_tcs = extract_text_tool_calls(
+                        raw_turn_text,
+                        allowed_tool_names=allowed_tool_names,
+                        existing_ids={tc.id for tc in resp.tool_calls},
+                    )
+                    if fallback_tcs:
+                        logger.info(
+                            "Task %s step %d recovered %d text tool call(s) in agent_runner: %s",
+                            task_id,
+                            step_idx,
+                            len(fallback_tcs),
+                            [tc.name for tc in fallback_tcs],
+                        )
+                        resp.tool_calls = [*resp.tool_calls, *fallback_tcs]
+                        clean_content = cleaned_txt
+                    elif cleaned_txt != raw_turn_text:
+                        clean_content = cleaned_txt
+
+                if not emitted_via_delta and clean_content:
+                    bus.publish("delta", {"text": clean_content})
+
+                merged_reasoning = (resp.reasoning or "") + "".join(inline_reasoning_parts)
+
+                if clean_content.strip():
+                    final_text_parts.append(clean_content)
+
+                if not resp.tool_calls:
+                    ended_with_tool_calls = False
+                    final_turn_reasoning = merged_reasoning
+                    break
+
+                ended_with_tool_calls = True
+                assistant_turn: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": clean_content,
+                    "tool_calls": [
+                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                        for tc in resp.tool_calls
+                    ],
+                }
+                if merged_reasoning:
+                    assistant_turn["reasoning_content"] = merged_reasoning
+                messages.append(assistant_turn)
+
+                for tc in resp.tool_calls:
+                    safe_args = scrub_sensitive_data(
+                        tc.arguments,
+                        mask_keys={"value"} if tc.name == "pc_browser_act" else None,
+                    )
+                    step_entry = {
+                        "step": len(steps_log) + 1,
+                        "tool": tc.name,
+                        "args": safe_args,
+                        "status": "running",
+                        "ts": config.now_cst_iso(),
                     }
-                )
+                    steps_log.append(step_entry)
+                    bus.publish("tool_start", step_entry)
+                    _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
+                    bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
 
-            # Separate assistant commentary across multi-tool turns cleanly.
-            if step_idx < turn_max_steps and turn_deltas:
-                bus.publish("delta", {"text": "\n\n"})
+                    try:
+                        result = await execute_tool(tc.name, tc.arguments, ctx)
+                        step_entry["status"] = "waiting_approval" if result.get("intercepted_by_sentinel") else ("done" if result.get("ok", True) else "error")
+                        step_entry["summary"] = str(result.get("message") or result.get("title") or result.get("error") or "完成")[:140]
+                        if tc.name in {"save_space_app", "patch_space_app"} and result.get("ok", True):
+                            saved_space_app_via_tool = True
+                        if result.get("intercepted_by_sentinel") and not result.get("deduplicated"):
+                            waiting_approval = True
+                    except Exception as exc:
+                        result = {"ok": False, "error": str(exc)}
+                        step_entry["status"] = "error"
+                        step_entry["summary"] = str(exc)[:140]
+
+                    bus.publish("tool_end", step_entry)
+                    while ctx.events:
+                        ev_name, ev_payload = ctx.events.pop(0)
+                        bus.publish(ev_name, ev_payload)
+
+                    _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
+                    bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": compact_tool_result_payload(
+                                result,
+                                max_tokens=ctx_budget.tool_result_budget,
+                            ),
+                        }
+                    )
+
+                # Separate assistant commentary across multi-tool turns cleanly.
+                if round_step_idx < turn_max_steps and clean_content.strip():
+                    bus.publish("delta", {"text": "\n\n"})
+
+            if not ended_with_tool_calls or waiting_approval:
+                break
 
         # Graceful continuous-output wrap-up when tool steps are exhausted before a final text answer.
         if ended_with_tool_calls and not lean_ollama_app_mode:

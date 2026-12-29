@@ -1,6 +1,4 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   ArrowDown,
   ArrowRight,
@@ -34,10 +32,17 @@ import type {
 } from "../lib/types";
 import {
   ApprovalActionCard,
+  formatApprovalPayload,
   getApprovalCardMeta,
   getApprovalItemMeta,
+  supportsTaskGrant,
   useApprovalResolver,
 } from "./ApprovalActionCard";
+import { RichMessageContent, SystemCardContent } from "./CollapsibleOutputBlock";
+
+const SSE_RETRY_DELAYS_MS = [1000, 2000, 3500, 5000, 8000, 10000];
+const SSE_STALL_RECONNECT_MS = 35_000;
+const SSE_RESUME_STALE_MS = 3_000;
 
 interface Props {
   space: SpaceItem | null;
@@ -55,6 +60,9 @@ interface Props {
   ) => Promise<ApprovalResolveResult>;
   approvals?: ApprovalItem[];
   onRefreshMessages?: () => Promise<void> | void;
+  onActivityHint?: () => void;
+  onStreamingChange?: (streaming: boolean) => void;
+  resumeSignal?: number;
   activeProgress?: ProgressSnapshot | null;
   onProgressUpdated?: (snapshot: ProgressSnapshot) => void;
   onOpenProgressBoard?: () => void;
@@ -178,6 +186,9 @@ export function ChatWorkspace({
   onResolveApproval,
   approvals,
   onRefreshMessages,
+  onActivityHint,
+  onStreamingChange,
+  resumeSignal = 0,
   activeProgress,
   onProgressUpdated,
   onOpenProgressBoard,
@@ -203,6 +214,12 @@ export function ChatWorkspace({
     delaySec: number;
     message: string;
   } | null>(null);
+  const [continuingStatus, setContinuingStatus] = useState<{
+    continuation: number;
+    maxContinuations: number;
+    stepsCompleted: number;
+    message: string;
+  } | null>(null);
   const [stickyUnattachedIds, setStickyUnattachedIds] = useState<string[]>([]);
   const [turnSteps, setTurnSteps] = useState<Record<string, ToolStep[]>>({});
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -222,6 +239,11 @@ export function ChatWorkspace({
   const [streamError, setStreamError] = useState<string | null>(null);
   const [streamDisconnected, setStreamDisconnected] = useState(false);
   const [streamStalled, setStreamStalled] = useState(false);
+  const [streamReconnecting, setStreamReconnecting] = useState<{
+    attempt: number;
+    maxAttempts: number;
+  } | null>(null);
+  const [bannerExpandedId, setBannerExpandedId] = useState<string | null>(null);
   const [syncingStream, setSyncingStream] = useState(false);
   const [pendingUploadIds, setPendingUploadIds] = useState<{ id: string; title: string }[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -245,10 +267,30 @@ export function ChatWorkspace({
   const pendingResumeTaskIdRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const lastStreamActivityRef = useRef<number>(0);
+  const streamSessionIdRef = useRef(0);
+  const activeTaskIdRef = useRef<string | null>(null);
+  const lastDisconnectedTaskIdRef = useRef<string | null>(null);
+  const reconnectKickRef = useRef<null | "stall" | "resume">(null);
+  const wasHiddenSinceActivityRef = useRef(false);
+  const inBackoffRef = useRef(false);
+  const wakeReconnectRef = useRef<((reason: "resume" | "cancel") => void) | null>(null);
+  const onStreamingChangeRef = useRef(onStreamingChange);
+  onStreamingChangeRef.current = onStreamingChange;
 
   sendingRef.current = sending;
 
-  // Detect stalled SSE stream (>45s without any byte/heartbeat; server sends heartbeat every 20s) or browser offline.
+  useEffect(() => {
+    onStreamingChangeRef.current?.(sending);
+  }, [sending]);
+
+  useEffect(() => {
+    return () => {
+      onStreamingChangeRef.current?.(false);
+    };
+  }, []);
+
+  // Watchdog: server sends SSE heartbeat every 20s. If silent >35s (e.g. half-open TCP on iOS Safari),
+  // abort the hung fetch so attachTaskStream immediately auto-reconnects.
   useEffect(() => {
     if (!sending) {
       setStreamStalled(false);
@@ -256,15 +298,43 @@ export function ChatWorkspace({
     }
     lastStreamActivityRef.current = Date.now();
     const checkTimer = window.setInterval(() => {
-      if (Date.now() - lastStreamActivityRef.current > 45_000) {
+      if (inBackoffRef.current) return;
+      if (Date.now() - lastStreamActivityRef.current > SSE_STALL_RECONNECT_MS) {
         setStreamStalled(true);
+        if (activeTaskIdRef.current && abortRef.current && !abortRef.current.signal.aborted) {
+          reconnectKickRef.current = "stall";
+          abortRef.current.abort();
+        }
       }
-    }, 5000);
+    }, 4000);
     const onOffline = () => setStreamStalled(true);
+    const onHidden = () => {
+      if (document.visibilityState === "hidden") {
+        wasHiddenSinceActivityRef.current = true;
+      }
+    };
+    const onOnline = () => {
+      if (wakeReconnectRef.current) {
+        wakeReconnectRef.current("resume");
+      } else if (
+        activeTaskIdRef.current &&
+        abortRef.current &&
+        !abortRef.current.signal.aborted &&
+        (wasHiddenSinceActivityRef.current ||
+          Date.now() - lastStreamActivityRef.current > SSE_RESUME_STALE_MS)
+      ) {
+        reconnectKickRef.current = "resume";
+        abortRef.current.abort();
+      }
+    };
+    document.addEventListener("visibilitychange", onHidden);
     window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
     return () => {
       window.clearInterval(checkTimer);
+      document.removeEventListener("visibilitychange", onHidden);
       window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
     };
   }, [sending]);
 
@@ -294,6 +364,7 @@ export function ChatWorkspace({
     streamSteps.length,
     streamApprovals.length,
     retryStatus?.attempt,
+    continuingStatus?.continuation,
     sending,
     toolStreamProgress?.step,
     streamError,
@@ -305,7 +376,13 @@ export function ChatWorkspace({
     setStickyUnattachedIds([]);
     setStreamApprovals([]);
     setRetryStatus(null);
+    setContinuingStatus(null);
+    setStreamReconnecting(null);
+    setStreamDisconnected(false);
+    setStreamError(null);
+    setBannerExpandedId(null);
     pendingResumeTaskIdRef.current = null;
+    lastDisconnectedTaskIdRef.current = null;
     scrollToBottom();
   }, [space?.id]);
 
@@ -319,6 +396,11 @@ export function ChatWorkspace({
 
   useEffect(() => {
     return () => {
+      streamSessionIdRef.current += 1;
+      activeTaskIdRef.current = null;
+      reconnectKickRef.current = null;
+      wakeReconnectRef.current?.("cancel");
+      wakeReconnectRef.current = null;
       abortRef.current?.abort();
       recogRef.current?.stop();
     };
@@ -391,7 +473,44 @@ export function ChatWorkspace({
     }
   };
 
+  const waitForReconnect = (delayMs: number): Promise<"retry" | "resume" | "cancel"> =>
+    new Promise((resolve) => {
+      inBackoffRef.current = true;
+      let done = false;
+      let timer: number | null = null;
+
+      const finish = (reason: "retry" | "resume" | "cancel") => {
+        if (done) return;
+        done = true;
+        inBackoffRef.current = false;
+        if (timer !== null) window.clearTimeout(timer);
+        window.removeEventListener("online", onOnline);
+        if (wakeReconnectRef.current === wake) {
+          wakeReconnectRef.current = null;
+        }
+        resolve(reason);
+      };
+
+      const wake = (reason: "resume" | "cancel") => finish(reason);
+      const onOnline = () => finish("resume");
+
+      wakeReconnectRef.current = wake;
+      window.addEventListener("online", onOnline);
+      // If browser is currently offline, wait for online/resume event rather than burning retry attempts.
+      if (typeof navigator === "undefined" || navigator.onLine !== false) {
+        timer = window.setTimeout(() => finish("retry"), delayMs);
+      }
+    });
+
   const attachTaskStream = async (taskId: string) => {
+    const sessionId = ++streamSessionIdRef.current;
+    activeTaskIdRef.current = taskId;
+    lastDisconnectedTaskIdRef.current = null;
+    reconnectKickRef.current = null;
+    wakeReconnectRef.current?.("cancel");
+    wakeReconnectRef.current = null;
+    abortRef.current?.abort();
+
     stickRef.current = true;
     setAtBottom(true);
     setSending(true);
@@ -399,7 +518,9 @@ export function ChatWorkspace({
     setStreamError(null);
     setStreamDisconnected(false);
     setStreamStalled(false);
+    setStreamReconnecting(null);
     setRetryStatus(null);
+    setContinuingStatus(null);
     setStreamText("");
     setStreamReasoning("");
     setReasoningExpanded(false);
@@ -409,163 +530,314 @@ export function ChatWorkspace({
     streamStepsRef.current = [];
     setStepsExpanded(false);
 
+    onActivityHint?.();
+
     const updateSteps = (updater: (prev: ToolStep[]) => ToolStep[]) => {
       const next = updater(streamStepsRef.current);
       streamStepsRef.current = next;
       setStreamSteps(next);
     };
 
+    // Persist across reconnect attempts for the same taskId so backend bus.history replay is 100% idempotent.
+    let highWaterTextLen = 0;
+    let highWaterReasoningLen = 0;
+    const seenApprovalIds = new Set<string>();
+    const seenMutatedEvents = new Set<string>();
     let receivedTerminal = false;
-    let ctrl: AbortController | null = null;
+    let retryAttempt = 0;
+    const maxRetries = SSE_RETRY_DELAYS_MS.length;
 
     try {
-      abortRef.current?.abort();
-      ctrl = new AbortController();
-      abortRef.current = ctrl;
-      lastStreamActivityRef.current = Date.now();
+      while (sessionId === streamSessionIdRef.current && !receivedTerminal) {
+        if (retryAttempt > 0) {
+          setStreamReconnecting({ attempt: retryAttempt, maxAttempts: maxRetries });
+          // Catch up approvals/activity immediately during reconnect so pending approvals never wait for SSE.
+          onActivityHint?.();
+        }
 
-      await subscribeTaskStream(
-        taskId,
-        (event, data) => {
-          lastStreamActivityRef.current = Date.now();
-          setStreamStalled(false);
-          if (event === "delta") {
-            setRetryStatus(null);
-            setStreamText((prev) => prev + String(data.text || ""));
-            setToolStreamProgress(null);
-          } else if (event === "reasoning") {
-            setRetryStatus(null);
-            setStreamReasoning((prev) => prev + String(data.text || ""));
-          } else if (event === "retry") {
-            setStreamError(null);
-            setRetryStatus({
-              attempt: Number(data.attempt || 1),
-              maxAttempts: Number(data.max_attempts || 5),
-              delaySec: Number(data.delay_sec || 0),
-              message: String(data.message || "模型繁忙，正在重试…"),
-            });
-          } else if (event === "tool_progress") {
-            setRetryStatus(null);
-            setToolStreamProgress({
-              step: Number(data.step || 1),
-              tool: String(data.tool || "tool"),
-              bytes: Number(data.bytes || 0),
-            });
-          } else if (event === "tool_start") {
-            setRetryStatus(null);
-            const step = data as unknown as ToolStep;
-            setToolStreamProgress(null);
-            updateSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
-          } else if (event === "tool_end") {
-            const step = data as unknown as ToolStep;
-            updateSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
-          } else if (event === "progress_updated") {
-            if (onProgressUpdated) {
-              onProgressUpdated(data as unknown as ProgressSnapshot);
-            }
-          } else if (event === "space_app_updated") {
-            onSpaceAppUpdated?.();
-            onSpaceOrDataMutated();
-          } else if (event === "approval_created") {
-            const card = data as unknown as MessageAttachment;
-            if (card.approval_id) {
-              setStreamApprovals((prev) =>
-                prev.some((a) => a.approval_id === card.approval_id)
-                  ? prev
-                  : [...prev, { ...card, card_type: "approval_created" }]
-              );
-            }
-            onSpaceOrDataMutated();
-          } else if (
-            event === "artifact_created" ||
-            event === "reminder_created" ||
-            event === "space_created"
-          ) {
-            onSpaceOrDataMutated();
-          } else if (event === "done") {
-            receivedTerminal = true;
-            const msg = data.message as unknown as ChatMessage | undefined;
-            if (msg) {
-              const finished = streamStepsRef.current;
-              if (finished.length > 0) {
-                setTurnSteps((prev) => ({ ...prev, [msg.id]: finished }));
+        const ctrl = new AbortController();
+        abortRef.current = ctrl;
+        reconnectKickRef.current = null;
+        wasHiddenSinceActivityRef.current = false;
+        lastStreamActivityRef.current = Date.now();
+
+        let attemptText = "";
+        let attemptReasoning = "";
+        let attemptGotRealData = false;
+        let fatalErrorMessage: string | null = null;
+
+        try {
+          await subscribeTaskStream(
+            taskId,
+            (event, data) => {
+              if (sessionId !== streamSessionIdRef.current) return;
+              lastStreamActivityRef.current = Date.now();
+              wasHiddenSinceActivityRef.current = false;
+              attemptGotRealData = true;
+              setStreamStalled(false);
+              setStreamReconnecting(null);
+
+              if (event === "delta") {
+                setRetryStatus(null);
+                attemptText += String(data.text || "");
+                if (attemptText.length >= highWaterTextLen) {
+                  highWaterTextLen = attemptText.length;
+                  setStreamText(attemptText);
+                }
+                setToolStreamProgress(null);
+              } else if (event === "reasoning") {
+                setRetryStatus(null);
+                attemptReasoning += String(data.text || "");
+                if (attemptReasoning.length >= highWaterReasoningLen) {
+                  highWaterReasoningLen = attemptReasoning.length;
+                  setStreamReasoning(attemptReasoning);
+                }
+              } else if (event === "retry") {
+                setStreamError(null);
+                setRetryStatus({
+                  attempt: Number(data.attempt || 1),
+                  maxAttempts: Number(data.max_attempts || 5),
+                  delaySec: Number(data.delay_sec || 0),
+                  message: String(data.message || "模型繁忙，正在重试…"),
+                });
+              } else if (event === "continuing") {
+                setRetryStatus(null);
+                setToolStreamProgress(null);
+                setContinuingStatus({
+                  continuation: Number(data.continuation || 1),
+                  maxContinuations: Number(data.max_continuations || 2),
+                  stepsCompleted: Number(data.steps_completed || 0),
+                  message: String(data.message || "继续执行中"),
+                });
+              } else if (event === "tool_progress") {
+                setRetryStatus(null);
+                setToolStreamProgress({
+                  step: Number(data.step || 1),
+                  tool: String(data.tool || "tool"),
+                  bytes: Number(data.bytes || 0),
+                });
+              } else if (event === "tool_start") {
+                setRetryStatus(null);
+                const step = data as unknown as ToolStep;
+                setToolStreamProgress(null);
+                updateSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
+              } else if (event === "tool_end") {
+                const step = data as unknown as ToolStep;
+                updateSteps((prev) => [...prev.filter((s) => s.step !== step.step), step]);
+              } else if (event === "progress_updated") {
+                if (onProgressUpdated) {
+                  onProgressUpdated(data as unknown as ProgressSnapshot);
+                }
+              } else if (event === "space_app_updated") {
+                const key = `space_app_${JSON.stringify(data)}`;
+                if (!seenMutatedEvents.has(key)) {
+                  seenMutatedEvents.add(key);
+                  onSpaceAppUpdated?.();
+                  onSpaceOrDataMutated();
+                }
+              } else if (event === "approval_created") {
+                const card = data as unknown as MessageAttachment;
+                if (card.approval_id) {
+                  setStreamApprovals((prev) =>
+                    prev.some((a) => a.approval_id === card.approval_id)
+                      ? prev
+                      : [...prev, { ...card, card_type: "approval_created" }]
+                  );
+                  if (!seenApprovalIds.has(card.approval_id)) {
+                    seenApprovalIds.add(card.approval_id);
+                    onActivityHint?.();
+                    onSpaceOrDataMutated();
+                  }
+                }
+              } else if (
+                event === "artifact_created" ||
+                event === "reminder_created" ||
+                event === "space_created"
+              ) {
+                const key = `${event}_${String(
+                  data.artifact_id || data.reminder_id || data.space_id || ""
+                )}`;
+                if (!seenMutatedEvents.has(key)) {
+                  seenMutatedEvents.add(key);
+                  onSpaceOrDataMutated();
+                }
+              } else if (event === "done") {
+                receivedTerminal = true;
+                const msg = data.message as unknown as ChatMessage | undefined;
+                if (msg) {
+                  const finished = streamStepsRef.current;
+                  if (finished.length > 0) {
+                    setTurnSteps((prev) => ({ ...prev, [msg.id]: finished }));
+                  }
+                  onMessagesChange((prev) =>
+                    prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+                  );
+                } else {
+                  // DB-fallback done payload (e.g. task finished while client was suspended): load persisted message.
+                  void Promise.resolve(onRefreshMessages?.());
+                }
+                setStreamText("");
+                setStreamReasoning("");
+                setRetryStatus(null);
+                setContinuingStatus(null);
+                setToolStreamProgress(null);
+                setStreamApprovals([]);
+                streamStepsRef.current = [];
+                setStreamSteps([]);
+                setStreamReconnecting(null);
+                setStreamStalled(false);
+                setStreamDisconnected(false);
+                setStreamError(null);
+                setSending(false);
+                sendingRef.current = false;
+                onActivityHint?.();
+                onSpaceOrDataMutated();
+              } else if (event === "error") {
+                receivedTerminal = true;
+                setRetryStatus(null);
+                setContinuingStatus(null);
+                setStreamReconnecting(null);
+                setStreamError(String(data.message || "任务执行失败"));
+                setStreamDisconnected(false);
+                setToolStreamProgress(null);
+                setSending(false);
+                sendingRef.current = false;
+                setStreamStalled(false);
+                onActivityHint?.();
+                onSpaceOrDataMutated();
               }
-              onMessagesChange((prev) =>
-                prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
-              );
+            },
+            ctrl.signal,
+            {
+              onActivity: () => {
+                if (sessionId !== streamSessionIdRef.current) return;
+                lastStreamActivityRef.current = Date.now();
+                wasHiddenSinceActivityRef.current = false;
+                attemptGotRealData = true;
+                setStreamStalled(false);
+                setStreamReconnecting(null);
+              },
             }
-            setStreamText("");
-            setStreamReasoning("");
-            setRetryStatus(null);
-            setToolStreamProgress(null);
-            setStreamApprovals([]);
-            streamStepsRef.current = [];
-            setStreamSteps([]);
-            setSending(false);
-            sendingRef.current = false;
-            setStreamStalled(false);
-            setStreamDisconnected(false);
-            onSpaceOrDataMutated();
-          } else if (event === "error") {
-            receivedTerminal = true;
-            setRetryStatus(null);
-            setStreamError(String(data.message || "任务执行失败"));
-            setStreamDisconnected(false);
-            setToolStreamProgress(null);
-            setSending(false);
-            sendingRef.current = false;
-            setStreamStalled(false);
-            onSpaceOrDataMutated();
-          }
-        },
-        ctrl.signal,
-        {
-          onActivity: () => {
-            lastStreamActivityRef.current = Date.now();
-            setStreamStalled(false);
-          },
-        }
-      );
+          );
+        } catch (err) {
+          if (sessionId !== streamSessionIdRef.current) break;
+          const isAbort = (err as Error).name === "AbortError";
+          const kickReason = reconnectKickRef.current;
+          reconnectKickRef.current = null;
 
-      if (!receivedTerminal && !ctrl.signal.aborted) {
-        setRetryStatus(null);
-        setStreamDisconnected(true);
-        setStreamError("流式连接已断开，任务可能仍在后台运行，请刷新同步最新回复。");
-        setToolStreamProgress(null);
-        setSending(false);
-        sendingRef.current = false;
-        setStreamStalled(false);
-        onSpaceOrDataMutated();
-      }
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        const isApiErr = err instanceof ApiError;
-        const rawMsg = err instanceof Error ? err.message : "";
-        const looksLikeDisconnect =
-          !isApiErr ||
-          rawMsg.includes("SSE") ||
-          /network|fetch|stream|abort|reset/i.test(rawMsg);
-        if (looksLikeDisconnect && !isApiErr) {
-          setStreamDisconnected(true);
-          setStreamError("流式连接已中断，任务可能仍在后台运行，请刷新同步最新回复。");
-        } else {
-          setStreamDisconnected(isApiErr && rawMsg.includes("SSE"));
-          setStreamError(rawMsg || "连接任务流失败");
+          if (isAbort && !kickReason) {
+            // Cancelled intentionally (unmount / space change / manual sync).
+            break;
+          }
+
+          if (
+            !isAbort &&
+            err instanceof ApiError &&
+            err.status >= 400 &&
+            err.status < 500 &&
+            err.status !== 408 &&
+            err.status !== 429
+          ) {
+            fatalErrorMessage = err.message || "连接任务流失败";
+          } else if (kickReason === "resume") {
+            // Foreground resume kick: immediately reconnect without backoff penalty.
+            retryAttempt = 0;
+            setStreamStalled(false);
+            setStreamReconnecting({ attempt: 1, maxAttempts: maxRetries });
+            continue;
+          }
         }
-        onSpaceOrDataMutated();
+
+        if (sessionId !== streamSessionIdRef.current || receivedTerminal) break;
+
+        if (fatalErrorMessage) {
+          setRetryStatus(null);
+          setContinuingStatus(null);
+          setStreamReconnecting(null);
+          setStreamDisconnected(false);
+          setStreamError(fatalErrorMessage);
+          setToolStreamProgress(null);
+          setSending(false);
+          sendingRef.current = false;
+          setStreamStalled(false);
+          onActivityHint?.();
+          onSpaceOrDataMutated();
+          break;
+        }
+
+        // Stream dropped unexpectedly or stalled without terminal event -> auto-reconnect with backoff.
+        if (attemptGotRealData) {
+          retryAttempt = 0;
+        }
+        if (retryAttempt >= maxRetries) {
+          lastDisconnectedTaskIdRef.current = taskId;
+          setRetryStatus(null);
+          setContinuingStatus(null);
+          setStreamReconnecting(null);
+          setStreamDisconnected(true);
+          setStreamError("流式连接已断开，返回页面将自动重连，也可点击刷新同步最新回复。");
+          setToolStreamProgress(null);
+          setSending(false);
+          sendingRef.current = false;
+          setStreamStalled(false);
+          onActivityHint?.();
+          onSpaceOrDataMutated();
+          break;
+        }
+
+        const delayMs = SSE_RETRY_DELAYS_MS[retryAttempt] ?? 8000;
+        retryAttempt += 1;
+        setStreamReconnecting({ attempt: retryAttempt, maxAttempts: maxRetries });
+        onActivityHint?.();
+
+        const wakeReason = await waitForReconnect(delayMs);
+        if (wakeReason === "cancel" || sessionId !== streamSessionIdRef.current) {
+          break;
+        }
+        if (wakeReason === "resume") {
+          retryAttempt = 0;
+        }
       }
-      setRetryStatus(null);
-      setSending(false);
-      sendingRef.current = false;
-      setStreamStalled(false);
     } finally {
-      const queuedResume = pendingResumeTaskIdRef.current;
-      if (queuedResume && (!ctrl || !ctrl.signal.aborted)) {
-        pendingResumeTaskIdRef.current = null;
-        void attachTaskStream(queuedResume);
+      if (sessionId === streamSessionIdRef.current) {
+        activeTaskIdRef.current = null;
+        inBackoffRef.current = false;
+        setStreamReconnecting(null);
+        const queuedResume = pendingResumeTaskIdRef.current;
+        if (queuedResume) {
+          pendingResumeTaskIdRef.current = null;
+          void attachTaskStream(queuedResume);
+        }
       }
     }
   };
+
+  // On foreground resume (visibilitychange / focus / pageshow / online):
+  // kick any hung/backoff SSE stream immediately, or auto-recover a previously disconnected stream.
+  const prevResumeSignalRef = useRef(resumeSignal);
+  useEffect(() => {
+    if (resumeSignal === prevResumeSignalRef.current) return;
+    prevResumeSignalRef.current = resumeSignal;
+
+    if (activeTaskIdRef.current) {
+      if (wakeReconnectRef.current) {
+        wakeReconnectRef.current("resume");
+      } else if (
+        abortRef.current &&
+        !abortRef.current.signal.aborted &&
+        (wasHiddenSinceActivityRef.current ||
+          Date.now() - lastStreamActivityRef.current > SSE_RESUME_STALE_MS)
+      ) {
+        wasHiddenSinceActivityRef.current = false;
+        reconnectKickRef.current = "resume";
+        abortRef.current.abort();
+      }
+    } else if (streamDisconnected && lastDisconnectedTaskIdRef.current && !sendingRef.current) {
+      const targetTaskId = lastDisconnectedTaskIdRef.current;
+      lastDisconnectedTaskIdRef.current = null;
+      void attachTaskStream(targetTaskId);
+    }
+  }, [resumeSignal, streamDisconnected]);
 
   const sendMessageText = async (rawContent: string, clearComposer = false) => {
     const content = rawContent.trim();
@@ -610,17 +882,28 @@ export function ChatWorkspace({
   };
 
   const syncAfterDisconnect = async () => {
-    if (sending && streamStalled) {
+    const retryTaskId = lastDisconnectedTaskIdRef.current;
+    if (sending && (streamStalled || streamReconnecting)) {
+      streamSessionIdRef.current += 1;
+      activeTaskIdRef.current = null;
+      reconnectKickRef.current = null;
+      wakeReconnectRef.current?.("cancel");
       abortRef.current?.abort();
       setSending(false);
+      sendingRef.current = false;
     }
     setSyncingStream(true);
     try {
       await Promise.resolve(onRefreshMessages?.());
+      onActivityHint?.();
       onSpaceOrDataMutated();
       setStreamError(null);
       setStreamDisconnected(false);
       setStreamStalled(false);
+      setStreamReconnecting(null);
+      if (retryTaskId) {
+        lastDisconnectedTaskIdRef.current = null;
+      }
     } finally {
       setSyncingStream(false);
     }
@@ -741,10 +1024,12 @@ export function ChatWorkspace({
           actionType={att.action_type}
           title={meta.title}
           detail={meta.detail}
+          spaceId={liveApproval?.space_id ?? att.space_id ?? null}
           approval={liveApproval}
           statusHint={att.status}
           grantScopeHint={att.grant_scope}
           supportsTaskGrantFlag={att.supports_task_grant}
+          supportsSpaceGrantFlag={att.supports_space_grant}
           busyAction={busyApprovals[approvalId]}
           localOutcome={resolvedApprovals[approvalId]}
           errorMessage={approvalErrors[approvalId]}
@@ -814,8 +1099,16 @@ export function ChatWorkspace({
   const planRunning = (activeProgress?.metrics.in_progress ?? 0) > 0;
 
   const runningStep = streamSteps.find((s) => s.status === "running");
-  const streamStatus = retryStatus
+  const streamStatus = streamReconnecting
+    ? `连接中断，正在自动重连（${streamReconnecting.attempt}/${streamReconnecting.maxAttempts}）…`
+    : retryStatus
     ? retryStatus.message || "模型繁忙，正在重试…"
+    : continuingStatus
+    ? runningStep
+      ? `${continuingStatus.message || "继续执行中"} · ${toolLabel(runningStep.tool)}`
+      : toolStreamProgress
+      ? `${continuingStatus.message || "继续执行中"} · 准备${toolLabel(toolStreamProgress.tool)}`
+      : continuingStatus.message || "继续执行中"
     : runningStep
     ? toolLabel(runningStep.tool)
     : toolStreamProgress
@@ -825,6 +1118,74 @@ export function ChatWorkspace({
     : streamReasoning
     ? "思考中"
     : "正在处理";
+
+  // Build sticky pending approval list pinned above the composer (does not scroll out of view).
+  const approvalsById = new Map<string, ApprovalItem>();
+  for (const apr of approvals || []) {
+    approvalsById.set(apr.id, apr);
+  }
+  const stickyPendingItems: {
+    id: string;
+    actionType: string;
+    title: string;
+    detail: string;
+    spaceId: string | null;
+    approval: ApprovalItem | null;
+    canSpaceGrant: boolean;
+  }[] = [];
+  const stickySeenIds = new Set<string>();
+  for (const apr of approvals || []) {
+    if (apr.status !== "pending") continue;
+    if ((apr.space_id || null) !== currentSpaceId) continue;
+    if (resolvedApprovals[apr.id]) continue;
+    stickySeenIds.add(apr.id);
+    const meta = getApprovalItemMeta(apr);
+    stickyPendingItems.push({
+      id: apr.id,
+      actionType: apr.action_type,
+      title: meta.title,
+      detail: meta.detail,
+      spaceId: apr.space_id,
+      approval: apr,
+      canSpaceGrant: supportsTaskGrant(
+        apr.action_type,
+        apr.supports_space_grant ?? apr.supports_task_grant
+      ),
+    });
+  }
+  for (const att of streamApprovals) {
+    const aid = att.approval_id;
+    if (!aid || stickySeenIds.has(aid) || resolvedApprovals[aid]) continue;
+    const live = approvalsById.get(aid);
+    if (live && live.status !== "pending") continue;
+    if (att.status && att.status !== "pending") continue;
+    stickySeenIds.add(aid);
+    const meta = getApprovalCardMeta(att);
+    stickyPendingItems.push({
+      id: aid,
+      actionType: att.action_type || "",
+      title: meta.title,
+      detail: meta.detail,
+      spaceId: att.space_id ?? currentSpaceId,
+      approval: live || null,
+      canSpaceGrant: supportsTaskGrant(
+        att.action_type,
+        att.supports_space_grant ?? att.supports_task_grant
+      ),
+    });
+  }
+  const otherSpacePendingCount = (approvals || []).filter(
+    (apr) =>
+      apr.status === "pending" &&
+      (apr.space_id || null) !== currentSpaceId &&
+      !resolvedApprovals[apr.id]
+  ).length;
+  const totalPendingCount = stickyPendingItems.length + otherSpacePendingCount;
+  const headStickyPending = stickyPendingItems[0] || null;
+  const headStickyPayloadEl =
+    headStickyPending?.approval ? formatApprovalPayload(headStickyPending.approval) : null;
+  const headStickyExpanded =
+    Boolean(headStickyPending && headStickyPayloadEl && bannerExpandedId === headStickyPending.id);
 
   const suggestions = space ? SPACE_SUGGESTIONS : MAIN_SUGGESTIONS;
   const canSend = !sending && !!input.trim();
@@ -942,9 +1303,7 @@ export function ChatWorkspace({
                       msg.attachments.map((att, i) => renderAttachmentCard(att, `${msg.id}_${i}`))
                     ) : (
                       <div className="space-y-2">
-                        <div className="text-[13px] text-subtle whitespace-pre-wrap break-words">
-                          {msg.content}
-                        </div>
+                        <SystemCardContent content={msg.content} />
                         {canManualContinue && (
                           <button
                             type="button"
@@ -996,9 +1355,7 @@ export function ChatWorkspace({
                       <ToolStepsLine steps={steps} />
                     </div>
                   )}
-                  <div className="prose-anthropic">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
-                  </div>
+                  <RichMessageContent content={msg.content} />
 
                   {msg.attachments?.length > 0 && (
                     <div className="space-y-2 pt-2">
@@ -1044,6 +1401,7 @@ export function ChatWorkspace({
                       title={meta.title}
                       detail={meta.detail}
                       createdAt={apr.created_at}
+                      spaceId={apr.space_id}
                       approval={apr}
                       busyAction={busyApprovals[apr.id]}
                       localOutcome={resolvedApprovals[apr.id]}
@@ -1067,12 +1425,14 @@ export function ChatWorkspace({
                     disabled={streamSteps.length === 0 && !toolStreamProgress}
                     aria-expanded={stepsExpanded}
                     className={`inline-flex items-center gap-2 transition-colors disabled:cursor-default ${
-                      retryStatus
+                      retryStatus || streamReconnecting
                         ? "text-warn"
                         : "text-muted hover:text-ink disabled:hover:text-muted"
                     }`}
                   >
-                    <span className={`dot ${retryStatus ? "is-warn-live" : "is-live"}`} />
+                    <span
+                      className={`dot ${retryStatus || streamReconnecting ? "is-warn-live" : "is-live"}`}
+                    />
                     <span>{streamStatus}</span>
                     <span className="num text-subtle">{formatDuration(elapsedSec)}</span>
                     {(streamSteps.length > 0 || toolStreamProgress) &&
@@ -1132,13 +1492,13 @@ export function ChatWorkspace({
                   </div>
                 )}
 
-                {streamStalled && (
+                {streamStalled && !streamReconnecting && (
                   <div
                     role="status"
                     className="flex flex-wrap items-center gap-2 text-[12.5px] text-warn anim-fade"
                   >
                     <span className="dot is-warn-live" />
-                    <span>连接长时间未收到响应，可能已断开（任务可能仍在后台运行）</span>
+                    <span>连接长时间未收到响应，正在尝试自动重连…</span>
                     <button
                       type="button"
                       disabled={syncingStream}
@@ -1154,9 +1514,7 @@ export function ChatWorkspace({
                 )}
 
                 {streamText ? (
-                  <div className="prose-anthropic">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamText}</ReactMarkdown>
-                  </div>
+                  <RichMessageContent content={streamText} streaming />
                 ) : (
                   <div className="space-y-2 pt-1" aria-hidden>
                     <div className="skeleton h-3.5 w-[72%]" />
@@ -1210,6 +1568,160 @@ export function ChatWorkspace({
           </button>
         )}
       </div>
+
+      {/* Fixed bottom pending approval banner: never scrolls out of view */}
+      {(headStickyPending || otherSpacePendingCount > 0) && (
+        <div
+          role="region"
+          aria-label="待审批提醒"
+          className="shrink-0 border-t border-line bg-oat px-4 sm:px-6 py-2.5 anim-fade"
+        >
+          <div className="max-w-[680px] mx-auto space-y-2">
+            {headStickyPending ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                  <div className="min-w-0 flex-1 basis-48 flex items-center gap-2">
+                    <span className="dot is-warn-live shrink-0" />
+                    <Shield className="w-4 h-4 text-warn shrink-0" aria-hidden />
+                    <span className="badge-alert shrink-0">
+                      {stickyPendingItems.length > 1
+                        ? `待审批 1/${stickyPendingItems.length}`
+                        : "待审批"}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13.5px] font-medium text-ink truncate">
+                        {headStickyPending.title}
+                      </div>
+                      {headStickyPending.detail && (
+                        <div className="text-[12px] text-subtle truncate">
+                          {headStickyPending.detail}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                    {headStickyPayloadEl && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setBannerExpandedId((cur) =>
+                            cur === headStickyPending.id ? null : headStickyPending.id
+                          )
+                        }
+                        aria-expanded={headStickyExpanded}
+                        className="btn-ghost !h-7 !px-2 !text-[12px]"
+                      >
+                        <span>详情</span>
+                        {headStickyExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={Boolean(busyApprovals[headStickyPending.id])}
+                      onClick={() => void resolveApproval(headStickyPending.id, "reject")}
+                      className="btn-small"
+                    >
+                      {busyApprovals[headStickyPending.id] === "reject" ? (
+                        <>
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          <span>处理中…</span>
+                        </>
+                      ) : (
+                        "拒绝"
+                      )}
+                    </button>
+                    {headStickyPending.canSpaceGrant && (
+                      <button
+                        type="button"
+                        disabled={Boolean(busyApprovals[headStickyPending.id])}
+                        onClick={() =>
+                          void resolveApproval(headStickyPending.id, "approve", "once")
+                        }
+                        title="仅批准本次执行，后续沙箱调用仍需再次确认"
+                        className="btn-small"
+                      >
+                        {busyApprovals[headStickyPending.id] === "approve_once" ? (
+                          <>
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>处理中…</span>
+                          </>
+                        ) : (
+                          "仅本次"
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={Boolean(busyApprovals[headStickyPending.id])}
+                      onClick={() =>
+                        void resolveApproval(
+                          headStickyPending.id,
+                          "approve",
+                          headStickyPending.canSpaceGrant ? "space" : "once"
+                        )
+                      }
+                      className="btn-small-dark"
+                    >
+                      {busyApprovals[headStickyPending.id] === "approve_task" ||
+                      (!headStickyPending.canSpaceGrant &&
+                        busyApprovals[headStickyPending.id] === "approve_once") ? (
+                        <>
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          <span>处理中…</span>
+                        </>
+                      ) : headStickyPending.canSpaceGrant ? (
+                        "允许（本空间自动放行）"
+                      ) : (
+                        "允许"
+                      )}
+                    </button>
+                    {totalPendingCount > 1 && (
+                      <button
+                        type="button"
+                        onClick={onOpenActivity}
+                        className="btn-ghost !h-7 !px-2 !text-[12px]"
+                      >
+                        全部 ({totalPendingCount})
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {headStickyExpanded && headStickyPayloadEl && (
+                  <div className="anim-fade">{headStickyPayloadEl}</div>
+                )}
+                {approvalErrors[headStickyPending.id] && (
+                  <div role="alert" className="text-[12px] text-danger">
+                    {approvalErrors[headStickyPending.id]}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0 flex items-center gap-2 text-[13px] text-ink">
+                  <span className="dot is-warn-live shrink-0" />
+                  <Shield className="w-4 h-4 text-warn shrink-0" aria-hidden />
+                  <span className="truncate">
+                    其他对话有 {otherSpacePendingCount} 项待审批操作
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenActivity}
+                  className="btn-small shrink-0"
+                >
+                  <span>前往处理</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Composer */}
       <form onSubmit={handleSend} className="shrink-0 px-4 sm:px-6 pt-2 pb-3 bg-canvas">
