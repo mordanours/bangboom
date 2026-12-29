@@ -161,8 +161,8 @@ async def test_sandbox_mounts_only_current_user_artifacts_and_blocks_root_scan(i
     assert "art_evil" not in res["stdout"]
     assert "other_tenant_secret" not in res["stdout"]
     assert "Q4 交付重点：沙箱文件挂载 | 里程碑：审批通过自动续跑" in res["stdout"]
-    assert any(m["artifact_id"] == art_admin["id"] for m in res.get("mounted_files") or [])
-    assert not any(m["filename"] == "other_tenant_secret.docx" for m in res.get("mounted_files") or [])
+    assert "mounted_files" not in res
+    assert res.get("mounted_files_count") == 1
     # Temp work_dir must be cleaned up cleanly even with chmod 0o555/0o444 staged files
     assert not (data_dir / "sandbox_tmp" / "tsk_mount_ok").exists()
 
@@ -180,7 +180,8 @@ async def test_sandbox_mounts_only_current_user_artifacts_and_blocks_root_scan(i
     assert res_bad["exit_code"] == -2
     assert res_bad["duration_ms"] < 3000
     assert "./files/" in res_bad["error"]
-    assert any(m["artifact_id"] == art_admin["id"] for m in res_bad.get("mounted_files") or [])
+    assert "mounted_files" not in res_bad
+    assert res_bad.get("mounted_files_count") == 1
 
 
 async def test_docx_upload_sandbox_approval_auto_resume_full_chain(isolated_env, monkeypatch):
@@ -405,7 +406,8 @@ async def test_sandbox_error_feeds_back_for_retry_and_respects_loop_limit(isolat
             tool_data = json.loads(tool_msgs[-1]["content"])
             assert tool_data["ok"] is False
             assert "./files/" in tool_data.get("error", "")
-            assert any(m["filename"] == "retry_target.docx" for m in tool_data.get("mounted_files", []))
+            assert "mounted_files" not in tool_data
+            assert tool_data.get("mounted_files_count") == 1
 
             fixed_code = (
                 "import zipfile, xml.etree.ElementTree as ET\n"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -29,6 +30,7 @@ from app.services.llm_router import (
     format_friendly_llm_error,
     load_provider,
     stream_turn,
+    strip_leaked_dsml_markup,
 )
 from app.services.progress_store import build_snapshot as build_progress_snapshot
 from app.services.sft_logger import record_sft_trajectory
@@ -320,6 +322,22 @@ DEFAULT_MAX_TOOL_STEPS = 30
 MAX_TOOL_STEPS_CAP = 60
 MAX_STEP_CONTINUATIONS = 2
 MAX_APPROVAL_RESUME_DEPTH = 3
+SANDBOX_MAX_CONSECUTIVE_CALLS = 8
+_SANDBOX_STREAK_NEUTRAL_TOOLS = frozenset(
+    {
+        "progress_set_plan",
+        "progress_update_step",
+        "progress_record_lesson",
+        "progress_get_lessons",
+    }
+)
+
+
+def _normalize_sandbox_code_hash(code: str) -> str:
+    norm = str(code or "").replace("\r\n", "\n").strip()
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 AUTO_RESUME_ACTION_TYPES = frozenset(
     {
         "run_cloud_sandbox",
@@ -384,6 +402,7 @@ def _format_attachment_hint(attachment_ids: list[str], user_id: str) -> str:
             "二进制/富文档（如 .docx/.xlsx/.pdf）无法通过 read_artifact 直接读全文，"
             "可调用 run_cloud_sandbox 直接读取 `./files/` 下的对应文件（索引见 `./files/manifest.json`；"
             "解析 `.docx` 可直接使用 Python 标准库 `zipfile` + `xml.etree.ElementTree` 读取 `word/document.xml`，严禁全盘 glob 扫描）。"
+            "大体积解析结果请直接写入 `./out/<文件名>` 自动保存为当前空间云盘文档，不要通过 stdout 打印全文。"
         )
     else:
         hint += "如需查看请调用 read_artifact。"
@@ -452,19 +471,22 @@ def _build_approval_resume_turn(
         mask_keys={"value"} if action_type == "pc_browser_act" else None,
     )
     safe_exec = scrub_sensitive_data(exec_result)
+    if isinstance(safe_exec, dict):
+        safe_exec.pop("mounted_files", None)
     exec_ok = bool(safe_exec.get("ok", safe_exec.get("executed", False)))
 
     if exec_ok:
         continuation_instruction = (
             "审批已通过且执行成功。请直接基于上述真实执行输出继续完成用户的原始请求"
-            "（例如整理结构化要点、调用 `save_artifact` 落盘文档、调用 `save_space_app`/`patch_space_app` 写入空间微应用或给出最终回复），"
+            "（若已通过 `./out/` 自动保存了文档，可直接引用 `saved_artifacts` 中的 `artifact_id`；"
+            "或继续整理结构化要点、调用 `save_artifact` 落盘文档、调用 `save_space_app`/`patch_space_app` 写入空间微应用或给出最终回复），"
             "长任务必须完成最终落盘才算完成，不得以进度汇报收尾，无需重复提交相同的审批。"
         )
     elif resume_depth < MAX_APPROVAL_RESUME_DEPTH:
         continuation_instruction = (
             f"审批已通过，但本次执行失败或超时（第 {resume_depth}/{MAX_APPROVAL_RESUME_DEPTH} 次自动续跑）。"
-            "请仔细检查 `error` / `stderr` / `mounted_files` 定位原因，修正脚本或换用更稳妥的方法重试"
-            "（用户云盘文档位于 `./files/`，索引见 `./files/manifest.json`，解析 `.docx` 可用标准库 `zipfile` + `xml.etree.ElementTree`，严禁全盘扫描）；"
+            "请仔细检查 `error` / `stderr` 定位原因，修正脚本或换用更稳妥的方法重试"
+            "（用户云盘文档位于 `./files/`，索引见 `./files/manifest.json`，大体积产出直接写 `./out/<文件名>` 自动落盘，解析 `.docx` 可用标准库 `zipfile` + `xml.etree.ElementTree`，严禁全盘扫描）；"
             "若无需重试或无法通过工具解决，请向用户如实说明原因和建议。"
         )
     else:
@@ -815,6 +837,16 @@ async def _run_agent_task_scoped(
     lean_ollama_app_mode = False
     active_prov: dict[str, Any] | None = None
     ended_with_tool_calls = False
+    consecutive_sandbox_calls = 0
+    executed_sandbox_code_hashes: set[str] = set()
+    sandbox_circuit_broken = False
+    sandbox_circuit_reason = ""
+    if resume_context and str(resume_context.get("action_type") or "") == "run_cloud_sandbox":
+        consecutive_sandbox_calls = 1
+        resumed_payload = resume_context.get("payload") if isinstance(resume_context.get("payload"), dict) else {}
+        resumed_hash = _normalize_sandbox_code_hash(str(resumed_payload.get("code") or ""))
+        if resumed_hash:
+            executed_sandbox_code_hashes.add(resumed_hash)
 
     try:
         try:
@@ -885,6 +917,26 @@ async def _run_agent_task_scoped(
             steps_log.append(initial_resume_step)
             bus.publish("tool_end", initial_resume_step)
             _update_task_steps(task_id, steps_log, 0, user_id=effective_uid)
+            if resume_context:
+                resumed_exec = (
+                    resume_context.get("execution_result")
+                    if isinstance(resume_context.get("execution_result"), dict)
+                    else {}
+                )
+                for sa in list(resumed_exec.get("saved_artifacts") or []):
+                    art_id = str(sa.get("artifact_id") or "").strip()
+                    if not art_id:
+                        continue
+                    card = {
+                        "card_type": "artifact_created",
+                        "artifact_id": art_id,
+                        "title": str(sa.get("title") or art_id),
+                        "summary": str(sa.get("summary") or f"沙箱 ./out/ 自动落盘（{sa.get('size_bytes', 0)} 字节）"),
+                        "space_id": sa.get("space_id"),
+                        "size_bytes": int(sa.get("size_bytes") or 0),
+                    }
+                    ctx.attachments.append(card)
+                    bus.publish("artifact_created", card)
         bus.publish("progress_updated", build_progress_snapshot())
 
         global_step_idx = 0
@@ -1138,6 +1190,8 @@ async def _run_agent_task_scoped(
                         clean_content = cleaned_txt
                     elif cleaned_txt != raw_turn_text:
                         clean_content = cleaned_txt
+                if clean_content:
+                    clean_content = strip_leaked_dsml_markup(clean_content)
 
                 if not emitted_via_delta and clean_content:
                     bus.publish("delta", {"text": clean_content})
@@ -1165,11 +1219,88 @@ async def _run_agent_task_scoped(
                     assistant_turn["reasoning_content"] = merged_reasoning
                 messages.append(assistant_turn)
 
-                for tc in resp.tool_calls:
+                for tc_idx, tc in enumerate(resp.tool_calls):
                     safe_args = scrub_sensitive_data(
                         tc.arguments,
                         mask_keys={"value"} if tc.name == "pc_browser_act" else None,
                     )
+                    if tc.name == "run_cloud_sandbox":
+                        code_str = str(tc.arguments.get("code") or "")
+                        code_hash = _normalize_sandbox_code_hash(code_str)
+                        trip_code = ""
+                        trip_msg = ""
+                        if code_hash and code_hash in executed_sandbox_code_hashes:
+                            trip_code = "duplicate_code"
+                            trip_msg = (
+                                "触发沙箱熔断：检测到同一任务内重复执行完全相同的 Python 代码，已自动停止防止无限循环。"
+                                "若需导出大体积结果，请写入 `./out/<文件名>` 自动落盘为云盘文档。"
+                            )
+                        elif consecutive_sandbox_calls >= SANDBOX_MAX_CONSECUTIVE_CALLS:
+                            trip_code = "consecutive_limit"
+                            trip_msg = (
+                                f"触发沙箱熔断：同一任务内已连续调用云端沙箱超过 {SANDBOX_MAX_CONSECUTIVE_CALLS} 次，"
+                                "已自动停止并准备向用户汇报卡点。若因 stdout 截断在分段取回数据，请改用 `./out/<文件名>` 一次性落盘。"
+                            )
+                        if trip_code:
+                            sandbox_circuit_broken = True
+                            sandbox_circuit_reason = trip_msg
+                            cb_step = {
+                                "step": len(steps_log) + 1,
+                                "tool": tc.name,
+                                "args": safe_args,
+                                "status": "error",
+                                "summary": trip_msg[:140],
+                                "ts": config.now_cst_iso(),
+                            }
+                            steps_log.append(cb_step)
+                            bus.publish("tool_start", cb_step)
+                            bus.publish("tool_end", cb_step)
+                            _update_task_steps(
+                                task_id,
+                                steps_log,
+                                total_input_tokens + total_output_tokens,
+                                user_id=effective_uid,
+                            )
+                            bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
+                            cb_payload = {
+                                "ok": False,
+                                "circuit_breaker_tripped": True,
+                                "reason": trip_code,
+                                "consecutive_calls": consecutive_sandbox_calls,
+                                "max_consecutive_calls": SANDBOX_MAX_CONSECUTIVE_CALLS,
+                                "error": trip_msg,
+                            }
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": json.dumps(cb_payload, ensure_ascii=False),
+                                }
+                            )
+                            # Keep tool_call_id pairing valid for any remaining unexecuted calls in this turn.
+                            for rem_tc in resp.tool_calls[tc_idx + 1 :]:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": rem_tc.id,
+                                        "content": json.dumps(
+                                            {
+                                                "ok": False,
+                                                "circuit_breaker_tripped": True,
+                                                "error": "已触发沙箱熔断，跳过本轮后续工具调用",
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                    }
+                                )
+                            logger.warning(
+                                "Task %s sandbox circuit breaker tripped (%s, consecutive=%d)",
+                                task_id,
+                                trip_code,
+                                consecutive_sandbox_calls,
+                            )
+                            break
+
                     step_entry = {
                         "step": len(steps_log) + 1,
                         "tool": tc.name,
@@ -1190,10 +1321,20 @@ async def _run_agent_task_scoped(
                             saved_space_app_via_tool = True
                         if result.get("intercepted_by_sentinel") and not result.get("deduplicated"):
                             waiting_approval = True
+                        if tc.name == "run_cloud_sandbox":
+                            if not result.get("intercepted_by_sentinel"):
+                                consecutive_sandbox_calls += 1
+                                c_hash = _normalize_sandbox_code_hash(str(tc.arguments.get("code") or ""))
+                                if c_hash:
+                                    executed_sandbox_code_hashes.add(c_hash)
+                        elif tc.name not in _SANDBOX_STREAK_NEUTRAL_TOOLS:
+                            consecutive_sandbox_calls = 0
                     except Exception as exc:
                         result = {"ok": False, "error": str(exc)}
                         step_entry["status"] = "error"
                         step_entry["summary"] = str(exc)[:140]
+                        if tc.name == "run_cloud_sandbox":
+                            consecutive_sandbox_calls += 1
 
                     bus.publish("tool_end", step_entry)
                     while ctx.events:
@@ -1213,30 +1354,45 @@ async def _run_agent_task_scoped(
                         }
                     )
 
+                if sandbox_circuit_broken:
+                    break
+
                 # Separate assistant commentary across multi-tool turns cleanly.
                 if round_step_idx < turn_max_steps and clean_content.strip():
                     bus.publish("delta", {"text": "\n\n"})
 
-            if not ended_with_tool_calls or waiting_approval:
+            if not ended_with_tool_calls or waiting_approval or sandbox_circuit_broken:
                 break
 
-        # Graceful continuous-output wrap-up when tool steps are exhausted before a final text answer.
-        if ended_with_tool_calls and not lean_ollama_app_mode:
+        # Graceful continuous-output wrap-up when tool steps are exhausted or sandbox circuit breaker tripped.
+        if (ended_with_tool_calls or sandbox_circuit_broken) and not lean_ollama_app_mode:
             wrap_messages, _ = prune_messages_for_budget(
                 messages,
                 ctx_budget,
                 tools=None,
                 keep_recent_tool_rounds=1,
             )
+            wrap_sys_prompt = (
+                (
+                    f"沙箱熔断保护已触发并自动停止继续执行（原因：{sandbox_circuit_reason}）。\n"
+                    "请立即向用户清晰汇报：\n"
+                    "1) 当前已完成的工作及已落盘文档（含文档 ID/标题，如有）；\n"
+                    "2) 具体卡点是什么（为何连续重试或重复执行同一代码）；\n"
+                    "3) 建议的下一步方案（例如改为将大体积结果一次性写入 `./out/<文件名>` 落盘，或需用户补充/确认的信息）。\n"
+                    "不要再调用任何工具，也不要输出任何 DSML/工具调用标签。"
+                )
+                if sandbox_circuit_broken
+                else (
+                    "本轮连续工具调用已达步数上限。请基于目前已经获得的全部工具结果，"
+                    "直接向用户输出清晰、完整的阶段性汇总（包括已完成结果、关键数据/文档ID、尚未完成的步骤以及下一步建议），"
+                    "不要再调用工具，也不要输出任何 DSML/工具调用标签。"
+                )
+            )
             wrap_messages = [
                 *wrap_messages,
                 {
                     "role": "system",
-                    "content": (
-                        "本轮连续工具调用已达步数上限。请基于目前已经获得的全部工具结果，"
-                        "直接向用户输出清晰、完整的阶段性汇总（包括已完成结果、关键数据/文档ID、尚未完成的步骤以及下一步建议），"
-                        "不要再调用工具。"
-                    ),
+                    "content": wrap_sys_prompt,
                 },
             ]
             wrap_deltas: list[str] = []
@@ -1271,6 +1427,7 @@ async def _run_agent_task_scoped(
                     },
                 )
 
+            wrap_produced = False
             try:
                 if final_text_parts:
                     bus.publish("delta", {"text": "\n\n"})
@@ -1290,16 +1447,27 @@ async def _run_agent_task_scoped(
                 last_provider_id = wrap_resp.provider_id or last_provider_id
                 total_input_tokens += wrap_resp.input_tokens
                 total_output_tokens += wrap_resp.output_tokens
-                wrap_text = ("".join(wrap_deltas) or wrap_resp.content or "").strip()
+                wrap_text = strip_leaked_dsml_markup(("".join(wrap_deltas) or wrap_resp.content or "").strip())
                 if wrap_text:
                     if not wrap_deltas:
                         bus.publish("delta", {"text": wrap_text})
                     final_text_parts.append(wrap_text)
+                    wrap_produced = True
                 final_turn_reasoning = (wrap_resp.reasoning or "") + "".join(wrap_reasoning_parts)
             except Exception as wrap_exc:
                 logger.warning("Final wrap-up synthesis turn skipped for task %s: %s", task_id, wrap_exc)
 
-        final_content = "\n\n".join(p.strip() for p in final_text_parts if p.strip()).strip()
+            if sandbox_circuit_broken and not wrap_produced:
+                fallback_report = (
+                    f"⚠️ 已自动停止执行（{sandbox_circuit_reason}）。\n\n"
+                    "请查看上方步骤日志确认当前卡点；如需处理大体积数据，建议让脚本直接将结果写入 `./out/<文件名>` 自动保存为空间文档后再继续。"
+                )
+                bus.publish("delta", {"text": fallback_report})
+                final_text_parts.append(fallback_report)
+
+        final_content = strip_leaked_dsml_markup(
+            "\n\n".join(p.strip() for p in final_text_parts if p.strip()).strip()
+        )
         if is_ollama_space and not saved_space_app_via_tool and space_id and final_content:
             extracted_html = _extract_standalone_html_block(final_content)
             if extracted_html:

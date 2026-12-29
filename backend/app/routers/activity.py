@@ -76,11 +76,19 @@ async def _execute_approved_action(
             user_id=owner_uid,
             space_id=target_space,
         )
+        sbx_res.pop("mounted_files", None)
+        saved_artifacts = list(sbx_res.get("saved_artifacts") or [])
         exec_result = {"executed": True, "action_type": "run_cloud_sandbox", **sbx_res}
         status_label = "成功" if sbx_res.get("ok") else ("超时" if sbx_res.get("timed_out") else "失败")
         parts = [
             f"🧪 云端沙箱执行{status_label}（exit={sbx_res.get('exit_code')}，耗时 {sbx_res.get('duration_ms', 0)}ms）"
         ]
+        if saved_artifacts:
+            saved_desc = "、".join(
+                f"《{a.get('title') or a.get('artifact_id')}》（{a.get('artifact_id')}，{a.get('size_bytes', 0)} 字节）"
+                for a in saved_artifacts
+            )
+            parts.append(f"已自动落盘文档：{saved_desc}")
         if sbx_res.get("stdout"):
             parts.append(f"标准输出：\n```\n{_preview_text(sbx_res['stdout'])}\n```")
         if sbx_res.get("stderr"):

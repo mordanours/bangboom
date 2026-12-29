@@ -146,24 +146,86 @@ def create_markdown_artifact(
     return rec
 
 
-def save_uploaded_artifact(
+_VALID_SOURCE_TYPES = frozenset({"agent_generated", "user_upload", "web_clip"})
+_EXTRA_MIME_MAP = {
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".json": "application/json",
+    ".jsonl": "application/x-ndjson",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".txt": "text/plain",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".xml": "application/xml",
+    ".yaml": "text/yaml",
+    ".yml": "text/yaml",
+    ".py": "text/x-python",
+    ".js": "text/javascript",
+    ".ts": "text/typescript",
+    ".svg": "image/svg+xml",
+}
+_TEXT_EXTS = frozenset(
+    {
+        ".md",
+        ".markdown",
+        ".txt",
+        ".json",
+        ".jsonl",
+        ".csv",
+        ".tsv",
+        ".py",
+        ".js",
+        ".ts",
+        ".yaml",
+        ".yml",
+        ".html",
+        ".htm",
+        ".xml",
+        ".svg",
+    }
+)
+_TEXT_MIME_EXACT = frozenset({"application/json", "application/xml", "application/x-ndjson"})
+
+
+def _guess_mime_type(filename: str, content_type: str | None = None) -> str:
+    if content_type:
+        return content_type
+    ext = Path(filename).suffix.lower()
+    if ext in _EXTRA_MIME_MAP:
+        return _EXTRA_MIME_MAP[ext]
+    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+
+def _is_text_artifact(filename: str, mime_type: str) -> bool:
+    mime = (mime_type or "").lower()
+    return mime.startswith("text/") or mime in _TEXT_MIME_EXACT or Path(filename).suffix.lower() in _TEXT_EXTS
+
+
+def save_file_artifact(
     *,
     filename: str,
     data: bytes,
     content_type: str | None = None,
     space_id: str | None = None,
     title: str | None = None,
+    summary: str | None = None,
+    source_type: str = "agent_generated",
     user_id: str | None = None,
 ) -> dict[str, Any]:
     uid = _resolve_uid(user_id)
     now = config.now_cst_iso()
     art_id = new_id("art")
     safe_name = sanitize_filename(filename, default_ext=".bin")
-    mime = content_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
-    is_text = mime.startswith("text/") or safe_name.lower().endswith((".md", ".txt", ".json", ".csv", ".py", ".ts"))
-    summary = ""
-    if is_text:
-        summary = data[:400].decode("utf-8", errors="ignore").replace("\n", " ").strip()[:160]
+    mime = _guess_mime_type(safe_name, content_type)
+    is_text = _is_text_artifact(safe_name, mime)
+    clean_source_type = source_type if source_type in _VALID_SOURCE_TYPES else "agent_generated"
+    if summary is not None and str(summary).strip():
+        clean_summary = str(summary).replace("\n", " ").strip()[:160]
+    elif is_text:
+        clean_summary = data[:400].decode("utf-8", errors="ignore").replace("\n", " ").strip()[:160]
+    else:
+        clean_summary = ""
 
     with get_conn() as conn:
         space_slug = _get_space_slug(conn, space_id, user_id=uid)
@@ -176,9 +238,21 @@ def save_uploaded_artifact(
             """
             INSERT INTO artifacts
             (id, user_id, space_id, title, rel_path, mime_type, size_bytes, summary, source_type, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'user_upload', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (art_id, uid, space_id, (title or Path(safe_name).stem).strip()[:160], rel_path, mime, len(data), summary, now, now),
+            (
+                art_id,
+                uid,
+                space_id,
+                (title or Path(safe_name).stem).strip()[:160],
+                rel_path,
+                mime,
+                len(data),
+                clean_summary,
+                clean_source_type,
+                now,
+                now,
+            ),
         )
         row = conn.execute(
             "SELECT * FROM artifacts WHERE id = ? AND user_id = ?",
@@ -203,6 +277,27 @@ def save_uploaded_artifact(
     return rec
 
 
+def save_uploaded_artifact(
+    *,
+    filename: str,
+    data: bytes,
+    content_type: str | None = None,
+    space_id: str | None = None,
+    title: str | None = None,
+    source_type: str = "user_upload",
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    return save_file_artifact(
+        filename=filename,
+        data=data,
+        content_type=content_type,
+        space_id=space_id,
+        title=title,
+        source_type=source_type,
+        user_id=user_id,
+    )
+
+
 def get_artifact_record(artifact_id: str, user_id: str | None = None) -> dict[str, Any] | None:
     uid = _resolve_uid(user_id)
     with get_conn() as conn:
@@ -222,17 +317,7 @@ def read_artifact_text(artifact_id: str, max_chars: int = 12000, user_id: str | 
     if not abs_path.exists():
         raise FileNotFoundError(f"底层文件缺失: {rec['rel_path']}")
 
-    is_text = rec["mime_type"].startswith("text/") or abs_path.suffix.lower() in {
-        ".md",
-        ".txt",
-        ".json",
-        ".csv",
-        ".py",
-        ".js",
-        ".ts",
-        ".yaml",
-        ".yml",
-    }
+    is_text = _is_text_artifact(abs_path.name, rec["mime_type"])
     if not is_text:
         return {**rec, "is_text": False, "content": None}
 

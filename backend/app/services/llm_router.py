@@ -100,37 +100,63 @@ class LLMResponse:
 # ---------------------------------------------------------------------------
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
-_DSML_START_RE = re.compile(r"<[｜|]\s*DSML\s*[｜|]", re.IGNORECASE)
+_DSML_BAR = r"[｜|丨│┃¦]"
+_DSML_START_RE = re.compile(rf"</?{_DSML_BAR}\s*DSML\s*{_DSML_BAR}", re.IGNORECASE)
 _DSML_WRAPPER_OPEN_RE = re.compile(
-    r"<[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>",
+    rf"<{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(?:function_calls?|tool_calls?|calls?)\b[^>]*>",
     re.IGNORECASE,
 )
 _DSML_WRAPPER_CLOSE_RE = re.compile(
-    r"</[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>",
+    rf"</{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(?:function_calls?|tool_calls?|calls?)\s*>",
     re.IGNORECASE,
 )
 _DSML_WRAPPER_BLOCK_RE = re.compile(
-    r"<[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>([\s\S]*?)"
-    r"(?:</[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>|$)",
+    rf"<{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(?:function_calls?|tool_calls?|calls?)\b[^>]*>([\s\S]*?)"
+    rf"(?:</{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(?:function_calls?|tool_calls?|calls?)\s*>|$)",
     re.IGNORECASE,
 )
 _DSML_INVOKE_RE = re.compile(
-    r"<[｜|]\s*DSML\s*[｜|]\s*invoke\b([^>]*?)(?:/>|>([\s\S]*?)"
-    r"(?:</[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|</invoke\s*>|"
-    r"(?=<[｜|]\s*DSML\s*[｜|]\s*invoke\b)|"
-    r"(?=</[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?)\s*>)|$))",
+    rf"<{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*invoke\b([^>]*?)(?:/>|>([\s\S]*?)"
+    rf"(?:</{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*invoke\s*>|</invoke\s*>|"
+    rf"(?=<{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*invoke\b)|"
+    rf"(?=</{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(?:function_calls?|tool_calls?|calls?)\s*>)|$))",
+    re.IGNORECASE,
+)
+_DSML_INVOKE_SELF_CLOSE_RE = re.compile(
+    rf"<{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*invoke\b[^>]*/>",
     re.IGNORECASE,
 )
 _DSML_INVOKE_CLOSE_RE = re.compile(
-    r"</[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|</invoke\s*>",
+    rf"</{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*invoke\s*>|</invoke\s*>",
+    re.IGNORECASE,
+)
+_DSML_PARAM_OPEN_RE = re.compile(
+    rf"<{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*parameter\b",
     re.IGNORECASE,
 )
 _DSML_PARAM_RE = re.compile(
-    r"<[｜|]\s*DSML\s*[｜|]\s*parameter\b([^>]*)>([\s\S]*?)</[｜|]\s*DSML\s*[｜|]\s*parameter\s*>",
+    rf"<{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*parameter\b([^>]*)>([\s\S]*?)</{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*parameter\s*>",
     re.IGNORECASE,
 )
 _DSML_DANGLING_TAG_RE = re.compile(
-    r"</?[｜|]\s*DSML\s*[｜|]\s*(?:function_calls?|calls?|invoke|parameter)\b[^>]*>",
+    rf"</?{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*[^>\n]*>",
+    re.IGNORECASE,
+)
+_DSML_TRUNCATED_TAIL_RE = re.compile(
+    rf"</?{_DSML_BAR}\s*DSML\s*{_DSML_BAR}[\s\S]*$",
+    re.IGNORECASE,
+)
+_DS_NATIVE_TC_START_RE = re.compile(
+    rf"<{_DSML_BAR}\s*tool[▁_\s]+calls?[▁_\s]+begin\s*{_DSML_BAR}>",
+    re.IGNORECASE,
+)
+_DS_NATIVE_TC_END_RE = re.compile(
+    rf"<{_DSML_BAR}\s*tool[▁_\s]+calls?[▁_\s]+end\s*{_DSML_BAR}>",
+    re.IGNORECASE,
+)
+_DS_NATIVE_TC_BLOCK_RE = re.compile(
+    rf"<{_DSML_BAR}\s*tool[▁_\s]+calls?[▁_\s]+begin\s*{_DSML_BAR}>[\s\S]*?"
+    rf"(?:<{_DSML_BAR}\s*tool[▁_\s]+calls?[▁_\s]+end\s*{_DSML_BAR}>|$)",
     re.IGNORECASE,
 )
 _ATTR_NAME_RE = re.compile(
@@ -160,7 +186,11 @@ _FENCED_TOOL_JSON_RE = re.compile(r"```(?:json|tool_call)\b[^\n]*\n([\s\S]*?)```
 _FENCED_ANY_STRIP_RE = re.compile(r"^```(?:json|tool_call)?\b[^\n]*\n([\s\S]*?)```$", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _DSML_PARTIAL_PREFIX_RE = re.compile(
-    r"^<(?:[｜|](?:\s*(?:d(?:s(?:m(?:l(?:\s*[｜|]?)?)?)?)?)?)?)?$",
+    rf"^</?(?:{_DSML_BAR}(?:\s*(?:d(?:s(?:m(?:l(?:\s*{_DSML_BAR}?)?)?)?)?)?)?)?$",
+    re.IGNORECASE,
+)
+_DS_NATIVE_TC_PARTIAL_RE = re.compile(
+    rf"^<{_DSML_BAR}\s*t[a-z▁_\s]*$",
     re.IGNORECASE,
 )
 _ALLOWED_TOOL_JSON_KEYS = frozenset({"id", "type", "name", "tool", "arguments", "parameters", "input", "function"})
@@ -213,14 +243,22 @@ def _parse_dsml_invokes(body: str) -> list[tuple[str, dict[str, Any]]]:
     parsed: list[tuple[str, dict[str, Any]]] = []
     for inv in _DSML_INVOKE_RE.finditer(body):
         attrs = inv.group(1) or ""
-        inv_body = inv.group(2) or ""
+        inv_body = inv.group(2)
         name = _extract_attr(_ATTR_NAME_RE, attrs)
         if not name:
             continue
+        # Self-closing <｜DSML｜invoke name="foo" />
+        if inv_body is None:
+            parsed.append((name, {}))
+            continue
         args: dict[str, Any] = {}
-        param_found = False
-        for pm in _DSML_PARAM_RE.finditer(inv_body):
-            param_found = True
+        param_matches = list(_DSML_PARAM_RE.finditer(inv_body))
+        param_open_count = len(_DSML_PARAM_OPEN_RE.findall(inv_body))
+        # If a parameter tag was opened but truncated before closing (e.g. hit max_tokens),
+        # do NOT execute a half-corrupted tool call; the leaked DSML will still be stripped from prose.
+        if param_open_count > len(param_matches):
+            continue
+        for pm in param_matches:
             p_attrs = pm.group(1) or ""
             p_val = pm.group(2) or ""
             p_name = _extract_attr(_ATTR_NAME_RE, p_attrs)
@@ -228,10 +266,13 @@ def _parse_dsml_invokes(body: str) -> list[tuple[str, dict[str, Any]]]:
                 continue
             s_flag = _extract_attr(_ATTR_STRING_RE, p_attrs)
             args[p_name] = _coerce_text_param_value(p_val, s_flag)
-        if not param_found:
+        if not param_matches:
             trimmed = inv_body.strip()
             if trimmed.startswith("{") and trimmed.endswith("}"):
                 args = _safe_parse_json(trimmed)
+            elif _DSML_START_RE.search(inv_body):
+                # Truncated malformed DSML body inside invoke
+                continue
         parsed.append((name, args))
     return parsed
 
@@ -319,6 +360,40 @@ def _parse_qwen_xml_tool_calls(raw_text: str) -> list[tuple[str, dict[str, Any]]
     return parsed
 
 
+def _strip_dsml_segment(segment: str) -> str:
+    """Strip any leaked DSML or DeepSeek native tool-call blocks/tags (closed or truncated) from prose."""
+    if not segment:
+        return segment
+    working = segment
+    if _DSML_START_RE.search(working):
+        working = _DSML_WRAPPER_BLOCK_RE.sub("", working)
+        working = _DSML_INVOKE_RE.sub("", working)
+        working = _DSML_DANGLING_TAG_RE.sub("", working)
+        working = _DSML_TRUNCATED_TAIL_RE.sub("", working)
+    if _DS_NATIVE_TC_START_RE.search(working):
+        working = _DS_NATIVE_TC_BLOCK_RE.sub("", working)
+    return working
+
+
+def strip_leaked_dsml_markup(text: str) -> str:
+    """Remove any residual DSML / DeepSeek native tool-call markup outside <think>...</think> blocks."""
+    if not text:
+        return text
+    if not _DSML_START_RE.search(text) and not _DS_NATIVE_TC_START_RE.search(text):
+        return text
+    out_parts: list[str] = []
+    pos = 0
+    for m in _THINK_BLOCK_RE.finditer(text):
+        out_parts.append(_strip_dsml_segment(text[pos : m.start()]))
+        out_parts.append(m.group(0))
+        pos = m.end()
+    out_parts.append(_strip_dsml_segment(text[pos:]))
+    cleaned = "".join(out_parts)
+    if cleaned == text:
+        return text
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 def _extract_text_tool_calls_segment(
     segment: str,
     *,
@@ -338,9 +413,8 @@ def _extract_text_tool_calls_segment(
             invokes = _parse_dsml_invokes(match.group(1) or "")
             if invokes:
                 extracted.extend(invokes)
-                modified = True
-                return ""
-            return match.group(0)
+            modified = True
+            return ""
 
         working = _DSML_WRAPPER_BLOCK_RE.sub(_replace_dsml_wrapper, working)
 
@@ -350,13 +424,21 @@ def _extract_text_tool_calls_segment(
             invokes = _parse_dsml_invokes(match.group(0))
             if invokes:
                 extracted.extend(invokes)
-                modified = True
-                return ""
-            return match.group(0)
+            modified = True
+            return ""
 
         working = _DSML_INVOKE_RE.sub(_replace_dsml_invoke, working)
-        if modified:
-            working = _DSML_DANGLING_TAG_RE.sub("", working)
+        # 1c. Strip any remaining dangling or truncated DSML tags so raw markup never leaks into prose
+        stripped = _DSML_DANGLING_TAG_RE.sub("", working)
+        stripped = _DSML_TRUNCATED_TAIL_RE.sub("", stripped)
+        if stripped != working:
+            working = stripped
+            modified = True
+
+    # 1d. DeepSeek native <｜tool▁calls▁begin｜>...<｜tool▁calls▁end｜> blocks
+    if _DS_NATIVE_TC_START_RE.search(working):
+        working = _DS_NATIVE_TC_BLOCK_RE.sub("", working)
+        modified = True
 
     # 2. <tool_call>...</tool_call> and <function_call>...</function_call>
     if "<tool_call" in working.lower() or "<function_call" in working.lower():
@@ -411,6 +493,7 @@ def extract_text_tool_calls(
     """Extract leaked text-encoded tool calls (DSML, <tool_call>, fenced JSON) and strip them from prose.
 
     Preserves <think>...</think> blocks untouched so internal reasoning never triggers tool calls.
+    Also strips dangling or truncated DSML markup even when no complete tool call could be parsed.
     """
     if not text:
         return text, []
@@ -437,8 +520,11 @@ def extract_text_tool_calls(
     out_parts.append(cleaned_tail)
     raw_calls.extend(calls_tail)
 
+    merged = "".join(out_parts)
     if not raw_calls:
-        return text, []
+        if merged == text:
+            return text, []
+        return re.sub(r"\n{3,}", "\n\n", merged).strip(), []
 
     used = set(existing_ids or ())
     tool_calls: list[ToolCallItem] = []
@@ -451,17 +537,22 @@ def extract_text_tool_calls(
         next_idx += 1
         tool_calls.append(ToolCallItem(id=tc_id, name=name, arguments=args))
 
-    cleaned = "".join(out_parts)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", merged).strip()
     return cleaned, tool_calls
 
 
 class TextToolCallStreamFilter:
     """Incrementally suppress leaked DSML / <tool_call> / tool-call fenced JSON during delta streaming."""
 
-    def __init__(self, allowed_tool_names: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        allowed_tool_names: set[str] | None = None,
+        *,
+        strip_only: bool = False,
+    ) -> None:
         self._allowed = allowed_tool_names
-        self._mode: str = "normal"  # normal | suppress_dsml | suppress_tool_call | buffer_fence
+        self._strip_only = strip_only
+        self._mode: str = "normal"  # normal | suppress_dsml | suppress_native_tc | suppress_tool_call | buffer_fence
         self._dsml_wrapper: bool = False
         self._in_think: bool = False
         self._pending: str = ""
@@ -469,13 +560,12 @@ class TextToolCallStreamFilter:
         self._reported_tool: str = ""
         self._last_reported_bytes: int = -1
 
-    @staticmethod
-    def _find_partial_marker_hold_pos(text: str) -> int | None:
+    def _find_partial_marker_hold_pos(self, text: str) -> int | None:
         """Return start index of a trailing substring that could begin a tool-call or <think> marker."""
         n = len(text)
         if n == 0:
             return None
-        window_start = max(0, n - 24)
+        window_start = max(0, n - 32)
         hold_pos: int | None = None
 
         lt = text.rfind("<", window_start)
@@ -484,6 +574,7 @@ class TextToolCallStreamFilter:
             low = tail.lower()
             is_partial = (
                 bool(_DSML_PARTIAL_PREFIX_RE.match(low))
+                or (bool(_DS_NATIVE_TC_PARTIAL_RE.match(low)) and len(low) <= 24)
                 or "<tool_call".startswith(low)
                 or "<function_call".startswith(low)
                 or "<think>".startswith(low)
@@ -492,28 +583,31 @@ class TextToolCallStreamFilter:
             if is_partial:
                 hold_pos = lt
 
-        bt = text.rfind("`", window_start)
-        if bt >= 0:
-            # Walk back to start of contiguous backticks
-            start_bt = bt
-            while start_bt > 0 and text[start_bt - 1] == "`":
-                start_bt -= 1
-            tail = text[start_bt:]
-            low = tail.lower()
-            is_fence_partial = (
-                low in {"`", "``", "```"}
-                or "```json".startswith(low)
-                or "```tool_call".startswith(low)
-                or (low.startswith(("```json", "```tool_call")) and "\n" not in low)
-            )
-            if is_fence_partial:
-                hold_pos = start_bt if hold_pos is None else min(hold_pos, start_bt)
+        if not self._strip_only:
+            bt = text.rfind("`", window_start)
+            if bt >= 0:
+                # Walk back to start of contiguous backticks
+                start_bt = bt
+                while start_bt > 0 and text[start_bt - 1] == "`":
+                    start_bt -= 1
+                tail = text[start_bt:]
+                low = tail.lower()
+                is_fence_partial = (
+                    low in {"`", "``", "```"}
+                    or "```json".startswith(low)
+                    or "```tool_call".startswith(low)
+                    or (low.startswith(("```json", "```tool_call")) and "\n" not in low)
+                )
+                if is_fence_partial:
+                    hold_pos = start_bt if hold_pos is None else min(hold_pos, start_bt)
 
         return hold_pos
 
     def _check_dsml_progress(self, progress_out: list[tuple[str, int]]) -> None:
+        if self._strip_only:
+            return
         last_match: re.Match[str] | None = None
-        for m in re.finditer(r"<[｜|]\s*DSML\s*[｜|]\s*invoke\b([^>]*)", self._buf, re.IGNORECASE):
+        for m in re.finditer(rf"<{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*invoke\b([^>]*)", self._buf, re.IGNORECASE):
             last_match = m
         if not last_match:
             return
@@ -556,12 +650,16 @@ class TextToolCallStreamFilter:
             m_dsml = _DSML_START_RE.search(self._pending)
             if m_dsml:
                 candidates.append((m_dsml.start(), "suppress_dsml", m_dsml))
+            m_native = _DS_NATIVE_TC_START_RE.search(self._pending)
+            if m_native:
+                candidates.append((m_native.start(), "suppress_native_tc", m_native))
             m_xml = _XML_TOOL_CALL_OPEN_RE.search(self._pending)
             if m_xml:
                 candidates.append((m_xml.start(), "suppress_tool_call", m_xml))
-            m_fence = _FENCED_TOOL_JSON_OPEN_RE.search(self._pending)
-            if m_fence:
-                candidates.append((m_fence.start(), "buffer_fence", m_fence))
+            if not self._strip_only:
+                m_fence = _FENCED_TOOL_JSON_OPEN_RE.search(self._pending)
+                if m_fence:
+                    candidates.append((m_fence.start(), "buffer_fence", m_fence))
 
             if candidates:
                 candidates.sort(key=lambda item: item[0])
@@ -596,9 +694,37 @@ class TextToolCallStreamFilter:
 
     def _process_buf(self, text_out: list[str], progress_out: list[tuple[str, int]]) -> None:
         if self._mode == "suppress_dsml":
+            # Dangling closing tag like </｜DSML｜function_calls>: drop just the tag and resume streaming prose.
+            if self._buf.startswith("</"):
+                gt_idx = self._buf.find(">")
+                if gt_idx >= 0:
+                    trailing = self._buf[gt_idx + 1 :]
+                    self._buf = ""
+                    self._mode = "normal"
+                    self._dsml_wrapper = False
+                    self._reported_tool = ""
+                    self._last_reported_bytes = -1
+                    if trailing:
+                        self._pending = trailing + self._pending
+                return
+
             if not self._dsml_wrapper and _DSML_WRAPPER_OPEN_RE.match(self._buf):
                 self._dsml_wrapper = True
             self._check_dsml_progress(progress_out)
+
+            if not self._dsml_wrapper:
+                m_self = _DSML_INVOKE_SELF_CLOSE_RE.match(self._buf)
+                if m_self:
+                    trailing = self._buf[m_self.end() :]
+                    self._buf = ""
+                    self._mode = "normal"
+                    self._dsml_wrapper = False
+                    self._reported_tool = ""
+                    self._last_reported_bytes = -1
+                    if trailing:
+                        self._pending = trailing + self._pending
+                    return
+
             close_re = _DSML_WRAPPER_CLOSE_RE if self._dsml_wrapper else _DSML_INVOKE_CLOSE_RE
             m_close = close_re.search(self._buf)
             if m_close:
@@ -612,6 +738,16 @@ class TextToolCallStreamFilter:
                     self._pending = trailing + self._pending
             return
 
+        if self._mode == "suppress_native_tc":
+            m_close = _DS_NATIVE_TC_END_RE.search(self._buf)
+            if m_close:
+                trailing = self._buf[m_close.end() :]
+                self._buf = ""
+                self._mode = "normal"
+                if trailing:
+                    self._pending = trailing + self._pending
+            return
+
         if self._mode == "suppress_tool_call":
             m_close = _XML_TOOL_CALL_CLOSE_RE.search(self._buf)
             if m_close:
@@ -619,14 +755,37 @@ class TextToolCallStreamFilter:
                 trailing = self._buf[m_close.end() :]
                 self._buf = ""
                 self._mode = "normal"
-                _, found = extract_text_tool_calls(block, allowed_tool_names=self._allowed)
-                if not found:
-                    text_out.append(block)
+                if not self._strip_only:
+                    _, found = extract_text_tool_calls(block, allowed_tool_names=self._allowed)
+                    if not found:
+                        text_out.append(block)
                 if trailing:
                     self._pending = trailing + self._pending
             return
 
         if self._mode == "buffer_fence":
+            # Mid-stream DSML appearing inside an unclosed ```json block MUST still be suppressed immediately.
+            m_dsml_in_fence = _DSML_START_RE.search(self._buf)
+            m_native_in_fence = _DS_NATIVE_TC_START_RE.search(self._buf)
+            early_hits = [
+                (m.start(), kind)
+                for m, kind in ((m_dsml_in_fence, "suppress_dsml"), (m_native_in_fence, "suppress_native_tc"))
+                if m is not None
+            ]
+            if early_hits:
+                early_hits.sort(key=lambda x: x[0])
+                hit_pos, hit_kind = early_hits[0]
+                prefix = self._buf[:hit_pos]
+                if prefix:
+                    text_out.append(prefix)
+                self._buf = self._buf[hit_pos:]
+                self._mode = hit_kind
+                self._dsml_wrapper = bool(hit_kind == "suppress_dsml" and _DSML_WRAPPER_OPEN_RE.match(self._buf))
+                self._reported_tool = ""
+                self._last_reported_bytes = -1
+                self._process_buf(text_out, progress_out)
+                return
+
             m_full = _FENCED_TOOL_JSON_RE.match(self._buf)
             if m_full:
                 block = self._buf[: m_full.end()]
@@ -638,6 +797,23 @@ class TextToolCallStreamFilter:
                     text_out.append(block)
                 if trailing:
                     self._pending = trailing + self._pending
+                return
+
+            # Release obviously non-tool-call long JSON blocks early so long outputs stream smoothly
+            # and never trap subsequent mid-stream DSML inside buffer_fence.
+            if len(self._buf) > 512:
+                nl = self._buf.find("\n")
+                head = self._buf[nl + 1 : nl + 320] if nl >= 0 else self._buf[:320]
+                if not any(tok in head for tok in ('"name"', '"tool"', '"function"')):
+                    hold_pos = self._find_partial_marker_hold_pos(self._buf)
+                    if hold_pos is not None:
+                        if hold_pos > 0:
+                            text_out.append(self._buf[:hold_pos])
+                        self._pending = self._buf[hold_pos:] + self._pending
+                    else:
+                        text_out.append(self._buf)
+                    self._buf = ""
+                    self._mode = "normal"
             return
 
     def feed(self, chunk: str) -> tuple[list[str], list[tuple[str, int]]]:
@@ -659,16 +835,25 @@ class TextToolCallStreamFilter:
         text_out: list[str] = []
         progress_out: list[tuple[str, int]] = []
         if self._buf:
-            cleaned, found = extract_text_tool_calls(self._buf, allowed_tool_names=self._allowed)
-            if found:
-                if cleaned:
-                    text_out.append(cleaned)
-            elif self._mode != "suppress_dsml":
-                text_out.append(self._buf)
+            if self._mode not in {"suppress_dsml", "suppress_native_tc"}:
+                if self._strip_only:
+                    cleaned = strip_leaked_dsml_markup(self._buf)
+                    if cleaned and self._mode != "suppress_tool_call":
+                        text_out.append(cleaned)
+                else:
+                    cleaned, found = extract_text_tool_calls(self._buf, allowed_tool_names=self._allowed)
+                    cleaned = strip_leaked_dsml_markup(cleaned)
+                    if found:
+                        if cleaned:
+                            text_out.append(cleaned)
+                    elif cleaned:
+                        text_out.append(cleaned)
             self._buf = ""
             self._mode = "normal"
         if self._pending:
-            text_out.append(self._pending)
+            safe_pending = strip_leaked_dsml_markup(self._pending)
+            if safe_pending:
+                text_out.append(safe_pending)
             self._pending = ""
         return text_out, progress_out
 
@@ -2222,7 +2407,10 @@ class AnthropicAdapter:
         model_lower = (model or "").lower()
         anthropic_max_tokens = (
             8192
-            if any(k in model_lower for k in ("3-5", "3.5", "3-7", "3.7", "claude-4", "sonnet-4", "opus-4", "haiku-4"))
+            if any(
+                k in model_lower
+                for k in ("3-5", "3.5", "3-7", "3.7", "claude-4", "sonnet-4", "opus-4", "haiku-4", "deepseek")
+            )
             else 4096
         )
         payload: dict[str, Any] = {
@@ -2770,7 +2958,10 @@ async def stream_turn(
 
         while True:
             emitted_any_output = False
-            stream_filter = TextToolCallStreamFilter(allowed_tool_names=allowed_tool_names) if tools else None
+            stream_filter = TextToolCallStreamFilter(
+                allowed_tool_names=allowed_tool_names,
+                strip_only=(not tools),
+            )
 
             async def _tracked_on_delta(chunk: str) -> None:
                 nonlocal emitted_any_output
@@ -2937,24 +3128,29 @@ async def stream_turn(
                 ) from exc
 
         assert response is not None
-        if tools and response.content:
-            cleaned_content, fallback_calls = extract_text_tool_calls(
-                response.content,
-                allowed_tool_names=allowed_tool_names,
-                existing_ids={tc.id for tc in response.tool_calls},
-            )
-            if fallback_calls:
-                logger.info(
-                    "Recovered %d text-encoded tool call(s) from assistant content (model=%s, protocol=%s): %s",
-                    len(fallback_calls),
-                    model,
-                    protocol,
-                    [tc.name for tc in fallback_calls],
+        if response.content:
+            if tools:
+                cleaned_content, fallback_calls = extract_text_tool_calls(
+                    response.content,
+                    allowed_tool_names=allowed_tool_names,
+                    existing_ids={tc.id for tc in response.tool_calls},
                 )
-                response.tool_calls = [*response.tool_calls, *fallback_calls]
-                response.content = cleaned_content
-            elif cleaned_content != response.content:
-                response.content = cleaned_content
+                if fallback_calls:
+                    logger.info(
+                        "Recovered %d text-encoded tool call(s) from assistant content (model=%s, protocol=%s): %s",
+                        len(fallback_calls),
+                        model,
+                        protocol,
+                        [tc.name for tc in fallback_calls],
+                    )
+                    response.tool_calls = [*response.tool_calls, *fallback_calls]
+                    response.content = cleaned_content
+                elif cleaned_content != response.content:
+                    response.content = cleaned_content
+            else:
+                cleaned_content = strip_leaked_dsml_markup(response.content)
+                if cleaned_content != response.content:
+                    response.content = cleaned_content
 
         record_token_usage(
             provider["id"],

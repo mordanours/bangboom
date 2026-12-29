@@ -136,7 +136,7 @@ def compute_context_budget(
         system_budget = max(2400, min(6000, int(input_budget * 0.22)))
         memory_budget = max(900, min(2600, int(input_budget * 0.12)))
         summary_budget = max(700, min(2000, int(input_budget * 0.10)))
-        tool_result_budget = max(1200, min(3600, int(input_budget * 0.14)))
+        tool_result_budget = max(1200, min(6000, int(input_budget * 0.20)))
 
     used_fixed = system_budget + memory_budget + summary_budget + tool_result_budget
     history_budget = max(1000, input_budget - used_fixed)
@@ -814,7 +814,7 @@ def build_agent_messages(
 6. **干活进度看板（多步任务必用）**：当任务需要 **3 步及以上**（例如检索 + 汇总落盘 + 建提醒，或复杂调研规划）时，先调用 `progress_set_plan` 列出全部步骤，每开始/完成一步调用 `progress_update_step` 实时同步状态与一句话摘要；若某步报错返工，务必填写 `mistake` 和 `lesson` 自动沉淀到踩坑记录。
 7. **Phase 2 扩展能力与 Mini Sentinel 安全门禁**：
    - **空间微应用**：可用 `read_space_app` / `save_space_app` 为任意空间构建或升级 Muse 风格交互式 HTML 微应用（暖象牙 `#faf9f5` / 燕麦 `#f5f4ed` / 墨黑 `#141413` / 细线 `#dedcd1`，读取 `window.__MUSE_SPACE_DATA__` 并调用 `window.MuseSpace` 联动）。
-   - **云端沙箱（L2）**：需要运行 Python 计算、解析上传的 `.docx`/`.xlsx`/`.pdf` 或校验脚本时调用 `run_cloud_sandbox`，会由 Mini Sentinel 挂起，等用户批准（网页或手机均可，在对话审批卡片或「活动」页均可确认）后执行；同一空间（或主对话会话）批准一次后，后续同类沙箱调用将自动放行（7 天有效，可在设置页随时撤销；若用户选择「仅本次」则仍逐次确认）。沙箱已将当前用户文档只读挂载到 `./files/`（索引 `./files/manifest.json`，按 ID 索引 `./files/by_id/<artifact_id><后缀>`），**严禁**使用 `glob('/**')` 或 `os.walk('/')` 全盘扫描；解析 `.docx` 可直接用标准库 `zipfile` + `xml.etree.ElementTree`。
+   - **云端沙箱（L2）**：需要运行 Python 计算、解析上传的 `.docx`/`.xlsx`/`.pdf` 或校验脚本时调用 `run_cloud_sandbox`，会由 Mini Sentinel 挂起，等用户批准（网页或手机均可，在对话审批卡片或「活动」页均可确认）后执行；同一空间（或主对话会话）批准一次后，后续同类沙箱调用将自动放行（7 天有效，可在设置页随时撤销；若用户选择「仅本次」则仍逐次确认）。沙箱已将当前用户文档只读挂载到 `./files/`（索引 `./files/manifest.json`，按 ID 索引 `./files/by_id/<artifact_id><后缀>`），**严禁**使用 `glob('/**')` 或 `os.walk('/')` 全盘扫描；解析 `.docx` 可直接用标准库 `zipfile` + `xml.etree.ElementTree`。沙箱提供持久化输出目录 `./out/`：大体积结果（如完整题库、长报告、JSON/Markdown/CSV）**务必直接写入 `./out/<文件名>`**，执行成功后会自动保存为当前空间云盘文档并返回 `saved_artifacts`（含 `artifact_id`、`title`、`size_bytes`），**严禁经 `stdout` 打印全文或循环分段取回**。
    - **凭据保险箱（L0/L2）**：`list_vault_credentials` 仅返回脱敏列表；需要使用凭据时调用 `request_credential_use` 申请用户授权（严禁索要或输出明文密码）。
    - **个人电脑联动（PC Companion）**：可用 `pc_companion_status` 检查电脑在线状态；`pc_open_browser_auth`（L1）可在用户电脑浏览器打开 `http/https` 授权页；`pc_run_command`（L2）和 `delete_artifact`（L2）必须经 Mini Sentinel 挂起，等用户批准（网页或手机均可）后才会执行。
    - **外部连接器与隔离浏览器**：`connector_list`（L0）/`connector_call`（读 L0 / 写 L2 审批）对接外部服务；`pc_browser_open`/`pc_browser_status`/`pc_browser_snapshot`/`pc_browser_act`（敏感操作 L2 审批）/`pc_browser_takeover` 控制隔离浏览器，遇登录/扫码/验证码/支付必须诚实提示人工接管。
@@ -855,7 +855,7 @@ def build_agent_messages(
 - 涉及新的阶段性结论时，可调用 `update_profile_or_memory(target="space_memory", ...)` 沉淀到本空间 `memory.md`。
 - 当本空间任务包含 **3 步及以上**时，先调用 `progress_set_plan` 规划步骤，并在执行过程中用 `progress_update_step` 实时更新状态、摘要和踩坑经验。
 - **专属微应用（Space Micro-App）**：本空间支持独立的交互式 HTML 微应用。用户要求定制/改版看板或专属工具时，先用 `read_space_app` 查看现有源码，再用 `save_space_app`（新建/大改）或 `patch_space_app`（修 Bug/局部调整，推荐）写入；保存前会自动在隔离沙箱试运行 JS，若返回 `verification_failed` 请按 `errors` 精准修复（所有 `localStorage` 访问必须包在 `try/catch` 内，禁止 `alert()`/`confirm()`/`prompt()`）。
-- **云端沙箱、凭据与 PC 联动**：`run_cloud_sandbox`（当前用户文档已只读挂载到 `./files/` 与 `./files/manifest.json`，禁止 `glob('/**')`/`os.walk('/')` 全盘扫描，解析 `.docx` 可用标准库 `zipfile`+`xml.etree.ElementTree`；同一空间批准一次后后续同类沙箱调用自动放行，7 天有效并可在设置页撤销，除非用户选「仅本次」）、`request_credential_use`（先用 `list_vault_credentials` 查脱敏清单）、`pc_run_command` 与 `delete_artifact` 均为 Mini Sentinel L2 门禁工具，必须等用户批准（网页或手机均可，在对话审批卡片或「活动」页均可确认）后才执行；可用 `pc_companion_status` 与 `pc_open_browser_auth` 联动个人电脑。
+- **云端沙箱、凭据与 PC 联动**：`run_cloud_sandbox`（当前用户文档已只读挂载到 `./files/` 与 `./files/manifest.json`，禁止 `glob('/**')`/`os.walk('/')` 全盘扫描，解析 `.docx` 可用标准库 `zipfile`+`xml.etree.ElementTree`；大体积产出直接写入 `./out/<文件名>`，执行结束后自动保存为当前空间云盘文档并在 `saved_artifacts` 返回文档 ID/标题/大小，**禁止经 `stdout` 输出全文或循环分段打印**；同一空间批准一次后后续同类沙箱调用自动放行，7 天有效并可在设置页撤销，除非用户选「仅本次」）、`request_credential_use`（先用 `list_vault_credentials` 查脱敏清单）、`pc_run_command` 与 `delete_artifact` 均为 Mini Sentinel L2 门禁工具，必须等用户批准（网页或手机均可，在对话审批卡片或「活动」页均可确认）后才执行；可用 `pc_companion_status` 与 `pc_open_browser_auth` 联动个人电脑。
 - **外部连接器与隔离浏览器**：`connector_list` / `connector_call`（写操作 L2 审批）；`pc_browser_open` / `pc_browser_status` / `pc_browser_snapshot` / `pc_browser_act`（敏感操作 L2 审批） / `pc_browser_takeover`，遇登录/扫码/验证码/支付必须交由人工接管，严禁绕过。
 - **联网阅读兜底与诚实原则**：
   {web_fetch_rule}
@@ -923,8 +923,11 @@ def compact_tool_result_payload(
             ensure_ascii=False,
         )
 
+    # Never pass or budget mounted_files lists into model-facing tool outputs (they crowd out stdout).
+    sanitized_result = {k: v for k, v in result.items() if k != "mounted_files"} if "mounted_files" in result else result
+
     # Preserve screenshot.data_b64 untouched so Phase C2 multimodal assembly continues working intact.
-    screenshot_obj = result.get("screenshot") if isinstance(result.get("screenshot"), dict) else None
+    screenshot_obj = sanitized_result.get("screenshot") if isinstance(sanitized_result.get("screenshot"), dict) else None
     has_screenshot_b64 = bool(screenshot_obj and isinstance(screenshot_obj.get("data_b64"), str))
 
     def _measure(obj: dict[str, Any]) -> int:
@@ -936,23 +939,33 @@ def compact_tool_result_payload(
             return estimate_tokens(json.dumps(probe, ensure_ascii=False))
         return estimate_tokens(json.dumps(obj, ensure_ascii=False))
 
-    if _measure(result) <= max_tokens:
-        return json.dumps(result, ensure_ascii=False)
+    if _measure(sanitized_result) <= max_tokens:
+        return json.dumps(sanitized_result, ensure_ascii=False)
 
-    compacted = copy.deepcopy(result)
+    compacted = copy.deepcopy(sanitized_result)
     max_chars = _tokens_to_chars(max(240, max_tokens - 60))
+    _stdout_out_hint = (
+        "stdout 已因上下文预算截断。请勿通过 stdout 输出全文或循环分段打印，"
+        "请直接将大体积结果写入 `./out/<文件名>`，系统会自动保存为当前空间云盘文档并在 saved_artifacts 返回 artifact_id。"
+    )
 
     # Step 1: Middle-truncate known heavy text fields (including nested `data` / `result` dicts).
     def _shrink_dict(d: dict[str, Any], char_limit: int, depth: int = 0) -> None:
         if depth > 3:
             return
+        d.pop("mounted_files", None)
         for k, v in list(d.items()):
-            if k == "screenshot":
+            if k in {"screenshot", "saved_artifacts"}:
                 continue
             if isinstance(v, str) and (k in _LARGE_TEXT_FIELDS or len(v) > char_limit):
                 if len(v) > char_limit:
                     d[k] = _middle_truncate_text(v, char_limit)
                     d["_truncated"] = True
+                    if k == "stdout":
+                        d["stdout_truncated"] = True
+                        d["truncation_hint"] = _stdout_out_hint
+                        if "./out/" not in d[k]:
+                            d[k] = d[k] + "\n...(stdout 已截断，大体积内容请写 ./out/<文件名> 自动落盘)"
             elif isinstance(v, list) and len(v) > 25:
                 orig_len = len(v)
                 d[k] = v[:20] + [{"_omitted_items": orig_len - 20}]
@@ -975,6 +988,10 @@ def compact_tool_result_payload(
         "error",
         "message",
         "hint",
+        "truncation_hint",
+        "stdout_truncated",
+        "saved_artifacts",
+        "mounted_files_count",
         "id",
         "artifact_id",
         "space_id",
@@ -986,11 +1003,15 @@ def compact_tool_result_payload(
         "page_kind",
         "status",
         "intercepted_by_sentinel",
+        "circuit_breaker_tripped",
         "screenshot",
     )
     stub: dict[str, Any] = {k: compacted[k] for k in keep_keys if k in compacted}
+    if "stdout" in sanitized_result and not stub.get("truncation_hint"):
+        stub["stdout_truncated"] = True
+        stub["truncation_hint"] = _stdout_out_hint
     raw_preview = json.dumps(
-        {k: v for k, v in compacted.items() if k != "screenshot"},
+        {k: v for k, v in compacted.items() if k not in {"screenshot", "saved_artifacts"}},
         ensure_ascii=False,
     )
     stub["summary_excerpt"] = _middle_truncate_text(raw_preview, max(160, int(max_chars * 0.6)))
@@ -1019,6 +1040,7 @@ def _stub_historical_tool_message(content: str) -> str:
         "error",
         "id",
         "artifact_id",
+        "saved_artifacts",
         "space_id",
         "reminder_id",
         "approval_id",

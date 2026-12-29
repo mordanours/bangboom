@@ -689,16 +689,19 @@ TOOL_SPECS: list[ToolSpec] = [
         name="run_cloud_sandbox",
         description=(
             "【L2 高危拦截】请求在云服务器隔离沙盒中执行 Python 代码（仅支持 python，上限 60s）。"
-            "执行前会自动将当前用户/当前空间的云盘文档（artifacts）以只读方式挂载到 `./files/` 下，"
+            "【输入目录 ./files/】执行前会自动将当前用户/当前空间的云盘文档（artifacts）以只读方式挂载到 `./files/` 下，"
             "并生成索引 `./files/manifest.json`（含 `artifact_id`、`title`、`filename`、`path`、`id_path`）与 `./files/by_id/<artifact_id><后缀>`。"
             "读取上传的 `.docx`/`.xlsx`/`.pdf` 等文件时请直接从 `./files/` 读取（解析 `.docx` 可直接使用 Python 标准库 `zipfile` + `xml.etree.ElementTree` 读取 `word/document.xml`）；"
             "**严禁全盘扫描**（禁止 `glob.glob('/**', recursive=True)`、`os.walk('/')`、`Path('/').rglob(...)` 等根目录扫描）。"
+            "【输出落盘通道 ./out/】沙箱工作目录提供可写目录 `./out/`：大体积内容（完整题库、长文档、JSON/CSV/Markdown 数据、清洗结果或图表）"
+            "**请直接写入 `./out/<文件名>`**，脚本正常退出后系统会自动将 `./out/` 中的文件保存为当前空间云盘文档（artifact），并在工具结果 `saved_artifacts` 中返回文档 `artifact_id`、`title`、`size_bytes`。"
+            "**严禁通过 `stdout` 输出全文或循环分段 print 取回**（`stdout` 仅用于打印精炼统计/状态摘要，超长会截断）。"
             "由 Mini Sentinel 强制挂起，必须等用户批准（网页或手机均可）后才会执行；批准后系统会自动回传输出继续当前任务，同一空间（或主对话会话）内后续沙箱执行将自动放行（7 天有效，可在设置页随时撤销；用户选「仅本次」则仍需逐次确认）。"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "要执行的 Python 代码（读取用户文件请直接访问 ./files/ 或 ./files/manifest.json，禁止全盘 glob）"},
+                "code": {"type": "string", "description": "要执行的 Python 代码（读文件用 ./files/，大体积产出直接写 ./out/<文件名> 自动落盘，不要用 stdout 输出全文，禁止全盘 glob）"},
                 "language": {"type": "string", "default": "python", "description": "执行语言（当前仅支持 python）"},
                 "timeout_sec": {"type": "integer", "default": 20, "description": "超时秒数（1-60）"},
                 "reason": {"type": "string", "description": "执行目的与预期结果说明"},
@@ -1417,8 +1420,25 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                 user_id=uid,
                 space_id=target_space,
             )
+            sbx_res.pop("mounted_files", None)
+            saved_artifacts = list(sbx_res.get("saved_artifacts") or [])
+            for sa in saved_artifacts:
+                art_id = str(sa.get("artifact_id") or "").strip()
+                if not art_id:
+                    continue
+                card = {
+                    "card_type": "artifact_created",
+                    "artifact_id": art_id,
+                    "title": str(sa.get("title") or art_id),
+                    "summary": str(sa.get("summary") or f"沙箱 ./out/ 自动落盘（{sa.get('size_bytes', 0)} 字节）"),
+                    "space_id": sa.get("space_id"),
+                    "size_bytes": int(sa.get("size_bytes") or 0),
+                }
+                ctx.attachments.append(card)
+                ctx.events.append(("artifact_created", card))
             status_label = "成功" if sbx_res.get("ok") else ("超时" if sbx_res.get("timed_out") else "失败")
             scope_label = "本空间" if target_space else "主对话会话"
+            saved_suffix = f"，已自动落盘 {len(saved_artifacts)} 份文档" if saved_artifacts else ""
             return {
                 **sbx_res,
                 "auto_authorized": True,
@@ -1427,7 +1447,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) ->
                 "task_chain_id": chain_id,
                 "message": (
                     f"已按{scope_label}授权自动放行云端沙箱并执行{status_label}"
-                    f"（exit={sbx_res.get('exit_code')}，耗时 {sbx_res.get('duration_ms', 0)}ms）"
+                    f"（exit={sbx_res.get('exit_code')}，耗时 {sbx_res.get('duration_ms', 0)}ms{saved_suffix}）"
                 ),
             }
         payload = {

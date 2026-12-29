@@ -13,15 +13,25 @@ from typing import Any
 
 from app import config
 from app.db.database import get_conn, new_id
-from app.services.artifacts_store import UnsafePathError, resolve_safe_path, sanitize_filename
+from app.services.artifacts_store import (
+    UnsafePathError,
+    resolve_safe_path,
+    sanitize_filename,
+    save_file_artifact,
+)
 
 _DEFAULT_TIMEOUT_SEC = 20
 _MAX_TIMEOUT_SEC = 60
-_MAX_OUTPUT_CHARS = 8000
+_MAX_OUTPUT_CHARS = 20000
 _MAX_CODE_CHARS = 100_000
 _MAX_STAGED_FILES = 50
 _MAX_SINGLE_STAGED_BYTES = 50 * 1024 * 1024
 _MAX_TOTAL_STAGED_BYTES = 100 * 1024 * 1024
+_MAX_OUT_FILES = 20
+_MAX_SINGLE_OUT_BYTES = 20 * 1024 * 1024
+_MAX_TOTAL_OUT_BYTES = 50 * 1024 * 1024
+_OUT_SKIP_NAMES = frozenset({".DS_Store", "Thumbs.db"})
+_OUT_SKIP_DIRS = frozenset({"__pycache__", ".git"})
 
 _ART_ID_SAFE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _EXT_SAFE_RE = re.compile(r"^\.[a-zA-Z0-9]{1,16}$")
@@ -101,11 +111,25 @@ def _build_safe_env(work_dir: Path) -> dict[str, str]:
     return safe
 
 
-def _truncate_output(raw: bytes, limit: int = _MAX_OUTPUT_CHARS) -> tuple[str, bool]:
+def _truncate_output(
+    raw: bytes,
+    limit: int = _MAX_OUTPUT_CHARS,
+    *,
+    stream_name: str = "stdout",
+) -> tuple[str, bool]:
     text = raw.decode("utf-8", errors="replace")
     if len(text) <= limit:
         return text, False
-    return text[:limit] + "\n...(输出过长已截断)", True
+    omitted = len(text) - limit
+    if stream_name == "stdout":
+        notice = (
+            f"\n...(stdout 输出过长已截断，上限 {limit} 字符，已省略后续 {omitted} 字符。"
+            "请勿通过 stdout 分段打印全文！请将大体积结果直接写入 `./out/<文件名>`，"
+            "执行结束后系统会自动保存为当前空间云盘文档并在 saved_artifacts 返回 artifact_id。)"
+        )
+    else:
+        notice = f"\n...({stream_name} 输出过长已截断，上限 {limit} 字符，已省略后续 {omitted} 字符)"
+    return text[:limit] + notice, True
 
 
 def _posix_resource_limiter(timeout_sec: int):
@@ -354,6 +378,105 @@ def _stage_user_artifacts(
     return manifest
 
 
+def _collect_out_artifacts(
+    work_dir: Path,
+    *,
+    user_id: str | None = None,
+    space_id: str | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Persist files written into work_dir/out/ as artifacts in the current user/space."""
+    uid = config.validate_user_id(user_id) if user_id else config.get_current_user_id()
+    norm_space = (space_id or "").strip() or None
+    if norm_space == "main":
+        norm_space = None
+
+    work_resolved = work_dir.resolve()
+    out_dir = (work_resolved / "out").resolve()
+    try:
+        out_dir.relative_to(work_resolved)
+    except ValueError:
+        return [], []
+    if not out_dir.exists() or not out_dir.is_dir() or out_dir.is_symlink():
+        return [], []
+
+    candidates: list[tuple[str, Path]] = []
+    for root, dirs, files in os.walk(out_dir, followlinks=False):
+        root_path = Path(root)
+        if root_path.is_symlink():
+            dirs[:] = []
+            continue
+        dirs[:] = sorted(d for d in dirs if d not in _OUT_SKIP_DIRS and not (root_path / d).is_symlink())
+        for fname in sorted(files):
+            if fname in _OUT_SKIP_NAMES or fname.endswith(".pyc"):
+                continue
+            fpath = root_path / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                resolved = fpath.resolve()
+                resolved.relative_to(out_dir)
+            except (OSError, ValueError):
+                continue
+            if not resolved.is_file():
+                continue
+            rel_posix = resolved.relative_to(out_dir).as_posix()
+            candidates.append((rel_posix, resolved))
+
+    saved: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    total_bytes = 0
+
+    for rel_posix, fpath in candidates:
+        if len(saved) >= _MAX_OUT_FILES:
+            warnings.append(f"./out/ 文件数量超过上限 {_MAX_OUT_FILES}，已跳过剩余文件")
+            break
+        try:
+            st_size = fpath.stat().st_size
+        except OSError:
+            continue
+        if st_size > _MAX_SINGLE_OUT_BYTES:
+            warnings.append(f"跳过超大输出文件 ./out/{rel_posix}（{st_size} 字节，单文件上限 20MB）")
+            continue
+        if total_bytes + st_size > _MAX_TOTAL_OUT_BYTES:
+            warnings.append(f"跳过 ./out/{rel_posix}（本轮输出总大小超过 50MB 上限）")
+            continue
+        try:
+            raw_bytes = fpath.read_bytes()
+        except OSError:
+            continue
+
+        flat_name = rel_posix.replace("/", "_") if "/" in rel_posix else Path(rel_posix).name
+        title = Path(rel_posix).stem if "/" not in rel_posix else rel_posix
+        try:
+            rec = save_file_artifact(
+                filename=flat_name,
+                data=raw_bytes,
+                space_id=norm_space,
+                title=title,
+                source_type="agent_generated",
+                user_id=uid,
+            )
+        except Exception as exc:
+            warnings.append(f"保存 ./out/{rel_posix} 失败：{exc}")
+            continue
+
+        total_bytes += len(raw_bytes)
+        saved.append(
+            {
+                "artifact_id": str(rec["id"]),
+                "title": str(rec["title"]),
+                "filename": Path(str(rec["rel_path"]).replace("\\", "/")).name,
+                "out_path": f"./out/{rel_posix}",
+                "size_bytes": int(rec["size_bytes"]),
+                "mime_type": str(rec.get("mime_type") or ""),
+                "space_id": rec.get("space_id"),
+                "summary": str(rec.get("summary") or ""),
+            }
+        )
+
+    return saved, warnings
+
+
 async def run_cloud_sandbox(
     code: str,
     language: str = "python",
@@ -363,6 +486,7 @@ async def run_cloud_sandbox(
     user_id: str | None = None,
     space_id: str | None = None,
     mount_artifacts: bool = True,
+    save_outputs: bool = True,
 ) -> dict[str, Any]:
     """Execute Python code in an isolated directory under DATA_DIR/sandbox_tmp/<task_id>."""
     lang = (language or "python").strip().lower()
@@ -378,6 +502,7 @@ async def run_cloud_sandbox(
             "stderr": "",
             "timed_out": False,
             "duration_ms": 0,
+            "saved_artifacts": [],
             "error": f"云端轻量沙盒暂仅支持 Python，不支持语言: {language}",
         }
 
@@ -391,6 +516,7 @@ async def run_cloud_sandbox(
             "stderr": "",
             "timed_out": False,
             "duration_ms": 0,
+            "saved_artifacts": [],
             "error": "执行代码不能为空",
         }
 
@@ -404,6 +530,7 @@ async def run_cloud_sandbox(
             "stderr": "",
             "timed_out": False,
             "duration_ms": 0,
+            "saved_artifacts": [],
             "error": "代码长度超过 100KB 限制",
         }
 
@@ -417,6 +544,9 @@ async def run_cloud_sandbox(
         work_dir = (sandbox_root / run_id).resolve()
     work_dir.relative_to(sandbox_root)
     work_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = (work_dir / "out").resolve()
+    out_dir.relative_to(work_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     started = time.monotonic()
     timed_out = False
@@ -424,6 +554,8 @@ async def run_cloud_sandbox(
     stdout_bytes = b""
     stderr_bytes = b""
     mounted_files: list[dict[str, Any]] = []
+    saved_artifacts: list[dict[str, Any]] = []
+    out_warnings: list[str] = []
 
     try:
         if mount_artifacts:
@@ -441,7 +573,8 @@ async def run_cloud_sandbox(
                 "stderr_truncated": False,
                 "timed_out": False,
                 "duration_ms": int((time.monotonic() - started) * 1000),
-                "mounted_files": mounted_files[:30],
+                "mounted_files_count": len(mounted_files),
+                "saved_artifacts": [],
                 "error": (
                     "安全与性能拦截：禁止全盘扫描根目录（如 glob('/**') / os.walk('/') / Path('/').rglob）。"
                     "当前用户文档已只读挂载在 ./files/ 下（完整索引见 ./files/manifest.json），"
@@ -478,12 +611,19 @@ async def run_cloud_sandbox(
             except Exception:
                 pass
             exit_code = -9
+
+        if save_outputs and (not timed_out) and exit_code == 0:
+            saved_artifacts, out_warnings = _collect_out_artifacts(
+                work_dir,
+                user_id=user_id,
+                space_id=space_id,
+            )
     finally:
         _rmtree_force(work_dir)
 
     duration_ms = int((time.monotonic() - started) * 1000)
-    stdout_text, stdout_trunc = _truncate_output(stdout_bytes)
-    stderr_text, stderr_trunc = _truncate_output(stderr_bytes)
+    stdout_text, stdout_trunc = _truncate_output(stdout_bytes, stream_name="stdout")
+    stderr_text, stderr_trunc = _truncate_output(stderr_bytes, stream_name="stderr")
 
     result: dict[str, Any] = {
         "ok": (not timed_out) and exit_code == 0,
@@ -496,8 +636,16 @@ async def run_cloud_sandbox(
         "stderr_truncated": stderr_trunc,
         "timed_out": timed_out,
         "duration_ms": duration_ms,
-        "mounted_files": mounted_files[:30],
+        "mounted_files_count": len(mounted_files),
+        "saved_artifacts": saved_artifacts,
     }
+    if stdout_trunc:
+        result["truncation_hint"] = (
+            "stdout 输出过长已截断。请勿通过 stdout 输出全文或循环分段打印，"
+            "请直接将大体积结果写入 `./out/<文件名>`，系统会自动保存为当前空间云盘文档并在 saved_artifacts 返回 artifact_id。"
+        )
+    if out_warnings:
+        result["out_warnings"] = out_warnings
     if timed_out:
         result["error"] = f"沙盒执行超时（限制 {timeout} 秒）"
     return result
