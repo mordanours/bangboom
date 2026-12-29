@@ -102,6 +102,7 @@ const VALIDATION_FIELD_LABELS: Record<string, string> = {
   fast_model: "快速模型",
   strong_model: "强力模型",
   html: "页面内容",
+  access_expires_at: "到期日期",
 };
 
 const VALIDATION_LOC_PREFIXES = new Set(["body", "query", "path", "header", "cookie"]);
@@ -279,6 +280,7 @@ export const api = {
       quota_cny?: number;
       unlimited_quota?: boolean;
       reset_usage?: boolean;
+      access_expires_at?: string | null;
     }
   ) =>
     request<ManagedUserItem>(`/api/auth/users/${encodeURIComponent(id)}`, {

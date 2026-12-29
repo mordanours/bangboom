@@ -32,6 +32,7 @@ class UserUpdateRequest(BaseModel):
     quota_cny: float | None = Field(default=None, ge=0.0, le=100_000.0)
     unlimited_quota: bool | None = None
     reset_usage: bool = False
+    access_expires_at: str | None = Field(default=None, max_length=64)
 
 
 class ChangePasswordRequest(BaseModel):

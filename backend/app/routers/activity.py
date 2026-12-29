@@ -10,7 +10,13 @@ from app.db.database import get_conn, new_id
 from app.models.schemas import ApprovalResolveRequest
 from app.services import agent_runner, pc_bridge, sandbox_runner
 from app.services.artifacts_store import delete_artifact_hard
-from app.services.llm_router import ProviderNotConfiguredError, QuotaExceededError, check_user_quota, load_provider
+from app.services.llm_router import (
+    AccountExpiredError,
+    ProviderNotConfiguredError,
+    QuotaExceededError,
+    check_user_quota,
+    load_provider,
+)
 from app.services.security import decrypt_secret, require_auth
 from app.services.tools import (
     SPACE_GRANTABLE_ACTION_TYPES,
@@ -703,6 +709,8 @@ async def resolve_approval(
                     provider_ready = True
                 except ProviderNotConfiguredError:
                     resume_skipped_reason = "provider_not_configured"
+                except AccountExpiredError:
+                    resume_skipped_reason = "account_expired"
                 except QuotaExceededError:
                     resume_skipped_reason = "quota_exceeded"
                 except Exception:

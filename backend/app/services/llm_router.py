@@ -37,6 +37,10 @@ class QuotaExceededError(BudgetExceededError):
     """Raised when a user's CNY quota for shared API access is exhausted."""
 
 
+class AccountExpiredError(QuotaExceededError):
+    """Raised when a user's access expiration date has passed on shared quota paths."""
+
+
 class ProviderNotConfiguredError(RuntimeError):
     """Raised when no usable LLM provider/API key is configured."""
 
@@ -1634,7 +1638,7 @@ def get_user_quota_status(user_id: str | None = None) -> dict[str, Any]:
     today = get_today_cst()
     with get_conn() as conn:
         user_row = conn.execute(
-            "SELECT id, role, quota_cny, used_cny, quota_reset_at FROM users WHERE id = ?",
+            "SELECT id, role, quota_cny, used_cny, quota_reset_at, access_expires_at FROM users WHERE id = ?",
             (uid,),
         ).fetchone()
         agg = conn.execute(
@@ -1661,6 +1665,10 @@ def get_user_quota_status(user_id: str | None = None) -> dict[str, Any]:
     raw_quota = user_row["quota_cny"] if user_row else (None if role == "admin" else DEFAULT_USER_QUOTA_CNY)
     used_cny = float(user_row["used_cny"] or 0.0) if user_row else 0.0
     quota_reset_at = user_row["quota_reset_at"] if user_row else None
+    expiry = config.evaluate_access_expiry(
+        user_row["access_expires_at"] if user_row else None,
+        role=role,
+    )
 
     unlimited = role == "admin" or raw_quota is None
     quota_cny = None if unlimited else float(raw_quota)
@@ -1674,6 +1682,9 @@ def get_user_quota_status(user_id: str | None = None) -> dict[str, Any]:
         "unlimited": unlimited,
         "exceeded": exceeded,
         "quota_reset_at": quota_reset_at,
+        "access_expires_at": expiry["access_expires_at"],
+        "access_expired": expiry["access_expired"],
+        "access_remaining_days": expiry["access_remaining_days"],
         "total_calls": int(agg["total_calls"] or 0) if agg else 0,
         "total_tokens": int(agg["total_tokens"] or 0) if agg else 0,
         "lifetime_cost_cny": round(float(agg["lifetime_cost_cny"] or 0.0), 6) if agg else 0.0,
@@ -1685,12 +1696,17 @@ def check_user_quota(user_id: str | None = None) -> None:
     uid = _resolve_uid(user_id)
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT role, quota_cny, used_cny FROM users WHERE id = ?",
+            "SELECT role, quota_cny, used_cny, access_expires_at FROM users WHERE id = ?",
             (uid,),
         ).fetchone()
     if not row:
         return
-    if row["role"] == "admin" or row["quota_cny"] is None:
+    if row["role"] == "admin":
+        return
+    expiry = config.evaluate_access_expiry(row["access_expires_at"], role=row["role"])
+    if expiry["access_expired"]:
+        raise AccountExpiredError("账号已到期，请联系管理员续期")
+    if row["quota_cny"] is None:
         return
     quota_cny = float(row["quota_cny"])
     used_cny = float(row["used_cny"] or 0.0)

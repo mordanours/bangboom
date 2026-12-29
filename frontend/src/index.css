@@ -64,6 +64,8 @@
     url("/oil-texture.jpg");
   --oil-wash-cream: linear-gradient(rgba(253, 243, 216, 0.55), rgba(253, 243, 216, 0.55)),
     url("/oil-texture.jpg");
+  --oil-wash-slider: linear-gradient(rgba(253, 243, 216, 0.16), rgba(253, 243, 216, 0.16)),
+    url("/oil-texture.jpg");
 }
 
 /* ---------- Base ---------- */
@@ -505,8 +507,16 @@ select:focus-visible {
   font-weight: 600;
 }
 .side-nav-item {
-  height: 36px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: var(--radius-lg);
   font-size: 14px;
+}
+.side-settings-item {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-lg);
+  font-size: 13.5px;
 }
 .side-sub-item {
   height: 30px;
@@ -516,6 +526,110 @@ select:focus-visible {
 .side-footer-item {
   height: 30px;
   font-size: 13px;
+}
+
+/* Big oil-paint slider list (shared by main nav, settings nav, and mobile nav) */
+.nav-slider-list {
+  position: relative;
+  isolation: isolate;
+}
+.nav-slider-list > :not(.nav-slider-thumb) {
+  position: relative;
+  z-index: 1;
+}
+.nav-slider-thumb {
+  --nav-slider-border: 1.5px;
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  pointer-events: none;
+  border-radius: var(--radius-lg);
+  border: var(--nav-slider-border) solid var(--color-brown-dark);
+  background-color: var(--color-cream-strong);
+  will-change: transform, width, height;
+}
+.nav-slider-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / 0.45);
+  pointer-events: none;
+}
+.nav-slider-thumb.nav-slider-thumb-pill {
+  border-radius: 9999px;
+}
+.nav-slider-thumb-tex {
+  position: absolute;
+  top: calc(var(--nav-slider-border) * -1);
+  left: calc(var(--nav-slider-border) * -1);
+  pointer-events: none;
+  background-color: var(--color-cream-strong);
+  background-image: var(--oil-wash-slider);
+  background-position: center center;
+  background-repeat: no-repeat;
+  will-change: transform;
+}
+.nav-slider-anim {
+  transition: transform 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.nav-slider-item[aria-current="true"],
+.nav-slider-item[aria-current="page"],
+.nav-slider-item[aria-selected="true"] {
+  color: var(--color-brown);
+  font-weight: 600;
+  text-shadow: 0 1px 0 rgb(255 255 255 / 0.35);
+}
+.nav-slider-item:focus-visible {
+  border-radius: var(--radius-lg);
+}
+.nav-slider-list.nav-slider-has-thumb .nav-slider-item[aria-current="true"],
+.nav-slider-list.nav-slider-has-thumb .nav-slider-item[aria-current="page"],
+.nav-slider-list.nav-slider-has-thumb .nav-slider-item[aria-selected="true"],
+.nav-slider-list.nav-slider-has-thumb .nav-slider-item[aria-current="true"]:hover,
+.nav-slider-list.nav-slider-has-thumb .nav-slider-item[aria-current="page"]:hover,
+.nav-slider-list.nav-slider-has-thumb .nav-slider-item[aria-selected="true"]:hover {
+  background-color: transparent;
+  background-image: none;
+  border-color: transparent;
+}
+
+/* Mobile settings horizontal strip item */
+.mobile-settings-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--color-muted);
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+.mobile-settings-tab:hover {
+  background: var(--color-oat);
+  color: var(--color-brown-dark);
+}
+.mobile-settings-tab:focus-visible {
+  border-radius: 9999px;
+}
+.mobile-settings-tab[aria-current="true"] {
+  background-color: var(--color-cream);
+  background-image: var(--oil-wash-slider);
+  background-size: cover;
+  background-position: center;
+  border-color: var(--color-brown-dark);
+  color: var(--color-brown);
+  font-weight: 600;
 }
 
 /* Mobile bottom bar shell: smooth height/opacity collapse when virtual keyboard opens */
@@ -554,7 +668,7 @@ select:focus-visible {
   justify-content: center;
   gap: 2px;
   padding: 4px 6px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   border: 1px solid transparent;
   font-size: 11px;
   line-height: 1.2;
@@ -564,10 +678,10 @@ select:focus-visible {
 }
 .mobile-nav-tab[aria-current="true"] {
   background-color: var(--color-cream);
-  background-image: var(--oil-wash-cream);
+  background-image: var(--oil-wash-slider);
   background-size: cover;
   background-position: center;
-  border-color: var(--color-oil-border);
+  border-color: var(--color-brown-dark);
   color: var(--color-brown);
   font-weight: 600;
 }
@@ -1036,8 +1150,9 @@ textarea.field-oat {
     transition: none;
   }
 
-  .seg-thumb-anim {
-    transition: none;
+  .seg-thumb-anim,
+  .nav-slider-anim {
+    transition: none !important;
   }
 
   .mobile-bottom-nav-shell,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import bisect
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +11,116 @@ from app.db.database import get_conn
 from app.services.space_app_verifier import verify_space_app_html
 
 _MAX_APP_HTML_BYTES = 1_000_000
+LARGE_APP_INDEX_THRESHOLD = 30_000
+DEFAULT_READ_APP_LIMIT = 6_000
+MIN_READ_APP_LIMIT = 200
+MAX_READ_APP_LIMIT = 30_000
+SEARCH_CONTEXT_CHARS = 400
+SEARCH_MAX_MATCHES = 8
+MAX_INDEX_ANCHORS = 80
+
+_ANCHOR_TAG_RE = re.compile(r"<(style|script)\b([^>]*)>", re.IGNORECASE)
+_ANCHOR_HEADING_RE = re.compile(r"<(h[1-4])\b[^>]*>([\s\S]{1,160}?)</\1>", re.IGNORECASE)
+_ANCHOR_ID_RE = re.compile(
+    r"<(div|section|main|header|nav|form|aside|article|template|button|input|textarea|ul|table|canvas|dialog)\b[^>]*\bid=[\"']([^\"']{1,80})[\"']",
+    re.IGNORECASE,
+)
+_ANCHOR_JS_FUNC_RE = re.compile(
+    r"(?:^|[\n;{}])\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(",
+)
+_ANCHOR_JS_ASSIGN_FUNC_RE = re.compile(
+    r"(?:^|[\n;{}])\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)",
+)
+_ANCHOR_JS_CONST_RE = re.compile(
+    r"(?:^|[\n;{}])\s*(?:const|let|var)\s+([A-Z][A-Z0-9_]{2,40})\s*=",
+)
+_ANCHOR_JS_CLASS_RE = re.compile(
+    r"(?:^|[\n;{}])\s*class\s+([A-Za-z_$][\w$]*)\b",
+)
+_HTML_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _build_line_offsets(text: str) -> list[int]:
+    offsets = [0]
+    idx = text.find("\n")
+    while idx != -1:
+        offsets.append(idx + 1)
+        idx = text.find("\n", idx + 1)
+    return offsets
+
+
+def _offset_to_line(line_offsets: list[int], offset: int) -> int:
+    return bisect.bisect_right(line_offsets, max(0, offset))
+
+
+def _extract_space_app_anchors(
+    html: str,
+    *,
+    line_offsets: list[int] | None = None,
+    max_anchors: int = MAX_INDEX_ANCHORS,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Extract structural anchors (tags, headings, JS functions/constants, key IDs) with offset & line."""
+    offsets = line_offsets if line_offsets is not None else _build_line_offsets(html)
+    primary: list[dict[str, Any]] = []
+    dom_ids: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+
+    def _add(bucket: list[dict[str, Any]], kind: str, name: str, pos: int) -> None:
+        clean_name = re.sub(r"\s+", " ", (name or "").strip())[:80]
+        if not clean_name:
+            return
+        key = (pos, kind, clean_name)
+        if key in seen:
+            return
+        seen.add(key)
+        bucket.append(
+            {
+                "kind": kind,
+                "name": clean_name,
+                "offset": pos,
+                "line": _offset_to_line(offsets, pos),
+            }
+        )
+
+    for m in _ANCHOR_TAG_RE.finditer(html):
+        tag = m.group(1).lower()
+        attrs = (m.group(2) or "").strip()
+        id_m = re.search(r"\bid=[\"']([^\"']+)[\"']", attrs, re.IGNORECASE)
+        label = f"<{tag}#{id_m.group(1)}>" if id_m else f"<{tag}>"
+        _add(primary, tag, label, m.start())
+
+    for m in _ANCHOR_HEADING_RE.finditer(html):
+        tag = m.group(1).lower()
+        inner = _HTML_STRIP_RE.sub("", m.group(2) or "").strip()
+        if inner:
+            _add(primary, tag, inner[:60], m.start())
+
+    for m in _ANCHOR_JS_FUNC_RE.finditer(html):
+        _add(primary, "function", m.group(1), m.start(1))
+
+    for m in _ANCHOR_JS_ASSIGN_FUNC_RE.finditer(html):
+        _add(primary, "function", m.group(1), m.start(1))
+
+    for m in _ANCHOR_JS_CONST_RE.finditer(html):
+        _add(primary, "const", m.group(1), m.start(1))
+
+    for m in _ANCHOR_JS_CLASS_RE.finditer(html):
+        _add(primary, "class", m.group(1), m.start(1))
+
+    for m in _ANCHOR_ID_RE.finditer(html):
+        _add(dom_ids, "id", f"#{m.group(2)} ({m.group(1).lower()})", m.start())
+
+    primary.sort(key=lambda item: item["offset"])
+    dom_ids.sort(key=lambda item: item["offset"])
+    total_anchors = len(primary) + len(dom_ids)
+
+    cap = max(1, int(max_anchors))
+    if len(primary) >= cap:
+        kept = primary[:cap]
+    else:
+        kept = primary + dom_ids[: cap - len(primary)]
+    kept.sort(key=lambda item: item["offset"])
+    return kept, total_anchors, total_anchors > len(kept)
 
 
 def _resolve_uid(user_id: str | None = None) -> str:
@@ -56,6 +168,170 @@ def get_space_app(space_id: str, user_id: str | None = None) -> dict[str, Any]:
         "space_id": space_id,
         "has_app": bool(html.strip()),
         "html": html,
+    }
+
+
+def read_space_app_for_tool(
+    space_id: str,
+    *,
+    search: str | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """Read app.html for LLM tool calls with search, offset/limit slicing, and large-file index mode."""
+    base = get_space_app(space_id, user_id=user_id)
+    html = str(base.get("html") or "")
+    has_app = bool(base.get("has_app"))
+    total_chars = len(html)
+    total_lines = (html.count("\n") + 1) if html else 0
+
+    if not has_app:
+        out: dict[str, Any] = {
+            "space_id": space_id,
+            "has_app": False,
+            "html": "",
+            "total_chars": 0,
+            "total_lines": 0,
+        }
+        if search is not None and str(search).strip():
+            out["mode"] = "search"
+            out["search"] = str(search).strip()
+            out["total_matches"] = 0
+            out["matches"] = []
+            out["truncated"] = False
+            out["message"] = "当前空间尚无 app.html，无法检索；请先用 save_space_app 创建页面。"
+        return out
+
+    needle = str(search).strip() if search is not None else ""
+    line_offsets = _build_line_offsets(html)
+
+    # Mode 1: Keyword search with ~400 chars context around each match.
+    if needle:
+        hay_lower = html.lower()
+        needle_lower = needle.lower()
+        search_start = 0
+        if offset is not None:
+            search_start = max(0, min(int(offset), total_chars))
+
+        matches: list[dict[str, Any]] = []
+        total_matches = 0
+        pos = hay_lower.find(needle_lower, search_start)
+        step = max(1, len(needle_lower))
+        while pos != -1:
+            total_matches += 1
+            if len(matches) < SEARCH_MAX_MATCHES:
+                ctx_start = max(0, pos - SEARCH_CONTEXT_CHARS)
+                ctx_end = min(total_chars, pos + len(needle) + SEARCH_CONTEXT_CHARS)
+                matches.append(
+                    {
+                        "offset": pos,
+                        "line": _offset_to_line(line_offsets, pos),
+                        "matched_text": html[pos : pos + len(needle)],
+                        "context_start": ctx_start,
+                        "context_end": ctx_end,
+                        "context": html[ctx_start:ctx_end],
+                    }
+                )
+            pos = hay_lower.find(needle_lower, pos + step)
+
+        truncated = total_matches > len(matches)
+        if total_matches == 0:
+            msg = (
+                f"未在 app.html（共 {total_chars} 字符、{total_lines} 行）中找到关键词「{needle}」。"
+                "请更换更短/更通用的关键词重试，或不带参数调用 read_space_app 查看结构索引。"
+            )
+        elif truncated:
+            msg = (
+                f"共找到 {total_matches} 处命中，已截断仅展示前 {len(matches)} 处（每处含前后约 {SEARCH_CONTEXT_CHARS} 字符上下文）。"
+                "可缩小关键词范围，或直接根据 offset 调用 read_space_app(offset=..., limit=...) 精确读取目标区间。"
+            )
+        else:
+            msg = (
+                f"共找到 {total_matches} 处命中（每处含前后约 {SEARCH_CONTEXT_CHARS} 字符上下文）。"
+                "如需更多上下文可用 offset/limit 分段读取，调用 patch_space_app 时请使用读到的精确原文作为 target。"
+            )
+        return {
+            "space_id": space_id,
+            "has_app": True,
+            "mode": "search",
+            "search": needle,
+            "total_chars": total_chars,
+            "total_lines": total_lines,
+            "total_matches": total_matches,
+            "returned_matches": len(matches),
+            "truncated": truncated,
+            "matches": matches,
+            "message": msg,
+        }
+
+    # Mode 2: Explicit offset/limit range slice.
+    if offset is not None or limit is not None:
+        start = max(0, min(int(offset or 0), total_chars))
+        raw_limit = DEFAULT_READ_APP_LIMIT if limit is None else int(limit)
+        eff_limit = max(MIN_READ_APP_LIMIT, min(raw_limit, MAX_READ_APP_LIMIT))
+        end = min(total_chars, start + eff_limit)
+        chunk = html[start:end]
+        has_more = end < total_chars
+        start_line = _offset_to_line(line_offsets, start) if total_chars else 0
+        end_line = _offset_to_line(line_offsets, max(start, end - 1)) if chunk else start_line
+        return {
+            "space_id": space_id,
+            "has_app": True,
+            "mode": "slice",
+            "html": chunk,
+            "offset": start,
+            "end_offset": end,
+            "limit": eff_limit,
+            "returned_chars": len(chunk),
+            "total_chars": total_chars,
+            "total_lines": total_lines,
+            "start_line": start_line,
+            "end_line": end_line,
+            "has_more": has_more,
+            "next_offset": end if has_more else None,
+            "message": (
+                f"已返回字符区间 [{start}, {end})（共 {len(chunk)} / {total_chars} 字符，第 {start_line}-{end_line} 行）"
+                + (f"，后续还有 {total_chars - end} 字符，可传 offset={end} 继续分段读。" if has_more else "，已到达文件末尾。")
+            ),
+        }
+
+    # Mode 3: No search/offset/limit -> index-only for large files, full HTML for small files.
+    if total_chars > LARGE_APP_INDEX_THRESHOLD:
+        anchors, total_anchors, anchors_truncated = _extract_space_app_anchors(
+            html,
+            line_offsets=line_offsets,
+            max_anchors=MAX_INDEX_ANCHORS,
+        )
+        return {
+            "space_id": space_id,
+            "has_app": True,
+            "mode": "index",
+            "index_only": True,
+            "total_chars": total_chars,
+            "total_lines": total_lines,
+            "anchors": anchors,
+            "total_anchors": total_anchors,
+            "anchors_truncated": anchors_truncated,
+            "hint": (
+                f"当前 app.html 体积较大（共 {total_chars} 字符、{total_lines} 行，超过 {LARGE_APP_INDEX_THRESHOLD} 字符阈值），"
+                "为防止上下文截断默认仅返回结构索引，未返回整份源码。请勿重复无参调用 read_space_app！"
+                "请先用 read_space_app(search=\"关键词\") 定位函数/变量/DOM 位置，再用 read_space_app(offset=..., limit=...) 分段读取，"
+                "最后用 patch_space_app 以读到的精确片段作为 target 完成局部修改。"
+            ),
+            "message": (
+                f"文件较大（{total_chars} 字符 / {total_lines} 行），已返回结构索引（展示 {len(anchors)}/{total_anchors} 个锚点）。"
+                "请改用 search 或 offset/limit 分段读取。"
+            ),
+        }
+
+    return {
+        "space_id": space_id,
+        "has_app": True,
+        "mode": "full",
+        "html": html,
+        "total_chars": total_chars,
+        "total_lines": total_lines,
     }
 
 

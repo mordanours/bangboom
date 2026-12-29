@@ -324,6 +324,32 @@ MAX_TOOL_STEPS_CAP = 60
 MAX_STEP_CONTINUATIONS = 2
 MAX_APPROVAL_RESUME_DEPTH = 3
 SANDBOX_MAX_CONSECUTIVE_CALLS = 8
+DUPLICATE_TOOL_CALL_THRESHOLD = 3
+POLLING_DUPLICATE_TOOL_CALL_THRESHOLD = 6
+LARGE_TOOL_RESULT_DEDUP_CHARS = 20_000
+MAX_COMPLETION_GATE_RETRIES = 1
+COMPLETION_GATE_RETRY_PROMPT = (
+    "你尚未完成落盘，请继续完成，不要以进度汇报收尾；大文件用 read_space_app 的 search/offset 定位"
+)
+_POLLING_TOOL_NAMES = frozenset(
+    {
+        "pc_companion_status",
+        "pc_browser_status",
+        "pc_browser_snapshot",
+    }
+)
+PERSISTENCE_TOOL_NAMES = frozenset(
+    {
+        "save_artifact",
+        "save_space_app",
+        "patch_space_app",
+        "promote_to_space",
+        "route_to_space",
+        "update_profile_or_memory",
+        "create_reminder",
+        "create_scheduled_job",
+    }
+)
 _SANDBOX_STREAK_NEUTRAL_TOOLS = frozenset(
     {
         "progress_set_plan",
@@ -332,6 +358,91 @@ _SANDBOX_STREAK_NEUTRAL_TOOLS = frozenset(
         "progress_get_lessons",
     }
 )
+_PERSISTENCE_STRONG_KEYWORDS = (
+    "落盘",
+    "写入",
+    "保存为文档",
+    "保存到云盘",
+    "存成文档",
+    "导出为",
+    "接入",
+    "改版",
+    "修补",
+    "更新微应用",
+    "新建空间",
+    "建一个空间",
+    "开一个空间",
+    "派生空间",
+    "同步到空间",
+    "写进",
+    "刷题视图",
+    "app.html",
+    "save_artifact",
+    "save_space_app",
+    "patch_space_app",
+    "promote_to_space",
+    "route_to_space",
+)
+_PERSISTENCE_ACTION_KEYWORDS = (
+    "整理",
+    "汇总",
+    "解析",
+    "导入",
+    "生成",
+    "制作",
+    "创建",
+    "构建",
+    "修改",
+    "更新",
+    "修复",
+    "优化",
+    "重构",
+    "完善",
+    "添加",
+    "增加",
+    "集成",
+    "保存",
+)
+_PERSISTENCE_TARGET_KEYWORDS = (
+    "题库",
+    "微应用",
+    "页面",
+    "视图",
+    "文档",
+    "报告",
+    "简报",
+    "清单",
+    "空间",
+    "卡片",
+    "看板",
+    "数据",
+    "文件",
+    "笔记",
+)
+_USER_ADVICE_TAIL_RE = re.compile(
+    r"^(?:接下来|后续|然后|现在|之后|你可以|您可以|请)?[，,、\s]*(?:你|您)(?:可以|可|需要|只需|直接|随时)"
+)
+_INCOMPLETE_TAIL_RE = re.compile(
+    r"(?:"
+    r"^(?:(?:好的|好|明白|了解|现在|接下来|下面|下一步|随后|目前|看来|由于[^，。！？\n]{0,36})[，,：:\s]*)?"
+    r"(?:我(?:先|需要|要|将|会|准备|打算|正在|马上|继续|再|来)"
+    r"|让我(?:先|来|继续|再)"
+    r"|现在(?:开始|先|需要|去|来|定位|查看|读取|检查|修改|写入|处理|重新)"
+    r"|接下来(?:我|先|需要|将|准备|开始|去|来|定位|查看|读取|修改|写入|落盘|接入|处理|继续)"
+    r"|下面(?:我|先|开始|来|定位|查看|修改|写入)"
+    r"|下一步(?:我|先|需要|将|准备|开始|定位|查看|修改|写入)"
+    r"|准备(?:开始|先|定位|查看|读取|修改|写入|落盘|接入|替换)"
+    r"|正在(?:定位|查看|读取|检查|解析|处理|准备|写入)"
+    r"|马上(?:定位|查看|读取|修改|写入|落盘|接入|开始))"
+    r"|(?:我需要先|我需要定位|我接下来|接下来我(?:将|会|要|需要|先|准备)|现在(?:先)?定位|准备(?:进行|开始|写入|修改|替换|落盘|接入)|让我先(?:定位|查看|读取|检查|搜索)|先(?:定位|查找|读取|检查)[^。！？\n]{0,30}(?:位置|函数|代码|结构|片段|入口))"
+    r")"
+)
+_TRUNCATION_COMPLAINT_RE = re.compile(
+    r"(?:被截断|内容截断|输出截断|源码截断|中间被省略|未完整返回|没有完整返回|看不到完整|截断了)"
+)
+_CONCLUSION_MARKER_RE = re.compile(
+    r"(?:已完成|已保存|已落盘|已更新|已写入|已修补|已接入|总结如下|结论如下|处理完成|最终结果|最终结论|建议如下|解决方案|无法完成|失败原因|卡点如下|原因如下)"
+)
 
 
 def _normalize_sandbox_code_hash(code: str) -> str:
@@ -339,6 +450,172 @@ def _normalize_sandbox_code_hash(code: str) -> str:
     if not norm:
         return ""
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _stable_tool_args_hash(tool_name: str, arguments: Any) -> str:
+    payload = arguments if arguments is not None else {}
+    serialized = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(f"{tool_name}:{serialized}".encode("utf-8")).hexdigest()
+
+
+def _build_duplicate_tool_error(tool_name: str, attempt: int, threshold: int) -> str:
+    if tool_name == "read_space_app":
+        return (
+            f"重复调用熔断：同一任务内已以完全相同的参数重复调用 read_space_app 第 {attempt} 次（阈值 {threshold}），"
+            "已阻止再次执行。请勿重复整份读取或重复相同查询，请改用 read_space_app(search=\"关键词\") 定位目标函数/位置，"
+            "或用 read_space_app(offset=..., limit=...) 分段读取后调用 patch_space_app 完成修改。"
+        )
+    if tool_name == "read_artifact":
+        return (
+            f"重复调用熔断：同一任务内已以完全相同的参数重复调用 read_artifact 第 {attempt} 次（阈值 {threshold}），"
+            "已阻止再次执行。请直接复用前文已读取内容，或改用 run_cloud_sandbox 从 ./files/ 读取处理。"
+        )
+    if tool_name == "web_fetch":
+        return (
+            f"重复调用熔断：同一任务内已以完全相同的参数重复调用 web_fetch 第 {attempt} 次（阈值 {threshold}），"
+            "已阻止再次执行。如需继续阅读后续内容，请调整 offset 参数分段续读或更换链接。"
+        )
+    return (
+        f"重复调用熔断：同一任务内已以完全相同的参数重复调用 {tool_name} 第 {attempt} 次（阈值 {threshold}），"
+        "已阻止再次执行。请更换参数、换用其他工具或直接推进下一步落盘操作。"
+    )
+
+
+def _canonical_large_result_fingerprint(result: Any) -> tuple[str, int]:
+    """Compute a stable content hash and character length for large-result deduplication."""
+    if isinstance(result, dict):
+        canonical = {
+            k: v
+            for k, v in result.items()
+            if k not in {"dev_spec_compact", "mounted_files"}
+        }
+    else:
+        canonical = result
+    raw = json.dumps(
+        canonical,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest(), len(raw)
+
+
+def _is_tool_message_intact_in_context(messages: list[dict[str, Any]], tool_call_id: str) -> bool:
+    for msg in messages:
+        if msg.get("role") == "tool" and msg.get("tool_call_id") == tool_call_id:
+            content = str(msg.get("content") or "")
+            return '"_compacted":true' not in content.replace(" ", "") and '"_deduplicated":true' not in content.replace(" ", "")
+    return False
+
+
+def _build_deduplicated_tool_reference(
+    result: Any,
+    *,
+    prev: dict[str, Any],
+    orig_chars: int,
+    tool_name: str,
+) -> str:
+    ref_payload: dict[str, Any] = {
+        "ok": bool(result.get("ok", True)) if isinstance(result, dict) else True,
+        "_deduplicated": True,
+        "ref_step": prev["step"],
+        "ref_tool_call_id": prev["tool_call_id"],
+        "ref_tool": prev["tool"],
+        "orig_chars": orig_chars,
+    }
+    if isinstance(result, dict):
+        for k in ("space_id", "artifact_id", "title", "url", "mode", "total_chars", "total_lines", "saved_artifacts"):
+            if k in result:
+                ref_payload[k] = result[k]
+    extra_tip = (
+        "如需定位或查看局部片段，请改用 read_space_app(search=...) 或 offset/limit。"
+        if tool_name == "read_space_app"
+        else "请直接复用前文结果或更换查询参数，勿重复获取相同大体积内容。"
+    )
+    ref_payload["message"] = (
+        f"本工具返回内容（约 {orig_chars} 字符）与第 {prev['step']} 步 `{prev['tool']}` 结果完全相同，"
+        f"上下文已保留先前结果，此处以简短引用替代以防塞爆上下文。{extra_tip}"
+    )
+    return json.dumps(ref_payload, ensure_ascii=False)
+
+
+def _is_persistence_expected_task(
+    *,
+    user_prompt_text: str,
+    space_id: str | None,
+    attachment_ids: list[str] | None,
+    steps_log: list[dict[str, Any]],
+    resume_context: dict[str, Any] | None,
+) -> bool:
+    """Return True when the task clearly expects a persisted deliverable (space app/artifact/space update),
+    avoiding false positives on ordinary Q&A tasks."""
+    prompt = (user_prompt_text or "").strip()
+    lower = prompt.lower()
+
+    if prompt:
+        if is_space_app_intent(prompt, in_space=bool(space_id)) or _is_space_app_generation_request(prompt):
+            return True
+        if any(k in lower for k in _PERSISTENCE_STRONG_KEYWORDS):
+            return True
+        if any(a in prompt for a in _PERSISTENCE_ACTION_KEYWORDS) and any(
+            t in prompt for t in _PERSISTENCE_TARGET_KEYWORDS
+        ):
+            return True
+        if attachment_ids and any(a in prompt for a in _PERSISTENCE_ACTION_KEYWORDS):
+            return True
+
+    if resume_context is not None:
+        return True
+
+    sandbox_steps = 0
+    for step in steps_log:
+        tname = str(step.get("tool") or "")
+        if tname in {"read_space_app", "progress_set_plan"}:
+            return True
+        if tname == "run_cloud_sandbox":
+            sandbox_steps += 1
+    if sandbox_steps >= 2 or len(steps_log) >= 3:
+        return True
+
+    return False
+
+
+def _looks_like_incomplete_progress_narrative(text: str) -> bool:
+    """Detect final assistant text that ends with an unfinished progress/next-step statement
+    or complains about truncation without delivering a conclusion."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+
+    non_empty_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    last_line = non_empty_lines[-1] if non_empty_lines else raw
+    tail = raw[-180:].strip()
+    sentences = [
+        seg.strip(" \t\r\n*`~—-•·：:….")
+        for seg in re.split(r"[。！？!?\n]+", tail)
+        if seg.strip(" \t\r\n*`~—-•·：:….")
+    ]
+    last_sentence = sentences[-1] if sentences else last_line.strip(" \t\r\n*`~—-•·：:….")
+
+    for candidate in (last_sentence, last_line.strip(" \t\r\n*`~—-•·")):
+        if not candidate:
+            continue
+        if _USER_ADVICE_TAIL_RE.search(candidate):
+            continue
+        if _INCOMPLETE_TAIL_RE.search(candidate):
+            return True
+
+    if _TRUNCATION_COMPLAINT_RE.search(raw) and not _CONCLUSION_MARKER_RE.search(raw):
+        return True
+
+    return False
 AUTO_RESUME_ACTION_TYPES = frozenset(
     {
         "run_cloud_sandbox",
@@ -542,6 +819,7 @@ def _build_approval_resume_turn(
             "content": compact_tool_result_payload(
                 tool_result_obj,
                 max_tokens=tool_result_budget,
+                tool_name=tool_name,
             ),
         }
     )
@@ -834,6 +1112,7 @@ async def _run_agent_task_scoped(
     messages: list[dict[str, Any]] = []
     final_turn_reasoning = ""
     saved_space_app_via_tool = False
+    has_persistence_tool_success = False
     is_ollama_space = False
     lean_ollama_app_mode = False
     active_prov: dict[str, Any] | None = None
@@ -842,6 +1121,11 @@ async def _run_agent_task_scoped(
     executed_sandbox_code_hashes: set[str] = set()
     sandbox_circuit_broken = False
     sandbox_circuit_reason = ""
+    tool_call_sig_counts: dict[tuple[str, str], int] = {}
+    large_result_registry: dict[str, dict[str, Any]] = {}
+    completion_gate_retries = 0
+    completion_gate_failed = False
+    completion_gate_error = ""
     if resume_context and str(resume_context.get("action_type") or "") == "run_cloud_sandbox":
         consecutive_sandbox_calls = 1
         resumed_payload = resume_context.get("payload") if isinstance(resume_context.get("payload"), dict) else {}
@@ -980,7 +1264,10 @@ async def _run_agent_task_scoped(
                     },
                 )
 
-            for round_step_idx in range(1, turn_max_steps + 1):
+            round_step_idx = 0
+            round_step_limit = turn_max_steps
+            while round_step_idx < round_step_limit:
+                round_step_idx += 1
                 global_step_idx += 1
                 step_idx = global_step_idx
                 # Proactive pre-step context guard: prune old tool outputs / history or compact working state before overflow.
@@ -1205,6 +1492,68 @@ async def _run_agent_task_scoped(
                 if not resp.tool_calls:
                     ended_with_tool_calls = False
                     final_turn_reasoning = merged_reasoning
+                    candidate_final = clean_content.strip() or "\n\n".join(
+                        p.strip() for p in final_text_parts if p.strip()
+                    ).strip()
+                    if (
+                        not lean_ollama_app_mode
+                        and not waiting_approval
+                        and not sandbox_circuit_broken
+                        and not has_persistence_tool_success
+                        and _is_persistence_expected_task(
+                            user_prompt_text=user_prompt_text,
+                            space_id=space_id,
+                            attachment_ids=attachment_ids,
+                            steps_log=steps_log,
+                            resume_context=resume_context,
+                        )
+                        and _looks_like_incomplete_progress_narrative(candidate_final)
+                    ):
+                        if completion_gate_retries < MAX_COMPLETION_GATE_RETRIES:
+                            completion_gate_retries += 1
+                            assistant_gate_msg: dict[str, Any] = {
+                                "role": "assistant",
+                                "content": clean_content or "（进度汇报）",
+                            }
+                            if merged_reasoning:
+                                assistant_gate_msg["reasoning_content"] = merged_reasoning
+                            messages.append(assistant_gate_msg)
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": COMPLETION_GATE_RETRY_PROMPT,
+                                }
+                            )
+                            logger.info(
+                                "Task %s completion gate triggered auto-retry %d/%d (no persistence tool succeeded)",
+                                task_id,
+                                completion_gate_retries,
+                                MAX_COMPLETION_GATE_RETRIES,
+                            )
+                            bus.publish(
+                                "continuing",
+                                {
+                                    "task_id": task_id,
+                                    "reason": "completion_gate",
+                                    "retry": completion_gate_retries,
+                                    "max_retries": MAX_COMPLETION_GATE_RETRIES,
+                                    "message": "检测到未完成落盘，自动续跑继续执行",
+                                },
+                            )
+                            if clean_content.strip():
+                                bus.publish("delta", {"text": "\n\n"})
+                            if round_step_idx >= round_step_limit:
+                                round_step_limit = round_step_idx + min(8, max(2, turn_max_steps))
+                            continue
+                        completion_gate_failed = True
+                        completion_gate_error = (
+                            "未完成落盘：模型在自动续跑后仍仅输出进度叙述，未成功调用任何落盘工具"
+                        )
+                        logger.warning(
+                            "Task %s failed completion gate after %d retry(s)",
+                            task_id,
+                            completion_gate_retries,
+                        )
                     break
 
                 ended_with_tool_calls = True
@@ -1310,6 +1659,69 @@ async def _run_agent_task_scoped(
                                 consecutive_sandbox_calls,
                             )
                             break
+                    else:
+                        call_sig = (tc.name, _stable_tool_args_hash(tc.name, tc.arguments))
+                        dup_threshold = (
+                            POLLING_DUPLICATE_TOOL_CALL_THRESHOLD
+                            if tc.name in _POLLING_TOOL_NAMES
+                            else DUPLICATE_TOOL_CALL_THRESHOLD
+                        )
+                        next_repeat = tool_call_sig_counts.get(call_sig, 0) + 1
+                        tool_call_sig_counts[call_sig] = next_repeat
+                        if next_repeat >= dup_threshold:
+                            dup_msg = _build_duplicate_tool_error(tc.name, next_repeat, dup_threshold)
+                            record_tool_call(
+                                tool_name=tc.name,
+                                success=False,
+                                is_missing=False,
+                                user_id=effective_uid,
+                                error_text=dup_msg,
+                                task_id=task_id,
+                                space_id=space_id,
+                            )
+                            dup_step = {
+                                "step": len(steps_log) + 1,
+                                "tool": tc.name,
+                                "args": safe_args,
+                                "status": "error",
+                                "summary": dup_msg[:140],
+                                "ts": config.now_cst_iso(),
+                            }
+                            steps_log.append(dup_step)
+                            bus.publish("tool_start", dup_step)
+                            bus.publish("tool_end", dup_step)
+                            _update_task_steps(
+                                task_id,
+                                steps_log,
+                                total_input_tokens + total_output_tokens,
+                                user_id=effective_uid,
+                            )
+                            bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": json.dumps(
+                                        {
+                                            "ok": False,
+                                            "duplicate_call_blocked": True,
+                                            "tool": tc.name,
+                                            "repeat_count": next_repeat,
+                                            "threshold": dup_threshold,
+                                            "error": dup_msg,
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                }
+                            )
+                            logger.warning(
+                                "Task %s blocked duplicate tool call %s (repeat=%d/%d)",
+                                task_id,
+                                tc.name,
+                                next_repeat,
+                                dup_threshold,
+                            )
+                            continue
 
                     step_entry = {
                         "step": len(steps_log) + 1,
@@ -1327,8 +1739,16 @@ async def _run_agent_task_scoped(
                         result = await execute_tool(tc.name, tc.arguments, ctx)
                         step_entry["status"] = "waiting_approval" if result.get("intercepted_by_sentinel") else ("done" if result.get("ok", True) else "error")
                         step_entry["summary"] = str(result.get("message") or result.get("title") or result.get("error") or "完成")[:140]
-                        if tc.name in {"save_space_app", "patch_space_app"} and result.get("ok", True):
+                        tool_succeeded = bool(result.get("ok", True)) and not result.get("intercepted_by_sentinel")
+                        if tc.name in {"save_space_app", "patch_space_app"} and tool_succeeded:
                             saved_space_app_via_tool = True
+                            # Reset read_space_app duplicate/dedup caches after app.html is legitimately edited.
+                            for k_sig in [k for k in tool_call_sig_counts if k[0] == "read_space_app"]:
+                                tool_call_sig_counts.pop(k_sig, None)
+                            for k_hash in [k for k, v in large_result_registry.items() if v.get("tool") == "read_space_app"]:
+                                large_result_registry.pop(k_hash, None)
+                        if tc.name in PERSISTENCE_TOOL_NAMES and tool_succeeded:
+                            has_persistence_tool_success = True
                         if result.get("intercepted_by_sentinel") and not result.get("deduplicated"):
                             waiting_approval = True
                         if tc.name == "run_cloud_sandbox":
@@ -1353,14 +1773,36 @@ async def _run_agent_task_scoped(
 
                     _update_task_steps(task_id, steps_log, total_input_tokens + total_output_tokens, user_id=effective_uid)
                     bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
+
+                    res_hash, raw_res_len = _canonical_large_result_fingerprint(result)
+                    prev_large = large_result_registry.get(res_hash) if raw_res_len > LARGE_TOOL_RESULT_DEDUP_CHARS else None
+                    if prev_large is not None and _is_tool_message_intact_in_context(
+                        messages, str(prev_large.get("tool_call_id") or "")
+                    ):
+                        tool_msg_content = _build_deduplicated_tool_reference(
+                            result,
+                            prev=prev_large,
+                            orig_chars=raw_res_len,
+                            tool_name=tc.name,
+                        )
+                    else:
+                        if raw_res_len > LARGE_TOOL_RESULT_DEDUP_CHARS:
+                            large_result_registry[res_hash] = {
+                                "step": step_entry["step"],
+                                "tool_call_id": tc.id,
+                                "tool": tc.name,
+                                "orig_chars": raw_res_len,
+                            }
+                        tool_msg_content = compact_tool_result_payload(
+                            result,
+                            max_tokens=ctx_budget.tool_result_budget,
+                            tool_name=tc.name,
+                        )
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "content": compact_tool_result_payload(
-                                result,
-                                max_tokens=ctx_budget.tool_result_budget,
-                            ),
+                            "content": tool_msg_content,
                         }
                     )
 
@@ -1368,7 +1810,7 @@ async def _run_agent_task_scoped(
                     break
 
                 # Separate assistant commentary across multi-tool turns cleanly.
-                if round_step_idx < turn_max_steps and clean_content.strip():
+                if round_step_idx < round_step_limit and clean_content.strip():
                     bus.publish("delta", {"text": "\n\n"})
 
             if not ended_with_tool_calls or waiting_approval or sandbox_circuit_broken:
@@ -1635,11 +2077,20 @@ async def _run_agent_task_scoped(
         if not final_content:
             final_content = "已处理完成，请查看相关卡片或活动中心。"
 
+        if completion_gate_failed:
+            gate_warning = (
+                "\n\n> ⚠️ 未完成落盘：已自动续跑一次，但仍仅输出进度叙述、未执行实际落盘操作，任务已标记为失败。"
+            )
+            bus.publish("delta", {"text": gate_warning})
+            final_content = f"{final_content}{gate_warning}"
+
         now = config.now_cst_iso()
         assistant_msg_id = new_id("msg")
 
         with get_conn() as conn:
-            if waiting_approval:
+            if completion_gate_failed:
+                final_status = "failed"
+            elif waiting_approval:
                 still_pending = conn.execute(
                     "SELECT COUNT(*) AS c FROM approvals WHERE task_id = ? AND user_id = ? AND status = 'pending'",
                     (task_id, effective_uid),
@@ -1669,14 +2120,15 @@ async def _run_agent_task_scoped(
             conn.execute(
                 """
                 UPDATE tasks
-                SET status = ?, steps_json = ?, token_total = ?, finished_at = ?
+                SET status = ?, steps_json = ?, error_text = ?, token_total = ?, finished_at = ?
                 WHERE id = ? AND user_id = ?
                 """,
                 (
                     final_status,
                     json.dumps(steps_log, ensure_ascii=False),
+                    completion_gate_error if completion_gate_failed else None,
                     total_input_tokens + total_output_tokens,
-                    now if final_status == "succeeded" else None,
+                    now if final_status in {"succeeded", "failed"} else None,
                     task_id,
                     effective_uid,
                 ),
@@ -1711,7 +2163,7 @@ async def _run_agent_task_scoped(
         except Exception:
             pass
 
-        done_payload = {
+        done_payload: dict[str, Any] = {
             "task_id": task_id,
             "status": final_status,
             "message": {
@@ -1728,7 +2180,19 @@ async def _run_agent_task_scoped(
             },
             "steps": steps_log,
         }
-        bus.publish("done", done_payload)
+        if completion_gate_failed:
+            done_payload["error"] = completion_gate_error
+            bus.publish(
+                "error",
+                {
+                    "task_id": task_id,
+                    "status": "failed",
+                    "message": completion_gate_error,
+                    "assistant_message": done_payload["message"],
+                },
+            )
+        else:
+            bus.publish("done", done_payload)
         bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
 
         # Best-effort SFT trajectory logging (no-op unless sft_logging_enabled is on).
@@ -1751,6 +2215,7 @@ async def _run_agent_task_scoped(
             tools=TOOL_SPECS,
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
+            error_text=completion_gate_error if completion_gate_failed else None,
             user_id=effective_uid,
         )
 

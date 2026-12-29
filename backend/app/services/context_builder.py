@@ -908,10 +908,41 @@ def build_agent_messages(
     return messages
 
 
+_STDOUT_TRUNCATION_HINT = (
+    "stdout 已因上下文预算截断。请勿通过 stdout 输出全文或循环分段打印，"
+    "请直接将大体积结果写入 `./out/<文件名>`，系统会自动保存为当前空间云盘文档并在 saved_artifacts 返回 artifact_id。"
+)
+_READ_SPACE_APP_TRUNCATION_HINT = (
+    "返回内容已因上下文预算截断。请勿重复整份读取 app.html，"
+    "请改用 `read_space_app(search=\"关键词\")` 定位目标函数/位置，"
+    "再用 `read_space_app(offset=..., limit=...)` 分段读取所需片段。"
+)
+_GENERIC_TRUNCATION_HINT = (
+    "返回内容已因上下文预算截断。请勿以相同参数重复整份读取，"
+    "请改用关键词 search、offset/limit 分段读取或更精准的筛选参数获取所需片段。"
+)
+
+
+def _select_truncation_hint(
+    tool_name: str | None,
+    payload: Any,
+    *,
+    is_stdout: bool = False,
+) -> str:
+    if is_stdout:
+        return _STDOUT_TRUNCATION_HINT
+    if tool_name == "read_space_app":
+        return _READ_SPACE_APP_TRUNCATION_HINT
+    if tool_name is None and isinstance(payload, dict) and "html" in payload and "space_id" in payload:
+        return _READ_SPACE_APP_TRUNCATION_HINT
+    return _GENERIC_TRUNCATION_HINT
+
+
 def compact_tool_result_payload(
     result: Any,
     *,
     max_tokens: int = 1800,
+    tool_name: str | None = None,
 ) -> str:
     """Serialize a tool result to JSON within `max_tokens`, preserving key metadata and multimodal screenshots."""
     if not isinstance(result, dict):
@@ -919,7 +950,12 @@ def compact_tool_result_payload(
         if estimate_tokens(raw) <= max_tokens:
             return raw
         return json.dumps(
-            {"ok": True, "result_preview": _middle_truncate_text(raw, _tokens_to_chars(max_tokens - 30)), "_truncated": True},
+            {
+                "ok": True,
+                "result_preview": _middle_truncate_text(raw, _tokens_to_chars(max(120, max_tokens - 90))),
+                "_truncated": True,
+                "truncation_hint": _select_truncation_hint(tool_name, result),
+            },
             ensure_ascii=False,
         )
 
@@ -943,10 +979,10 @@ def compact_tool_result_payload(
         return json.dumps(sanitized_result, ensure_ascii=False)
 
     compacted = copy.deepcopy(sanitized_result)
-    max_chars = _tokens_to_chars(max(240, max_tokens - 60))
-    _stdout_out_hint = (
-        "stdout 已因上下文预算截断。请勿通过 stdout 输出全文或循环分段打印，"
-        "请直接将大体积结果写入 `./out/<文件名>`，系统会自动保存为当前空间云盘文档并在 saved_artifacts 返回 artifact_id。"
+    overhead = 110 if max_tokens >= 350 else 60
+    max_chars = _tokens_to_chars(max(200, max_tokens - overhead))
+    is_read_space_app = tool_name == "read_space_app" or (
+        tool_name is None and "html" in sanitized_result and "space_id" in sanitized_result
     )
 
     # Step 1: Middle-truncate known heavy text fields (including nested `data` / `result` dicts).
@@ -955,30 +991,49 @@ def compact_tool_result_payload(
             return
         d.pop("mounted_files", None)
         for k, v in list(d.items()):
-            if k in {"screenshot", "saved_artifacts"}:
+            if k in {"screenshot", "saved_artifacts", "truncation_hint"}:
                 continue
             if isinstance(v, str) and (k in _LARGE_TEXT_FIELDS or len(v) > char_limit):
                 if len(v) > char_limit:
                     d[k] = _middle_truncate_text(v, char_limit)
                     d["_truncated"] = True
+                    compacted["_truncated"] = True
                     if k == "stdout":
                         d["stdout_truncated"] = True
-                        d["truncation_hint"] = _stdout_out_hint
+                        d["truncation_hint"] = _STDOUT_TRUNCATION_HINT
+                        compacted["truncation_hint"] = _STDOUT_TRUNCATION_HINT
                         if "./out/" not in d[k]:
                             d[k] = d[k] + "\n...(stdout 已截断，大体积内容请写 ./out/<文件名> 自动落盘)"
+                    elif k == "html" and is_read_space_app:
+                        compacted["truncation_hint"] = _READ_SPACE_APP_TRUNCATION_HINT
+                        if "search" not in d[k]:
+                            d[k] = d[k] + "\n...(html 已截断，请勿重复整份读取，请改用 read_space_app 的 search 或 offset/limit 分段读取)"
             elif isinstance(v, list) and len(v) > 25:
                 orig_len = len(v)
                 d[k] = v[:20] + [{"_omitted_items": orig_len - 20}]
                 d["_truncated"] = True
+                compacted["_truncated"] = True
             elif isinstance(v, dict):
                 _shrink_dict(v, max(200, int(char_limit * 0.7)), depth + 1)
 
     _shrink_dict(compacted, max_chars)
+    if compacted.get("_truncated") and not compacted.get("truncation_hint"):
+        compacted["truncation_hint"] = _select_truncation_hint(
+            tool_name,
+            sanitized_result,
+            is_stdout=bool(compacted.get("stdout_truncated")),
+        )
     if _measure(compacted) <= max_tokens:
         return json.dumps(compacted, ensure_ascii=False)
 
     # Step 2: Tighter pass on all string values.
     _shrink_dict(compacted, max(180, int(max_chars * 0.45)))
+    if compacted.get("_truncated") and not compacted.get("truncation_hint"):
+        compacted["truncation_hint"] = _select_truncation_hint(
+            tool_name,
+            sanitized_result,
+            is_stdout=bool(compacted.get("stdout_truncated")),
+        )
     if _measure(compacted) <= max_tokens:
         return json.dumps(compacted, ensure_ascii=False)
 
@@ -995,6 +1050,14 @@ def compact_tool_result_payload(
         "id",
         "artifact_id",
         "space_id",
+        "mode",
+        "offset",
+        "end_offset",
+        "total_chars",
+        "total_lines",
+        "has_more",
+        "next_offset",
+        "total_matches",
         "reminder_id",
         "approval_id",
         "job_id",
@@ -1009,9 +1072,11 @@ def compact_tool_result_payload(
     stub: dict[str, Any] = {k: compacted[k] for k in keep_keys if k in compacted}
     if "stdout" in sanitized_result and not stub.get("truncation_hint"):
         stub["stdout_truncated"] = True
-        stub["truncation_hint"] = _stdout_out_hint
+        stub["truncation_hint"] = _STDOUT_TRUNCATION_HINT
+    elif not stub.get("truncation_hint"):
+        stub["truncation_hint"] = _select_truncation_hint(tool_name, sanitized_result)
     raw_preview = json.dumps(
-        {k: v for k, v in compacted.items() if k not in {"screenshot", "saved_artifacts"}},
+        {k: v for k, v in compacted.items() if k not in {"screenshot", "saved_artifacts", "truncation_hint"}},
         ensure_ascii=False,
     )
     stub["summary_excerpt"] = _middle_truncate_text(raw_preview, max(160, int(max_chars * 0.6)))
@@ -1194,12 +1259,22 @@ def prune_messages_for_budget(
     for i in sorted(protected_tool_indices):
         if i >= len(groups):
             continue
+        tc_name_by_id = {
+            str(tc.get("id") or ""): str(tc.get("name") or "")
+            for tc in (groups[i][0].get("tool_calls") or [])
+            if isinstance(tc, dict)
+        }
         for tm in groups[i][1:]:
             if tm.get("role") == "tool":
                 raw_c = str(tm.get("content") or "")
+                t_name = tc_name_by_id.get(str(tm.get("tool_call_id") or "")) or None
                 try:
                     parsed = json.loads(raw_c)
-                    tightened = compact_tool_result_payload(parsed, max_tokens=max(400, int(budget.tool_result_budget * 0.5)))
+                    tightened = compact_tool_result_payload(
+                        parsed,
+                        max_tokens=max(400, int(budget.tool_result_budget * 0.5)),
+                        tool_name=t_name,
+                    )
                 except (json.JSONDecodeError, TypeError):
                     tightened = _middle_truncate_text(raw_c, _tokens_to_chars(max(400, int(budget.tool_result_budget * 0.5))))
                 if tightened != raw_c:

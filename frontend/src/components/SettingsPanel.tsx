@@ -11,6 +11,7 @@ import {
   Wrench,
 } from "lucide-react";
 import type { AuthUser, SettingsResponse } from "../lib/types";
+import { NavSliderList } from "./NavSliderList";
 import { ModelsBudgetTab } from "./settings/ModelsBudgetTab";
 import { SearchNotifyTab } from "./settings/SearchNotifyTab";
 import { ConnectorsTab } from "./settings/ConnectorsTab";
@@ -132,36 +133,53 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
       </header>
 
       {/* Mobile horizontal category strip */}
-      <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-line px-4 py-2 md:hidden">
-        {groups.map((g) => (
-          <button
-            key={g.id}
-            type="button"
-            onClick={() => selectGroup(g.id)}
-            className={currentGroup === g.id ? "nav-pill-active shrink-0" : "nav-pill shrink-0"}
-          >
-            {g.label}
-          </button>
-        ))}
-      </div>
+      <nav
+        aria-label="设置分组"
+        className="flex shrink-0 items-center overflow-x-auto border-b border-line px-4 py-2 md:hidden"
+      >
+        <NavSliderList
+          orientation="horizontal"
+          activeKey={currentGroup}
+          thumbClassName="nav-slider-thumb-pill"
+          className="inline-flex shrink-0 items-center gap-1.5"
+        >
+          {groups.map((g) => (
+            <button
+              key={g.id}
+              type="button"
+              onClick={() => selectGroup(g.id)}
+              aria-current={currentGroup === g.id}
+              className="mobile-settings-tab nav-slider-item shrink-0"
+            >
+              {g.label}
+            </button>
+          ))}
+        </NavSliderList>
+      </nav>
 
       {/* Two-pane body */}
       <div className="flex min-h-0 flex-1">
         {/* Desktop secondary navigation */}
         <aside className="hidden w-[200px] shrink-0 overflow-y-auto border-r border-line p-2.5 md:block">
-          <nav className="space-y-0.5" aria-label="设置分组">
-            {groups.map((g) => (
-              <button
-                key={g.id}
-                type="button"
-                onClick={() => selectGroup(g.id)}
-                aria-current={currentGroup === g.id}
-                className="side-item"
-              >
-                <g.icon className="h-4 w-4 shrink-0" />
-                <span>{g.label}</span>
-              </button>
-            ))}
+          <nav aria-label="设置分组">
+            <NavSliderList
+              orientation="vertical"
+              activeKey={currentGroup}
+              className="space-y-0.5"
+            >
+              {groups.map((g) => (
+                <button
+                  key={g.id}
+                  type="button"
+                  onClick={() => selectGroup(g.id)}
+                  aria-current={currentGroup === g.id}
+                  className="side-item side-settings-item nav-slider-item"
+                >
+                  <g.icon className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{g.label}</span>
+                </button>
+              ))}
+            </NavSliderList>
           </nav>
         </aside>
 

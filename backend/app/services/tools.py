@@ -669,11 +669,20 @@ TOOL_SPECS: list[ToolSpec] = [
         name="read_space_app",
         category="空间",
         permission_level="L0",
-        description="【L0】读取指定空间当前的 Muse 风格交互式 HTML 微应用源码（app.html），用于增量升级前检查现有结构；若本轮尚未注入规范，首次调用会自动附带《空间微应用开发规范》精简版。",
+        description=(
+            "【L0】读取指定空间当前的 Muse 风格交互式 HTML 微应用源码（app.html）。"
+            "支持按关键词定位（search）与按字符偏移分段读取（offset/limit）："
+            "文件较大（>30000 字符）时不传参数默认仅返回结构索引（总字符数、行数及函数/常量/DOM id/标题锚点），不会整份返回；"
+            "修改大文件请务必先用 search 定位目标位置、再用 offset/limit 分段读取，调用 patch_space_app 时用读到的精确原文片段作为 target。"
+            "若本轮尚未注入规范，首次调用会自动附带《空间微应用开发规范》精简版。"
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "space_id": {"type": "string", "description": "可选：目标空间 ID；在专属空间内可留空"},
+                "search": {"type": "string", "description": "可选：关键词检索（不区分大小写），返回命中 offset、行号及前后各约 400 字符上下文"},
+                "offset": {"type": "integer", "description": "可选：分段读取起始字符偏移（从 0 开始）"},
+                "limit": {"type": "integer", "description": "可选：分段读取返回字符数上限（默认 6000，范围 200-30000）"},
             },
         },
     ),
@@ -1476,8 +1485,27 @@ async def _execute_tool_impl(
         target_space = (str(args.get("space_id") or "").strip() or ctx.current_space_id or "").strip()
         if not target_space or target_space == "main":
             return {"ok": False, "error": "请提供有效的 space_id，或在专属空间内调用 read_space_app"}
+        raw_search = args.get("search")
+        search_val = str(raw_search).strip() if raw_search is not None and str(raw_search).strip() else None
+        offset_val: int | None = None
+        if args.get("offset") is not None and str(args.get("offset")).strip() != "":
+            try:
+                offset_val = int(args.get("offset"))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"offset 必须是整数，收到: {args.get('offset')!r}"}
+        limit_val: int | None = None
+        if args.get("limit") is not None and str(args.get("limit")).strip() != "":
+            try:
+                limit_val = int(args.get("limit"))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"limit 必须是整数，收到: {args.get('limit')!r}"}
         try:
-            res = space_app_store.get_space_app(target_space)
+            res = space_app_store.read_space_app_for_tool(
+                target_space,
+                search=search_val,
+                offset=offset_val,
+                limit=limit_val,
+            )
             payload: dict[str, Any] = {"ok": True, **res}
             if not ctx.space_dev_spec_injected:
                 from app.prompts.space_dev_spec import get_space_dev_spec_compact

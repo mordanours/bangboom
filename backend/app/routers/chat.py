@@ -16,6 +16,7 @@ from app.services.agent_runner import (
     subscribe_task_sse,
 )
 from app.services.llm_router import (
+    AccountExpiredError,
     ProviderNotConfiguredError,
     QuotaExceededError,
     check_user_quota,
@@ -195,6 +196,11 @@ async def send_chat_message(
     if resolved_provider and resolved_provider.get("is_shared"):
         try:
             check_user_quota(user_id=uid)
+        except AccountExpiredError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=str(exc),
+            ) from exc
         except QuotaExceededError as exc:
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,

@@ -431,8 +431,28 @@ export function ModelsBudgetTab({
                 <span className="num text-ink">{quota.total_calls}</span> 次 /{" "}
                 <span className="num text-ink">{formatTokens(quota.total_tokens)}</span> Token
               </span>
-              {quota.unlimited && <span className="hint">仅统计用量，不拦截调用</span>}
+              <div className="flex flex-wrap items-center gap-2">
+                {quota.access_expires_at && !quota.access_expired && (
+                  <span className="num text-[12px] text-subtle">
+                    有效期至 {quota.access_expires_at.slice(0, 10)}
+                    {quota.access_remaining_days === 0
+                      ? "（今日到期）"
+                      : typeof quota.access_remaining_days === "number"
+                      ? `（剩余 ${quota.access_remaining_days} 天）`
+                      : ""}
+                  </span>
+                )}
+                {quota.unlimited && <span className="hint">仅统计用量，不拦截调用</span>}
+              </div>
             </div>
+
+            {quota.access_expired && (
+              <InlineAlert>
+                账号已到期
+                {quota.access_expires_at ? `（${quota.access_expires_at.slice(0, 10)}）` : ""}
+                ，共享额度已暂停使用，请联系管理员续期；也可在下方添加自有密钥（不受共享额度期限限制）。
+              </InlineAlert>
+            )}
 
             {quota.exceeded && (
               <InlineAlert>

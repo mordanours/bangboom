@@ -45,11 +45,18 @@ _INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 def _public_user(row: dict) -> dict:
+    expiry = config.evaluate_access_expiry(
+        row.get("access_expires_at"),
+        role=row["role"],
+    )
     return {
         "id": row["id"],
         "username": row["username"],
         "display_name": row.get("display_name") or row["username"],
         "role": row["role"],
+        "access_expires_at": expiry["access_expires_at"],
+        "access_expired": expiry["access_expired"],
+        "access_remaining_days": expiry["access_remaining_days"],
     }
 
 
@@ -80,6 +87,7 @@ def _serialize_managed_user(row: sqlite3.Row) -> dict:
     used_cny = round(float(row["used_cny"] or 0.0), 6)
     remaining_cny = None if unlimited else max(0.0, round(quota_cny - used_cny, 6))
     exceeded = (not unlimited) and (used_cny >= quota_cny)
+    expiry = config.evaluate_access_expiry(row["access_expires_at"], role=role)
     return {
         "id": row["id"],
         "username": row["username"],
@@ -95,6 +103,9 @@ def _serialize_managed_user(row: sqlite3.Row) -> dict:
         "unlimited": unlimited,
         "exceeded": exceeded,
         "quota_reset_at": row["quota_reset_at"],
+        "access_expires_at": expiry["access_expires_at"],
+        "access_expired": expiry["access_expired"],
+        "access_remaining_days": expiry["access_remaining_days"],
         "total_calls": int(row["total_calls"] or 0),
         "total_tokens": int(row["total_tokens"] or 0),
         "today_cost_cny": round(float(row["today_cost_cny"] or 0.0), 6),
@@ -113,7 +124,7 @@ def _query_managed_users(
     return conn.execute(
         f"""
         SELECT u.id, u.username, u.display_name, u.role, u.enabled,
-               u.quota_cny, u.used_cny, u.quota_reset_at,
+               u.quota_cny, u.used_cny, u.quota_reset_at, u.access_expires_at,
                u.created_at, u.last_login_at,
                COALESCE(t.today_tokens, 0) AS today_tokens,
                COALESCE(ul.total_calls, 0) AS total_calls,
@@ -352,12 +363,19 @@ async def register(body: RegisterRequest, request: Request) -> dict:
             "username": username,
             "display_name": display_name,
             "role": "user",
+            "access_expires_at": None,
+            "access_expired": False,
+            "access_remaining_days": None,
         },
     }
 
 
 @router.get("/me")
 async def me(user: dict = Depends(require_auth)) -> dict:
+    expiry = config.evaluate_access_expiry(
+        user.get("access_expires_at"),
+        role=user["role"],
+    )
     return {
         "id": user["user_id"],
         "user_id": user["user_id"],
@@ -367,6 +385,9 @@ async def me(user: dict = Depends(require_auth)) -> dict:
         "using_default_password": (
             is_using_default_password() if user["role"] == "admin" else False
         ),
+        "access_expires_at": expiry["access_expires_at"],
+        "access_expired": expiry["access_expired"],
+        "access_remaining_days": expiry["access_remaining_days"],
     }
 
 
@@ -508,9 +529,14 @@ async def update_user(
 
     today = config.now_cst().strftime("%Y-%m-%d")
     now_iso = config.now_cst_iso()
+    fields = getattr(body, "model_fields_set", getattr(body, "__fields_set__", set()))
     with get_conn() as conn:
         existing = conn.execute(
-            "SELECT id, role, enabled, quota_cny, used_cny, quota_reset_at FROM users WHERE id = ?",
+            """
+            SELECT id, role, enabled, quota_cny, used_cny, quota_reset_at, access_expires_at
+            FROM users
+            WHERE id = ?
+            """,
             (uid,),
         ).fetchone()
         if existing is None:
@@ -533,13 +559,41 @@ async def update_user(
         next_used = 0.0 if body.reset_usage else float(existing["used_cny"] or 0.0)
         next_reset_at = now_iso if body.reset_usage else existing["quota_reset_at"]
 
+        next_access_expires_at = existing["access_expires_at"]
+        if existing["role"] == "admin" or uid == config.DEFAULT_ADMIN_USER_ID:
+            if "access_expires_at" in fields:
+                raw_exp = body.access_expires_at
+                if raw_exp is not None and str(raw_exp).strip():
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="管理员账号不允许设置到期日",
+                    )
+            next_access_expires_at = None
+        elif "access_expires_at" in fields:
+            try:
+                next_access_expires_at = config.normalize_access_expires_at(body.access_expires_at)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="到期日期格式无效，请使用 YYYY-MM-DD 格式",
+                ) from exc
+
         conn.execute(
             """
             UPDATE users
-            SET enabled = ?, quota_cny = ?, used_cny = ?, quota_reset_at = ?, updated_at = ?
+            SET enabled = ?, quota_cny = ?, used_cny = ?, quota_reset_at = ?,
+                access_expires_at = ?, updated_at = ?
             WHERE id = ?
             """,
-            (next_enabled, next_quota, next_used, next_reset_at, now_iso, uid),
+            (
+                next_enabled,
+                next_quota,
+                next_used,
+                next_reset_at,
+                next_access_expires_at,
+                now_iso,
+                uid,
+            ),
         )
         rows = _query_managed_users(conn, today, target_user_id=uid)
     if body.enabled is False:

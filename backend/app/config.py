@@ -4,7 +4,7 @@ import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -157,6 +157,12 @@ def now_cst_human() -> str:
     return f"{dt.strftime('%Y-%m-%d %H:%M:%S')} ({WEEKDAY_ZH[dt.weekday()]}, Asia/Shanghai / UTC+8)"
 
 
+_ACCESS_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ACCESS_ISO_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$"
+)
+
+
 def parse_cst_iso(value: str) -> datetime:
     raw = value.strip()
     if raw.endswith("Z"):
@@ -165,6 +171,76 @@ def parse_cst_iso(value: str) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=CST)
     return dt.astimezone(CST)
+
+
+def normalize_access_expires_at(value: str | None) -> str | None:
+    """Normalize a YYYY-MM-DD or ISO datetime string to Beijing end-of-day CST ISO.
+
+    Empty/whitespace or None clears expiration (returns None = permanent).
+    Beijing calendar date semantics: valid through the expiry date, expires next day 00:00 CST.
+    """
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if _ACCESS_DATE_ONLY_RE.fullmatch(cleaned):
+        d = date.fromisoformat(cleaned)
+    elif _ACCESS_ISO_RE.fullmatch(cleaned):
+        d = parse_cst_iso(cleaned).astimezone(CST).date()
+    else:
+        raise ValueError(f"Invalid access_expires_at format: {value!r}")
+    return datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=CST).isoformat(timespec="seconds")
+
+
+def evaluate_access_expiry(
+    access_expires_at: str | None,
+    *,
+    role: str = "user",
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Compute access expiry status using Beijing Time calendar-day semantics.
+
+    - Admins never expire (`access_expires_at=None`, `access_expired=False`, `access_remaining_days=None`).
+    - NULL/empty means permanent (`access_expired=False`, `access_remaining_days=None`).
+    - On the expiry date itself: still usable (`access_expired=False`, `access_remaining_days=0`).
+    - From next day 00:00 Beijing Time onward: expired (`access_expired=True`, `access_remaining_days=0`).
+    """
+    if role == "admin" or not access_expires_at:
+        return {
+            "access_expires_at": None,
+            "access_expired": False,
+            "access_remaining_days": None,
+        }
+    raw = str(access_expires_at).strip()
+    if not raw:
+        return {
+            "access_expires_at": None,
+            "access_expired": False,
+            "access_remaining_days": None,
+        }
+    try:
+        exp_date = parse_cst_iso(raw).astimezone(CST).date()
+    except ValueError:
+        return {
+            "access_expires_at": raw,
+            "access_expired": True,
+            "access_remaining_days": 0,
+        }
+    if now is None:
+        now_dt = now_cst()
+    elif now.tzinfo is None:
+        now_dt = now.replace(tzinfo=CST)
+    else:
+        now_dt = now.astimezone(CST)
+    today_cst = now_dt.date()
+    diff_days = (exp_date - today_cst).days
+    expired = diff_days < 0
+    return {
+        "access_expires_at": raw,
+        "access_expired": expired,
+        "access_remaining_days": 0 if expired else diff_days,
+    }
 
 
 def validate_user_id(user_id: str) -> str:

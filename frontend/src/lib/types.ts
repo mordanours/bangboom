@@ -12,6 +12,9 @@ export interface AuthUser {
   display_name: string;
   role: AuthRole;
   using_default_password?: boolean;
+  access_expires_at?: string | null;
+  access_expired?: boolean;
+  access_remaining_days?: number | null;
 }
 
 export interface AuthStatusResponse {
@@ -52,6 +55,9 @@ export interface ManagedUserItem {
   unlimited: boolean;
   exceeded: boolean;
   quota_reset_at: string | null;
+  access_expires_at: string | null;
+  access_expired: boolean;
+  access_remaining_days: number | null;
   total_calls: number;
   total_tokens: number;
   today_cost_cny: number;
@@ -66,6 +72,9 @@ export interface UserQuotaStatus {
   unlimited: boolean;
   exceeded: boolean;
   quota_reset_at: string | null;
+  access_expires_at?: string | null;
+  access_expired?: boolean;
+  access_remaining_days?: number | null;
   total_calls: number;
   total_tokens: number;
   lifetime_cost_cny: number;

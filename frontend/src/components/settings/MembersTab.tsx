@@ -6,6 +6,30 @@ import type { InviteCodeItem, ManagedUserItem, UsageLogItem } from "../../lib/ty
 import { ConfirmButton, InlineAlert, SavedBadge, useSavedFlash } from "./shared";
 
 const QUOTA_PRESETS = [3, 5, 10, 20];
+const EXPIRY_SHORTCUT_DAYS = [7, 30];
+
+function getBeijingTodayStr(): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+    const y = parts.find((p) => p.type === "year")?.value;
+    const m = parts.find((p) => p.type === "month")?.value;
+    const d = parts.find((p) => p.type === "day")?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {
+    // fallback below
+  }
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function addDaysToYmd(ymd: string, days: number): string {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
 
 export function MembersTab({ selfUserId }: { selfUserId: string }) {
   const [invites, setInvites] = useState<InviteCodeItem[]>([]);
@@ -13,7 +37,7 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [createdBadge, flashCreated] = useSavedFlash();
-  const [quotaSaved, flashQuotaSaved] = useSavedFlash();
+  const [memberSaved, flashMemberSaved] = useSavedFlash();
 
   const [showCreate, setShowCreate] = useState(false);
   const [label, setLabel] = useState("");
@@ -24,10 +48,13 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
   const [busyInviteId, setBusyInviteId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
 
-  // Quota editor & usage log state
+  // Quota & expiry editor & usage log state
   const [editingQuotaUserId, setEditingQuotaUserId] = useState<string | null>(null);
   const [quotaDraftValue, setQuotaDraftValue] = useState("3.00");
   const [quotaDraftUnlimited, setQuotaDraftUnlimited] = useState(false);
+  const [editingExpiryUserId, setEditingExpiryUserId] = useState<string | null>(null);
+  const [expiryDraftDate, setExpiryDraftDate] = useState("");
+  const [expiryDraftPermanent, setExpiryDraftPermanent] = useState(true);
   const [expandedUsageUserId, setExpandedUsageUserId] = useState<string | null>(null);
   const [usageLogsByUser, setUsageLogsByUser] = useState<Record<string, UsageLogItem[]>>({});
   const [loadingUsageUserId, setLoadingUsageUserId] = useState<string | null>(null);
@@ -113,6 +140,7 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
   };
 
   const openQuotaEditor = (user: ManagedUserItem) => {
+    setEditingExpiryUserId(null);
     if (editingQuotaUserId === user.id) {
       setEditingQuotaUserId(null);
       return;
@@ -120,6 +148,27 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
     setEditingQuotaUserId(user.id);
     setQuotaDraftUnlimited(user.unlimited);
     setQuotaDraftValue(user.quota_cny !== null ? user.quota_cny.toFixed(2) : "3.00");
+  };
+
+  const openExpiryEditor = (user: ManagedUserItem) => {
+    setEditingQuotaUserId(null);
+    if (editingExpiryUserId === user.id) {
+      setEditingExpiryUserId(null);
+      return;
+    }
+    setEditingExpiryUserId(user.id);
+    setExpiryDraftPermanent(!user.access_expires_at);
+    setExpiryDraftDate(user.access_expires_at ? user.access_expires_at.slice(0, 10) : "");
+  };
+
+  const handleQuickExtendExpiry = (days: number) => {
+    const today = getBeijingTodayStr();
+    const base =
+      !expiryDraftPermanent && expiryDraftDate && expiryDraftDate >= today
+        ? expiryDraftDate
+        : today;
+    setExpiryDraftPermanent(false);
+    setExpiryDraftDate(addDaysToYmd(base, days));
   };
 
   const handleSaveUserQuota = async (user: ManagedUserItem) => {
@@ -138,9 +187,30 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
       }
       setEditingQuotaUserId(null);
       await loadData();
-      flashQuotaSaved();
+      flashMemberSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : "调整额度失败");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleSaveUserExpiry = async (user: ManagedUserItem) => {
+    if (!expiryDraftPermanent && !expiryDraftDate.trim()) {
+      setError("请选择到期日期，或勾选「长期有效」");
+      return;
+    }
+    setBusyUserId(user.id);
+    setError(null);
+    try {
+      await api.updateUser(user.id, {
+        access_expires_at: expiryDraftPermanent ? null : expiryDraftDate.trim(),
+      });
+      setEditingExpiryUserId(null);
+      await loadData();
+      flashMemberSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "更新有效期失败");
     } finally {
       setBusyUserId(null);
     }
@@ -152,7 +222,7 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
     try {
       await api.resetUserUsage(user.id);
       await loadData();
-      flashQuotaSaved();
+      flashMemberSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : "重置已用额度失败");
     } finally {
@@ -346,7 +416,7 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
             成员与额度
             {users.length > 0 && <span className="count">{users.length}</span>}
           </span>
-          <SavedBadge visible={quotaSaved} label="已更新" />
+          <SavedBadge visible={memberSaved} label="已更新" />
         </div>
 
         <div className="overflow-x-auto">
@@ -357,6 +427,7 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
                 <th className="py-2 pr-3 font-medium">密钥</th>
                 <th className="py-2 pr-3 text-right font-medium">用量</th>
                 <th className="py-2 pr-3 text-right font-medium">额度</th>
+                <th className="py-2 pr-3 font-medium">有效期</th>
                 <th className="py-2 text-right font-medium">操作</th>
               </tr>
             </thead>
@@ -365,8 +436,10 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
                 const isProtected = u.id === "usr_admin" || u.id === selfUserId;
                 const busy = busyUserId === u.id;
                 const isEditingQuota = editingQuotaUserId === u.id;
+                const isEditingExpiry = editingExpiryUserId === u.id;
                 const isExpandedLogs = expandedUsageUserId === u.id;
                 const userLogs = usageLogsByUser[u.id] || [];
+                const expiryDateStr = u.access_expires_at ? u.access_expires_at.slice(0, 10) : "";
 
                 return (
                   <Fragment key={u.id}>
@@ -421,6 +494,38 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
                         )}
                       </td>
 
+                      <td className="py-2.5 pr-3 text-[12px] whitespace-nowrap">
+                        {u.role === "admin" || !u.access_expires_at ? (
+                          <span className="text-muted">长期有效</span>
+                        ) : u.access_expired ? (
+                          <div>
+                            <span className="inline-flex items-center gap-1.5 font-medium text-danger">
+                              <span className="dot is-danger" />
+                              已到期
+                            </span>
+                            {expiryDateStr && (
+                              <div className="num text-[11px] text-subtle">{expiryDateStr}</div>
+                            )}
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="num text-ink">到期 {expiryDateStr}</div>
+                            <div className="text-[11px] text-subtle">
+                              {u.access_remaining_days === 0 ? (
+                                <span className="text-warn">今日到期</span>
+                              ) : u.access_remaining_days !== null &&
+                                u.access_remaining_days <= 3 ? (
+                                <span className="text-warn">
+                                  剩余 {u.access_remaining_days} 天
+                                </span>
+                              ) : u.access_remaining_days !== null ? (
+                                `剩余 ${u.access_remaining_days} 天`
+                              ) : null}
+                            </div>
+                          </div>
+                        )}
+                      </td>
+
                       <td className="py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
                           {u.role !== "admin" && (
@@ -432,6 +537,14 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
                                 className="btn-ghost !h-[26px] !px-2 !text-[12px]"
                               >
                                 调额
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => openExpiryEditor(u)}
+                                className="btn-ghost !h-[26px] !px-2 !text-[12px]"
+                              >
+                                期限
                               </button>
                               <ConfirmButton
                                 label="重置"
@@ -479,7 +592,7 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
 
                     {isEditingQuota && (
                       <tr className="bg-oat">
-                        <td colSpan={5} className="px-3 py-2.5">
+                        <td colSpan={6} className="px-3 py-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-[12.5px] text-muted">
@@ -541,9 +654,78 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
                       </tr>
                     )}
 
+                    {isEditingExpiry && (
+                      <tr className="bg-oat">
+                        <td colSpan={6} className="px-3 py-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[12.5px] text-muted">
+                                {u.username} 有效期：
+                              </span>
+                              <input
+                                type="date"
+                                aria-label={`${u.username} 到期日期`}
+                                disabled={expiryDraftPermanent}
+                                value={expiryDraftDate}
+                                onChange={(e) => {
+                                  setExpiryDraftPermanent(false);
+                                  setExpiryDraftDate(e.target.value);
+                                }}
+                                className="field num !min-h-[30px] !w-[146px] !bg-canvas !px-2 text-[12.5px] disabled:opacity-45"
+                              />
+                              {EXPIRY_SHORTCUT_DAYS.map((days) => (
+                                <button
+                                  key={days}
+                                  type="button"
+                                  onClick={() => handleQuickExtendExpiry(days)}
+                                  className="nav-pill !h-[24px] !px-2 !text-[11.5px]"
+                                  title={`续期 ${days} 天`}
+                                >
+                                  +{days} 天
+                                </button>
+                              ))}
+                              <label className="ml-1 inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-ink">
+                                <input
+                                  type="checkbox"
+                                  checked={expiryDraftPermanent}
+                                  onChange={(e) => setExpiryDraftPermanent(e.target.checked)}
+                                  className="accent-ink"
+                                />
+                                <span>长期有效</span>
+                              </label>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingExpiryUserId(null)}
+                                className="btn-ghost !h-[28px]"
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSaveUserExpiry(u)}
+                                className="btn-primary !h-[28px] !rounded-[8px] !px-3 !text-[12.5px]"
+                              >
+                                {busy ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  "保存"
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="hint mt-1.5">
+                            按北京时间计算，到期日当天仍可用，次日 00:00 起暂停共享额度。
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+
                     {isExpandedLogs && (
                       <tr className="bg-oat">
-                        <td colSpan={5} className="px-3 py-2.5">
+                        <td colSpan={6} className="px-3 py-2.5">
                           {loadingUsageUserId === u.id ? (
                             <div className="space-y-1.5 py-1">
                               <div className="skeleton h-4 w-full" />
@@ -595,7 +777,7 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
               })}
               {users.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="py-4 text-[13px] text-subtle">
+                  <td colSpan={6} className="py-4 text-[13px] text-subtle">
                     {loading ? "载入中..." : "暂无成员"}
                   </td>
                 </tr>

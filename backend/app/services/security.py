@@ -155,7 +155,7 @@ def get_user_by_id(user_id: str) -> dict | None:
         row = conn.execute(
             """
             SELECT id, username, display_name, password_hash, role, enabled,
-                   created_at, updated_at, last_login_at
+                   access_expires_at, created_at, updated_at, last_login_at
             FROM users
             WHERE id = ?
             """,
@@ -172,7 +172,7 @@ def get_user_by_username(username: str) -> dict | None:
         row = conn.execute(
             """
             SELECT id, username, display_name, password_hash, role, enabled,
-                   created_at, updated_at, last_login_at
+                   access_expires_at, created_at, updated_at, last_login_at
             FROM users
             WHERE LOWER(username) = LOWER(?)
             """,
@@ -249,6 +249,7 @@ def get_user_from_token(token: str) -> dict:
         "username": row["username"],
         "display_name": row["display_name"],
         "role": row["role"],
+        "access_expires_at": row["access_expires_at"],
         "sub": row["id"],
     }
 

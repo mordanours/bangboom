@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup, Tag, UnicodeDammit
 from app import config
 from app.db.database import get_conn, get_setting
 from app.services.llm_router import (
+    AccountExpiredError,
     QuotaExceededError,
     check_user_quota,
     record_shared_search_usage,
@@ -1069,6 +1070,21 @@ async def _web_search_scoped(
         if routed_from == "shared":
             try:
                 check_user_quota(user_id=uid)
+            except AccountExpiredError as exc:
+                msg = str(exc)
+                logger.info("web_search blocked by account expiry user_id=%s routed_from=shared", uid)
+                return {
+                    "ok": False,
+                    "configured": True,
+                    "provider": "deepseek",
+                    "routed_from": "shared",
+                    "quota_exceeded": True,
+                    "account_expired": True,
+                    "results": [],
+                    "error": msg,
+                    "message": msg,
+                    "fallback_hint": _SEARCH_FALLBACK_HINT,
+                }
             except QuotaExceededError as exc:
                 msg = f"共享搜索额度不足：{exc}"
                 logger.info("web_search blocked by quota user_id=%s routed_from=shared", uid)

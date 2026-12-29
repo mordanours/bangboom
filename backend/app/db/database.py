@@ -318,6 +318,8 @@ def _migrate_multi_tenant(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN used_cny REAL NOT NULL DEFAULT 0.0")
     if "quota_reset_at" not in user_cols:
         conn.execute("ALTER TABLE users ADD COLUMN quota_reset_at TEXT")
+    if "access_expires_at" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN access_expires_at TEXT")
 
     task_cols = _table_columns(conn, "tasks")
     if "parent_task_id" not in task_cols:
@@ -399,6 +401,10 @@ def _seed_admin_user(conn: sqlite3.Connection, now: str) -> None:
             )
         conn.execute(
             "UPDATE users SET quota_cny = NULL WHERE id = ? AND quota_cny IS NOT NULL",
+            (config.DEFAULT_ADMIN_USER_ID,),
+        )
+        conn.execute(
+            "UPDATE users SET access_expires_at = NULL WHERE id = ? AND access_expires_at IS NOT NULL",
             (config.DEFAULT_ADMIN_USER_ID,),
         )
 

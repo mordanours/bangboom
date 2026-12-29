@@ -2,18 +2,19 @@ PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS users (
-    id             TEXT PRIMARY KEY,
-    username       TEXT NOT NULL UNIQUE,
-    display_name   TEXT NOT NULL DEFAULT '',
-    password_hash  TEXT NOT NULL DEFAULT '',
-    role           TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
-    enabled        INTEGER NOT NULL DEFAULT 1,
-    quota_cny      REAL DEFAULT 3.0,
-    used_cny       REAL NOT NULL DEFAULT 0.0,
-    quota_reset_at TEXT,
-    created_at     TEXT NOT NULL,
-    updated_at     TEXT NOT NULL,
-    last_login_at  TEXT
+    id                TEXT PRIMARY KEY,
+    username          TEXT NOT NULL UNIQUE,
+    display_name      TEXT NOT NULL DEFAULT '',
+    password_hash     TEXT NOT NULL DEFAULT '',
+    role              TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    quota_cny         REAL DEFAULT 3.0,
+    used_cny          REAL NOT NULL DEFAULT 0.0,
+    quota_reset_at    TEXT,
+    access_expires_at TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    last_login_at     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS invite_codes (
