@@ -80,6 +80,7 @@ _TENANT_TABLES = (
     "connectors",
     "oauth_states",
     "feishu_event_dedup",
+    "tool_call_logs",
 )
 
 _REBUILD_DDL: dict[str, tuple[str, list[str]]] = {
@@ -209,6 +210,9 @@ _MULTI_TENANT_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_oauth_states_user_connector ON oauth_states(user_id, connector_id, used)",
     "CREATE INDEX IF NOT EXISTS idx_feishu_event_dedup_time ON feishu_event_dedup(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_feishu_event_dedup_user_time ON feishu_event_dedup(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_tool_call_logs_time ON tool_call_logs(called_at)",
+    "CREATE INDEX IF NOT EXISTS idx_tool_call_logs_user_time ON tool_call_logs(user_id, called_at)",
+    "CREATE INDEX IF NOT EXISTS idx_tool_call_logs_missing_time ON tool_call_logs(is_missing, called_at)",
 )
 
 

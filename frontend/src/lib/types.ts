@@ -633,3 +633,65 @@ export interface FeishuBotConfigUpdatePayload {
   allowed_open_ids?: string[] | string;
   connector_id?: string | null;
 }
+
+export type ToolPermissionLevel = "L0" | "L1" | "L2";
+
+export interface ToolParameterItem {
+  name: string;
+  type: string;
+  required: boolean;
+  description: string;
+  default: unknown;
+  enum: string[] | null;
+}
+
+export interface ToolRegistryItem {
+  name: string;
+  description: string;
+  summary: string;
+  raw_description: string;
+  category: string;
+  permission_level: ToolPermissionLevel;
+  permission_note: string;
+  params_summary: string;
+  parameters: ToolParameterItem[];
+  call_count_7d: number;
+  success_count_7d: number;
+  failed_count_7d: number;
+}
+
+export interface ToolTopStatItem {
+  tool_name: string;
+  category: string;
+  permission_level: ToolPermissionLevel;
+  total_calls: number;
+  success_calls: number;
+  failed_calls: number;
+  success_rate: number;
+  last_called_at: string;
+}
+
+export interface ToolMissingStatItem {
+  tool_name: string;
+  count: number;
+  last_called_at: string;
+}
+
+export interface ToolCallStats {
+  window_days: number;
+  scope: "all" | "self";
+  total_calls: number;
+  success_calls: number;
+  failed_calls: number;
+  missing_calls: number;
+  top_tools: ToolTopStatItem[];
+  missing_tools: ToolMissingStatItem[];
+}
+
+export interface ToolsOverviewResponse {
+  total: number;
+  registered_total: number;
+  categories: string[];
+  tools: ToolRegistryItem[];
+  stats: ToolCallStats;
+}

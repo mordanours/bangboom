@@ -73,6 +73,9 @@ class ToolSpec:
     name: str
     description: str
     parameters: dict[str, Any]
+    category: str = ""
+    permission_level: str = ""
+    permission_note: str = ""
 
 
 @dataclass

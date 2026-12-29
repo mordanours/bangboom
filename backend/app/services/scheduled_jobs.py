@@ -15,7 +15,14 @@ from app.db.database import get_conn, new_id
 from app.services.llm_router import BudgetExceededError, check_daily_budget, stream_turn
 from app.services.memory_engine import index_message_row, scrub_memory_text
 from app.services.notifier import dispatch_notification
-from app.services.tools import TOOL_SPECS, ToolExecContext, execute_tool, scrub_sensitive_data
+from app.services.tools import (
+    KNOWN_TOOL_NAMES,
+    TOOL_SPECS,
+    ToolExecContext,
+    execute_tool,
+    scrub_sensitive_data,
+)
+from app.services.tool_registry import record_tool_call
 
 logger = logging.getLogger("mini-muse.jobs")
 
@@ -608,9 +615,24 @@ async def run_scheduled_job(
                     )
                     for tc in resp.tool_calls:
                         if tc.name not in JOB_ALLOWED_TOOL_NAMES:
+                            is_missing_tool = tc.name not in KNOWN_TOOL_NAMES
+                            err_msg = (
+                                f"未知工具: {tc.name}"
+                                if is_missing_tool
+                                else f"后台定时任务未授权调用工具 `{tc.name}`"
+                            )
+                            record_tool_call(
+                                tool_name=tc.name,
+                                success=False,
+                                is_missing=is_missing_tool,
+                                user_id=job_owner_uid,
+                                error_text=err_msg,
+                                task_id=task_id,
+                                space_id=space_id,
+                            )
                             tool_res: dict[str, Any] = {
                                 "ok": False,
-                                "error": f"后台定时任务未授权调用工具 `{tc.name}`",
+                                "error": err_msg,
                             }
                         else:
                             tool_res = await execute_tool(tc.name, tc.arguments, ctx)

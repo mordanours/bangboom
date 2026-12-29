@@ -344,3 +344,19 @@ CREATE TABLE IF NOT EXISTS feishu_event_dedup (
 );
 
 CREATE INDEX IF NOT EXISTS idx_feishu_event_dedup_time ON feishu_event_dedup(created_at);
+
+CREATE TABLE IF NOT EXISTS tool_call_logs (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL DEFAULT 'usr_admin',
+    tool_name   TEXT NOT NULL,
+    success     INTEGER NOT NULL DEFAULT 1,
+    is_missing  INTEGER NOT NULL DEFAULT 0,
+    error_text  TEXT NOT NULL DEFAULT '',
+    task_id     TEXT,
+    space_id    TEXT,
+    called_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_call_logs_time ON tool_call_logs(called_at);
+CREATE INDEX IF NOT EXISTS idx_tool_call_logs_user_time ON tool_call_logs(user_id, called_at);
+CREATE INDEX IF NOT EXISTS idx_tool_call_logs_missing_time ON tool_call_logs(is_missing, called_at);

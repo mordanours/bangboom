@@ -32,6 +32,7 @@ import type {
   SpaceAppResponse,
   SpaceAppSaveResponse,
   SpaceItem,
+  ToolsOverviewResponse,
   UserUsageLogsResponse,
   VaultCredentialItem,
 } from "./types";
@@ -669,6 +670,16 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+
+  getTools: (params?: { days?: number; category?: string; permission_level?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.days) qs.set("days", String(params.days));
+    if (params?.category) qs.set("category", params.category);
+    if (params?.permission_level) qs.set("permission_level", params.permission_level);
+    if (params?.q) qs.set("q", params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<ToolsOverviewResponse>(`/api/tools${suffix}`);
+  },
 };
 
 export async function subscribeTaskStream(

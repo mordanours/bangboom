@@ -8,11 +8,13 @@ import {
   LogOut,
   Shield,
   Users,
+  Wrench,
 } from "lucide-react";
 import type { AuthUser, SettingsResponse } from "../lib/types";
 import { ModelsBudgetTab } from "./settings/ModelsBudgetTab";
 import { SearchNotifyTab } from "./settings/SearchNotifyTab";
 import { ConnectorsTab } from "./settings/ConnectorsTab";
+import { ToolsTab } from "./settings/ToolsTab";
 import { MemoryDocsTab } from "./settings/MemoryDocsTab";
 import { SecurityTab } from "./settings/SecurityTab";
 import { DataSftTab } from "./settings/DataSftTab";
@@ -29,6 +31,7 @@ type SettingsGroup =
   | "models"
   | "network"
   | "connectors"
+  | "tools"
   | "memory"
   | "security"
   | "data"
@@ -45,6 +48,7 @@ const ALL_GROUPS: {
   { id: "models", label: "模型与预算", icon: Cpu },
   { id: "network", label: "联网与通知", icon: Globe },
   { id: "connectors", label: "连接器", icon: Link2 },
+  { id: "tools", label: "工具", icon: Wrench },
   { id: "memory", label: "记忆", icon: BookOpen },
   { id: "security", label: "安全", icon: Shield },
   { id: "data", label: "数据", icon: Database },
@@ -171,6 +175,7 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
               <SearchNotifyTab settings={settings} isAdmin={isAdmin} onRefresh={onRefresh} />
             )}
             {currentGroup === "connectors" && <ConnectorsTab />}
+            {currentGroup === "tools" && <ToolsTab isAdmin={isAdmin} />}
             {currentGroup === "memory" && (
               <MemoryDocsTab settings={settings} onRefresh={onRefresh} />
             )}

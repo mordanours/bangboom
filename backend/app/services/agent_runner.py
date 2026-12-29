@@ -42,6 +42,7 @@ from app.services.tools import (
     resolve_task_chain_id,
     scrub_sensitive_data,
 )
+from app.services.tool_registry import record_tool_call
 from app.services.web_research import web_fetch
 
 logger = logging.getLogger("mini-muse.agent")
@@ -1244,6 +1245,15 @@ async def _run_agent_task_scoped(
                         if trip_code:
                             sandbox_circuit_broken = True
                             sandbox_circuit_reason = trip_msg
+                            record_tool_call(
+                                tool_name=tc.name,
+                                success=False,
+                                is_missing=False,
+                                user_id=effective_uid,
+                                error_text=trip_msg,
+                                task_id=task_id,
+                                space_id=space_id,
+                            )
                             cb_step = {
                                 "step": len(steps_log) + 1,
                                 "tool": tc.name,

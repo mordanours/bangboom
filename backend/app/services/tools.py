@@ -27,6 +27,7 @@ from app.services.llm_router import ToolSpec
 from app.services.notifier import dispatch_notification
 from app.services.promoter import promote_from_main_thread
 from app.services.security import encrypt_secret
+from app.services.tool_registry import record_tool_call
 from app.services.web_research import SSRFBlockedError, web_fetch, web_search
 
 
@@ -445,6 +446,8 @@ class ToolExecContext:
 TOOL_SPECS: list[ToolSpec] = [
     ToolSpec(
         name="web_search",
+        category="搜索",
+        permission_level="L0",
         description="【L0】联网检索公开资料（国内直连 Bocha / Tavily / SearXNG）。用于查最新文献、资讯、技术资料。",
         parameters={
             "type": "object",
@@ -457,6 +460,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="web_fetch",
+        category="搜索",
+        permission_level="L0",
         description="【L0 永久免费免Key】抓取并提取指定公开网页的正文文本（已内置防 SSRF 安全拦截）。当用户粘贴链接、发现来源链接，或 web_search 未配置/失败时优先调用；支持 max_chars / offset 分段续读与链接提取。",
         parameters={
             "type": "object",
@@ -471,6 +476,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="read_artifact",
+        category="文件",
+        permission_level="L0",
         description="【L0】读取云盘中已有文档（artifact_id）的内容，用于基于既有资料继续分析。",
         parameters={
             "type": "object",
@@ -482,6 +489,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="save_artifact",
+        category="文件",
+        permission_level="L1",
         description="【L1】将调研汇总、方案草稿或笔记保存为 Markdown 文档落盘到云盘，并在对话中展示文档预览卡。",
         parameters={
             "type": "object",
@@ -496,6 +505,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="create_reminder",
+        category="通知",
+        permission_level="L1",
         description="【L1】创建东八区定时提醒（支持单次或 5 位 cron 周期提醒），到点推送到飞书/Bark 与前端。",
         parameters={
             "type": "object",
@@ -512,6 +523,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="update_profile_or_memory",
+        category="记忆与进度",
+        permission_level="L1",
         description="【L1】向用户个人长期画像 profile.md、AI 人设 persona.md、全局长期记忆 memory.md 或当前空间专属 memory.md 追加一条重要偏好/结论。",
         parameters={
             "type": "object",
@@ -524,6 +537,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="route_to_space",
+        category="空间",
+        permission_level="L1",
         description="【L1】从主对话向已有的某个空间投递一条笔记或待办清单项，无需切换页面。",
         parameters={
             "type": "object",
@@ -537,6 +552,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="promote_to_space",
+        category="空间",
+        permission_level="L1",
         description="【L1】仅在用户明确要求围绕某个主题开一个新空间时调用：自动筛选主对话相关记录、文档与提醒并同步进新空间。",
         parameters={
             "type": "object",
@@ -550,6 +567,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="delete_artifact",
+        category="文件",
+        permission_level="L2",
         description="【L2 高危拦截】请求删除云盘中的某个文档。由 Mini Sentinel 强制挂起，必须等用户批准（网页或手机均可）后才会真正执行。",
         parameters={
             "type": "object",
@@ -562,6 +581,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="progress_set_plan",
+        category="记忆与进度",
+        permission_level="L1",
         description="【L1 干活进度】在执行多步骤任务（≥3步或调研+落盘+提醒组合任务）前，先规划全部步骤展示到「干活进度看板」。",
         parameters={
             "type": "object",
@@ -596,6 +617,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="progress_update_step",
+        category="记忆与进度",
+        permission_level="L1",
         description="【L1 干活进度】实时更新当前计划中某一步的状态与一句话摘要；出错返工时填写 mistake 与 lesson 自动沉淀踩坑记录。",
         parameters={
             "type": "object",
@@ -615,6 +638,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="progress_record_lesson",
+        category="记忆与进度",
+        permission_level="L1",
         description="【L1 干活进度】单独记录一条踩坑经验与避坑细则，方便用户审阅或导出为开发规则。",
         parameters={
             "type": "object",
@@ -630,6 +655,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="progress_get_lessons",
+        category="记忆与进度",
+        permission_level="L0",
         description="【L0 干活进度】读取历史踩坑与避坑细则，用于开工前自查避免重蹈覆辙。",
         parameters={
             "type": "object",
@@ -640,6 +667,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="read_space_app",
+        category="空间",
+        permission_level="L0",
         description="【L0】读取指定空间当前的 Muse 风格交互式 HTML 微应用源码（app.html），用于增量升级前检查现有结构；若本轮尚未注入规范，首次调用会自动附带《空间微应用开发规范》精简版。",
         parameters={
             "type": "object",
@@ -650,6 +679,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="save_space_app",
+        category="空间",
+        permission_level="L1",
         description="【L1】创建或更新指定空间的 Muse 风格交互式 HTML 微应用（app.html）。须遵循《空间微应用开发规范》（首屏内联样式置顶、禁阻塞外部 CSS、头部 ≤20%、禁横向溢出、暖纸配色与 CSS 近似油画主按钮、localStorage 必包 try/catch、禁 alert/confirm/prompt；修改已有页面前建议先调 read_space_app）。保存前自动在隔离沙箱试运行 JS，未通过时返回 errors 且不会覆盖原文件。",
         parameters={
             "type": "object",
@@ -663,6 +694,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="patch_space_app",
+        category="空间",
+        permission_level="L1",
         description="【L1】对已有 app.html 做原子级局部字符串替换（推荐用于修 Bug 或小改动，避免整页重写破坏其他功能；改动须遵循《空间微应用开发规范》）。落盘前同样会执行沙箱试运行校验；任一 target 未匹配或校验未通过均不会改动原文件。",
         parameters={
             "type": "object",
@@ -687,6 +720,9 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="run_cloud_sandbox",
+        category="沙箱",
+        permission_level="L2",
+        permission_note="首次审批后可按空间 7 天自动放行",
         description=(
             "【L2 高危拦截】请求在云服务器隔离沙盒中执行 Python 代码（仅支持 python，上限 60s）。"
             "【输入目录 ./files/】执行前会自动将当前用户/当前空间的云盘文档（artifacts）以只读方式挂载到 `./files/` 下，"
@@ -711,6 +747,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="list_vault_credentials",
+        category="连接与安全",
+        permission_level="L0",
         description="【L0】查看凭据保险箱中的脱敏条目列表（仅返回 label、domain、掩码用户名与备注，绝不返回明文密码）。",
         parameters={
             "type": "object",
@@ -721,6 +759,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="request_credential_use",
+        category="连接与安全",
+        permission_level="L2",
         description="【L2 高危拦截】向用户申请授权使用凭据保险箱中的某条凭据（不会向模型暴露明文密码）。由 Mini Sentinel 挂起，等用户批准（网页或手机均可）后才可使用。",
         parameters={
             "type": "object",
@@ -733,6 +773,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_companion_status",
+        category="PC",
+        permission_level="L0",
         description="【L0】查询个人电脑 PC Companion 联动桥的在线状态、设备名称、系统与已开启的能力。",
         parameters={
             "type": "object",
@@ -741,6 +783,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_run_command",
+        category="PC",
+        permission_level="L2",
         description="【L2 高危拦截】请求在已连接的个人电脑（PC Companion）工作区内执行终端命令。由 Mini Sentinel 强制挂起，必须等用户批准（网页或手机均可）后才会下发执行。",
         parameters={
             "type": "object",
@@ -754,6 +798,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_open_browser_auth",
+        category="PC",
+        permission_level="L1",
         description="【L1】在已连接的个人电脑桌面默认浏览器中打开指定 http/https 网址（如 SSO 登录/OAuth 授权页）。",
         parameters={
             "type": "object",
@@ -765,6 +811,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="connector_list",
+        category="连接与安全",
+        permission_level="L0",
         description="【L0】列出已配置的外部连接器（仅脱敏状态与权限，不含任何密钥）以及内置连接器目录。",
         parameters={
             "type": "object",
@@ -773,6 +821,9 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="connector_call",
+        category="连接与安全",
+        permission_level="L2",
+        permission_note="读操作 L0 / 写操作 L2 审批",
         description=(
             "【L0 读 / L2 写拦截】调用已连接的外部服务（如 GitHub / Notion / Feishu）动作。读操作立即执行；写操作或未知动作由 Mini Sentinel 强制挂起，等用户批准（网页或手机均可）后才执行。\n"
             "注意：飞书 `send_message` 的 `params` 只需传 `receive_id` 与 `text`（或 `content`），系统会自动将纯文本包装为 JSON `{\"text\":...}`。"
@@ -790,6 +841,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_browser_open",
+        category="PC",
+        permission_level="L1",
         description="【L1】在个人电脑 PC Companion 的隔离浏览器中打开指定 http/https 网址（严禁非 http/https 协议）。",
         parameters={
             "type": "object",
@@ -801,6 +854,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_browser_status",
+        category="PC",
+        permission_level="L0",
         description="【L0】查看个人电脑隔离浏览器的可用性、运行模式、打开标签页及人工接管（takeover_active）状态。",
         parameters={
             "type": "object",
@@ -809,6 +864,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_browser_snapshot",
+        category="PC",
+        permission_level="L0",
         description=(
             "【L0】抓取个人电脑隔离浏览器当前页面的视觉 + DOM 双通道脱敏快照与可交互元素引用（ref），"
             "并自动返回当前域名匹配的站点技能卡摘要（matched_skills）。"
@@ -834,6 +891,9 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_browser_act",
+        category="PC",
+        permission_level="L2",
+        permission_note="常规交互 L1 / 敏感操作 L2 审批",
         description="【L1 常规 / L2 敏感拦截】在个人电脑隔离浏览器中执行交互（click/fill/select/scroll/back/navigate）。涉及密码、验证码、OTP、支付、结算、下单、删除、转账、确认等敏感操作时由 Mini Sentinel 强制挂起，等用户批准（网页或手机均可）后执行；遇人工接管门禁会停止并提示用户接管。",
         parameters={
             "type": "object",
@@ -854,6 +914,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="pc_browser_takeover",
+        category="PC",
+        permission_level="L1",
         description="【L1】暂停（pause）或恢复（resume）个人电脑隔离浏览器的自动化操作，便于用户在本地 Chrome 中人工完成登录、扫码、验证码或支付。",
         parameters={
             "type": "object",
@@ -865,6 +927,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="memory_search",
+        category="搜索",
+        permission_level="L0",
         description="【L0】使用零内存 SQLite FTS5 全库检索历史对话、云盘文档、用户画像、全局/空间记忆与避坑经验，用于回忆很久以前的决定或资料。",
         parameters={
             "type": "object",
@@ -883,6 +947,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="create_scheduled_job",
+        category="通知",
+        permission_level="L1",
         description="【L1】创建 24 小时自主定时值守任务（如每日早报、定期上网巡检、仓库动态监控）。支持仅在结果有变化时通知与单次 Token 预算上限，高风险写操作仍走 Sentinel L2 审批。",
         parameters={
             "type": "object",
@@ -899,6 +965,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="list_scheduled_jobs",
+        category="通知",
+        permission_level="L0",
         description="【L0】列出已配置的 24 小时自主定时值守任务及其上次运行状态、耗时 Token 与下次触发时间。",
         parameters={
             "type": "object",
@@ -910,6 +978,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ),
     ToolSpec(
         name="toggle_scheduled_job",
+        category="通知",
+        permission_level="L1",
         description="【L1】启用或暂停指定的 24 小时自主定时值守任务。",
         parameters={
             "type": "object",
@@ -921,6 +991,8 @@ TOOL_SPECS: list[ToolSpec] = [
         },
     ),
 ]
+
+KNOWN_TOOL_NAMES: frozenset[str] = frozenset(spec.name for spec in TOOL_SPECS)
 
 
 def _approval_dedup_fingerprint(action_type: str, payload: dict[str, Any]) -> str:
@@ -1076,6 +1148,57 @@ async def _create_l2_approval(
 
 async def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecContext) -> dict[str, Any]:
     uid = config.get_current_user_id()
+    tool_name = str(name or "").strip()
+    is_missing = tool_name not in KNOWN_TOOL_NAMES
+    if is_missing:
+        err_msg = f"未知工具: {tool_name}"
+        record_tool_call(
+            tool_name=tool_name,
+            success=False,
+            is_missing=True,
+            user_id=uid,
+            error_text=err_msg,
+            task_id=ctx.task_id,
+            space_id=ctx.current_space_id,
+        )
+        return {"ok": False, "error": err_msg}
+
+    try:
+        result = await _execute_tool_impl(tool_name, args, ctx, uid)
+    except Exception as exc:
+        record_tool_call(
+            tool_name=tool_name,
+            success=False,
+            is_missing=False,
+            user_id=uid,
+            error_text=scrub_sensitive_text(str(exc)),
+            task_id=ctx.task_id,
+            space_id=ctx.current_space_id,
+        )
+        raise
+
+    ok_flag = bool(result.get("ok", True)) if isinstance(result, dict) else True
+    err_text = ""
+    if not ok_flag and isinstance(result, dict):
+        err_text = scrub_sensitive_text(str(result.get("error") or result.get("message") or ""))
+    record_tool_call(
+        tool_name=tool_name,
+        success=ok_flag,
+        is_missing=False,
+        user_id=uid,
+        error_text=err_text,
+        task_id=ctx.task_id,
+        space_id=ctx.current_space_id,
+    )
+    return result
+
+
+async def _execute_tool_impl(
+    name: str,
+    args: dict[str, Any],
+    ctx: ToolExecContext,
+    uid: str,
+) -> dict[str, Any]:
     if name == "web_search":
         return await web_search(
             query=str(args.get("query", "")).strip(),
