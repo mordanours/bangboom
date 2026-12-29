@@ -518,6 +518,32 @@ select:focus-visible {
   font-size: 13px;
 }
 
+/* Mobile bottom bar shell: smooth height/opacity collapse when virtual keyboard opens */
+@layer components {
+  .mobile-bottom-nav-shell {
+    display: grid;
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transition: grid-template-rows 200ms var(--ease-out-soft),
+      opacity 160ms ease;
+  }
+  .mobile-bottom-nav-shell.is-hidden {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .mobile-bottom-nav-inner {
+    min-height: 0;
+    overflow: hidden;
+    visibility: visible;
+    transition: visibility 0s linear 0s;
+  }
+  .mobile-bottom-nav-shell.is-hidden .mobile-bottom-nav-inner {
+    visibility: hidden;
+    transition: visibility 0s linear 200ms;
+  }
+}
+
 /* Mobile bottom bar tab: warm cream oil-paint active state */
 .mobile-nav-tab {
   position: relative;
@@ -1012,6 +1038,11 @@ textarea.field-oat {
 
   .seg-thumb-anim {
     transition: none;
+  }
+
+  .mobile-bottom-nav-shell,
+  .mobile-bottom-nav-inner {
+    transition: none !important;
   }
 }
 

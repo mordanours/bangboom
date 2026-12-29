@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { ApiError, api, getToken, setToken } from "./lib/api";
 import { formatWhen } from "./lib/format";
+import { useMobileKeyboardOpen } from "./lib/useMobileKeyboardOpen";
 import type {
   ActiveChatTask,
   ActivityBadgeResponse,
@@ -68,6 +69,7 @@ export default function App() {
   const [registrationMode, setRegistrationMode] = useState<"invite_only" | undefined>(undefined);
 
   const isDesktop = useIsDesktop();
+  const mobileKeyboardOpen = useMobileKeyboardOpen(!isDesktop);
   const [view, setView] = useState<ViewMode>("chat");
   const [activeSpaceId, setActiveSpaceId] = useState<string | null>(null);
   const [activeSpaceDetail, setActiveSpaceDetail] = useState<SpaceItem | null>(null);
@@ -1447,74 +1449,85 @@ export default function App() {
         </aside>
       )}
 
-      {/* Mobile bottom bar: fixed order 主对话 / 活动 / 云盘 / 空间 */}
-      <nav aria-label="底部导航" className="pb-safe grid shrink-0 grid-cols-4 gap-1 border-t border-line bg-canvas px-2 pt-1.5 lg:hidden">
-        {[
-          {
-            key: "chat",
-            label: "主对话",
-            iconSrc: NAV_ICON_SRC.chat,
-            active: view === "chat" && !activeSpaceId,
-            badge: 0,
-            badgeAlert: false,
-            onClick: goMain,
-          },
-          {
-            key: "activity",
-            label: "活动",
-            iconSrc: NAV_ICON_SRC.activity,
-            active: view === "activity",
-            badge: pendingApprovalCount > 0 ? pendingApprovalCount : runningTaskCount,
-            badgeAlert: pendingApprovalCount > 0,
-            onClick: goActivity,
-          },
-          {
-            key: "files",
-            label: "云盘",
-            iconSrc: NAV_ICON_SRC.files,
-            active: view === "drive",
-            badge: 0,
-            badgeAlert: false,
-            onClick: goDrive,
-          },
-          {
-            key: "spaces",
-            label: "空间",
-            iconSrc: NAV_ICON_SRC.spaces,
-            active: view === "spaces" || inSpaceNav,
-            badge: 0,
-            badgeAlert: false,
-            onClick: () => {
-              bumpNavBounce("spaces");
-              setOpenArtifact(null);
-              setView("spaces");
-            },
-          },
-        ].map((tab) => (
-          <button
-            key={tab.key}
-            type="button"
-            onClick={tab.onClick}
-            aria-current={tab.active}
-            className="nav-oil-btn mobile-nav-tab"
+      {/* Mobile bottom bar: fixed order 主对话 / 活动 / 云盘 / 空间; collapses smoothly when keyboard is open */}
+      <div
+        className={`mobile-bottom-nav-shell shrink-0 lg:hidden${mobileKeyboardOpen ? " is-hidden" : ""}`}
+        aria-hidden={mobileKeyboardOpen || undefined}
+        inert={mobileKeyboardOpen}
+      >
+        <div className="mobile-bottom-nav-inner">
+          <nav
+            aria-label="底部导航"
+            className="pb-safe grid grid-cols-4 gap-1 border-t border-line bg-canvas px-2 pt-1.5"
           >
-            <NavOilIcon
-              src={tab.iconSrc}
-              size={26}
-              active={tab.active}
-              bounceSeq={navBounceSeq[tab.key]}
-            />
-            <span>{tab.label}</span>
-            {tab.badge > 0 && (
-              <span
-                className={`${tab.badgeAlert ? "badge-alert" : "badge-new"} absolute right-2 top-1 z-10`}
+            {[
+              {
+                key: "chat",
+                label: "主对话",
+                iconSrc: NAV_ICON_SRC.chat,
+                active: view === "chat" && !activeSpaceId,
+                badge: 0,
+                badgeAlert: false,
+                onClick: goMain,
+              },
+              {
+                key: "activity",
+                label: "活动",
+                iconSrc: NAV_ICON_SRC.activity,
+                active: view === "activity",
+                badge: pendingApprovalCount > 0 ? pendingApprovalCount : runningTaskCount,
+                badgeAlert: pendingApprovalCount > 0,
+                onClick: goActivity,
+              },
+              {
+                key: "files",
+                label: "云盘",
+                iconSrc: NAV_ICON_SRC.files,
+                active: view === "drive",
+                badge: 0,
+                badgeAlert: false,
+                onClick: goDrive,
+              },
+              {
+                key: "spaces",
+                label: "空间",
+                iconSrc: NAV_ICON_SRC.spaces,
+                active: view === "spaces" || inSpaceNav,
+                badge: 0,
+                badgeAlert: false,
+                onClick: () => {
+                  bumpNavBounce("spaces");
+                  setOpenArtifact(null);
+                  setView("spaces");
+                },
+              },
+            ].map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={tab.onClick}
+                aria-current={tab.active}
+                className="nav-oil-btn mobile-nav-tab"
               >
-                {tab.badge > 99 ? "99+" : tab.badge}
-              </span>
-            )}
-          </button>
-        ))}
-      </nav>
+                <NavOilIcon
+                  src={tab.iconSrc}
+                  size={26}
+                  active={tab.active}
+                  bounceSeq={navBounceSeq[tab.key]}
+                />
+                <span>{tab.label}</span>
+                {tab.badge > 0 && (
+                  <span
+                    className={`${tab.badgeAlert ? "badge-alert" : "badge-new"} absolute right-2 top-1 z-10`}
+                  >
+                    {tab.badge > 99 ? "99+" : tab.badge}
+                  </span>
+                )}
+              </button>
+            ))}
+          </nav>
+        </div>
+      </div>
 
       <PromoteSpaceModal
         open={promoteOpen}
