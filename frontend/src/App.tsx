@@ -883,7 +883,15 @@ export default function App() {
           onRefresh={refreshGlobal}
           onResolveApproval={handleResolveApproval}
           onCreateReminder={async (payload) => {
-            await api.createReminder(payload);
+            await api.createReminder({
+              title: payload.title,
+              detail: payload.detail,
+              trigger_at: payload.trigger_at,
+              kind: payload.kind,
+              cron_expr: payload.cron_expr,
+              space_id: payload.space_id,
+              channels: payload.channels,
+            });
             await refreshGlobal();
             await refreshSpaceDetail(activeSpaceId);
           }}

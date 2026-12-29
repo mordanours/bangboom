@@ -22,6 +22,7 @@ import type {
   InviteCodeItem,
   LLMProviderItem,
   ManagedUserItem,
+  NotifyChannel,
   ProgressSnapshot,
   ProtocolType,
   ProviderTestResult,
@@ -80,6 +81,7 @@ const VALIDATION_FIELD_LABELS: Record<string, string> = {
   space_id: "目标空间",
   space_name: "空间名称",
   notify_channels: "通知渠道",
+  channels: "通知渠道",
   notify_on_change_only: "仅变化时通知",
   title: "标题",
   detail: "补充说明",
@@ -474,6 +476,7 @@ export const api = {
     kind?: "once" | "cron";
     cron_expr?: string | null;
     space_id?: string | null;
+    channels?: NotifyChannel[];
   }) =>
     request<ReminderItem>("/api/reminders", { method: "POST", body: JSON.stringify(payload) }),
   updateReminder: (id: string, payload: Record<string, unknown>) =>
@@ -490,6 +493,7 @@ export const api = {
     prompt: string;
     cron_expr: string;
     space_id?: string | null;
+    notify_channels?: NotifyChannel[];
     notify_on_change_only?: boolean;
     max_tokens_per_run?: number;
     max_steps?: number;

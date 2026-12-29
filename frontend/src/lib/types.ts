@@ -1,6 +1,7 @@
 export type ProtocolType = "openai" | "anthropic" | "ollama";
 export type SearchProviderType = "auto" | "deepseek" | "zhipu" | "bocha" | "tavily" | "searxng";
 export type ShareModeType = "none" | "all" | "selected";
+export type NotifyChannel = "feishu" | "bark" | "web";
 
 export type AuthRole = "admin" | "user";
 
@@ -297,7 +298,7 @@ export interface ScheduledJobItem {
   cron_expr: string;
   next_run_at: string;
   enabled: boolean;
-  notify_channels: ("feishu" | "bark" | "web")[];
+  notify_channels: NotifyChannel[];
   notify_on_change_only: boolean;
   max_tokens_per_run: number;
   max_steps: number;

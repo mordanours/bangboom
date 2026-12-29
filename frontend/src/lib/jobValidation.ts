@@ -10,6 +10,7 @@ export interface JobFieldErrors {
   name?: string;
   prompt?: string;
   cron_expr?: string;
+  notify_channels?: string;
 }
 
 export interface ValidatedJobPayload {
@@ -155,6 +156,7 @@ export function validateJobInput(input: {
   prompt: string;
   cron_expr: string;
   max_tokens_per_run: number | string | null | undefined;
+  notify_channels?: readonly string[];
 }): JobValidationResult {
   const errors: JobFieldErrors = {};
   const cleanName = (input.name || "").trim();
@@ -177,7 +179,13 @@ export function validateJobInput(input: {
     errors.cron_expr = cronCheck.error;
   }
 
-  const messages = [errors.name, errors.cron_expr, errors.prompt].filter(Boolean) as string[];
+  if (input.notify_channels !== undefined && input.notify_channels.length === 0) {
+    errors.notify_channels = "请至少选择一个通知渠道";
+  }
+
+  const messages = [errors.name, errors.cron_expr, errors.prompt, errors.notify_channels].filter(
+    Boolean
+  ) as string[];
   if (messages.length > 0 || !cronCheck.ok) {
     return { ok: false, errors, message: messages.join("；") };
   }
