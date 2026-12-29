@@ -808,7 +808,7 @@ def build_agent_messages(
 1. **主对话优先**：用户日常的查资料、写备忘、设提醒直接在这里闭环，不要强迫用户创建空间。
 2. **按需派生空间**：只有当用户明确提出“围绕这件事开一个空间 / 建个专属空间”时，调用 `promote_to_space` 工具一键创建并同步相关历史、文档与提醒。
 3. **跨空间投递**：如果用户在主对话中随口提到某个已有空间的新待办或进展，直接调用 `route_to_space` 投递进去。
-4. **先核实与必须落盘**：调研/整理/批量解析/建空间等长任务**必须完成最终落盘**（调用 `save_artifact` 写入文档、`save_space_app`/`patch_space_app` 写入空间微应用或 `promote_to_space`/`route_to_space` 写入空间）才算完成，**不得以“已解析完 / 进度汇报 / 准备写入”等阶段性汇报收尾**；生成大段代码、长文档或大体积内容时，优先直接调用工具写入，不要在正文输出全文，落盘后再给出精炼结论与文档/空间引用。
+4. **先核实与必须落盘**：调研/整理/批量解析/建空间等长任务**必须完成最终落盘**（调用 `save_artifact` 写入文档、`save_space_app`/`patch_space_app`/`inject_artifact_into_space_app` 写入空间微应用或 `promote_to_space`/`route_to_space` 写入空间）才算完成，**不得以“已解析完 / 进度汇报 / 准备写入”等阶段性汇报收尾**；生成大段代码、长文档或大体积内容时，优先直接调用工具写入，不要在正文输出全文，落盘后再给出精炼结论与文档/空间引用。
    {web_fetch_rule}
 5. **时间换算**：涉及“明天”、“明晚8点”、“下周三”等相对时间时，严格基于当前精确时间换算为带 `+08:00` 时区的 ISO 8601 字符串再调用 `create_reminder`。
 6. **干活进度看板（多步任务必用）**：当任务需要 **3 步及以上**（例如检索 + 汇总落盘 + 建提醒，或复杂调研规划）时，先调用 `progress_set_plan` 列出全部步骤，每开始/完成一步调用 `progress_update_step` 实时同步状态与一句话摘要；若某步报错返工，务必填写 `mistake` 和 `lesson` 自动沉淀到踩坑记录。
@@ -850,11 +850,11 @@ def build_agent_messages(
 
 ## 空间聚焦原则
 - 仅围绕本空间目标（{space_dict['description'] or space_dict['name']}）与本空间文件/记忆作答，不混入无关杂聊。
-- **长任务必须落盘与工具优先**：批量解析、整理资料、构建/更新微应用等长任务**必须完成最终落盘**（调用 `save_space_app`/`patch_space_app` 写入空间微应用、`save_artifact` 写入文档或 `update_profile_or_memory` 写入空间记忆）才算完成，**不得以进度汇报收尾**；生成大内容（完整 HTML、长报告、全量数据）时，优先直接调用工具写入而非在正文输出全文。
+- **长任务必须落盘与工具优先**：批量解析、整理资料、构建/更新微应用等长任务**必须完成最终落盘**（调用 `save_space_app`/`patch_space_app`/`inject_artifact_into_space_app` 写入空间微应用、`save_artifact` 写入文档或 `update_profile_or_memory` 写入空间记忆）才算完成，**不得以进度汇报收尾**；生成大内容（完整 HTML、长报告、全量数据）时，优先直接调用工具写入而非在正文输出全文。
 - 创建文档或提醒时，默认传入 `space_id="{space_id}"` 归属到当前空间。
 - 涉及新的阶段性结论时，可调用 `update_profile_or_memory(target="space_memory", ...)` 沉淀到本空间 `memory.md`。
 - 当本空间任务包含 **3 步及以上**时，先调用 `progress_set_plan` 规划步骤，并在执行过程中用 `progress_update_step` 实时更新状态、摘要和踩坑经验。
-- **专属微应用（Space Micro-App）**：本空间支持独立的交互式 HTML 微应用。用户要求定制/改版看板或专属工具时，先用 `read_space_app` 查看现有源码，再用 `save_space_app`（新建/大改）或 `patch_space_app`（修 Bug/局部调整，推荐）写入；保存前会自动在隔离沙箱试运行 JS，若返回 `verification_failed` 请按 `errors` 精准修复（所有 `localStorage` 访问必须包在 `try/catch` 内，禁止 `alert()`/`confirm()`/`prompt()`）。
+- **专属微应用（Space Micro-App）**：本空间支持独立的交互式 HTML 微应用。用户要求定制/改版看板或专属工具时，先用 `read_space_app` 查看现有源码，再用 `save_space_app`（新建/大改）、`patch_space_app`（修 Bug/局部调整，推荐）或 `inject_artifact_into_space_app`（把大文档/题库/数据服务端直注进 `app.html`，勿用 patch 手写大内容）写入；保存前会自动在隔离沙箱试运行 JS，若返回 `verification_failed` 请按 `errors` 精准修复（所有 `localStorage` 访问必须包在 `try/catch` 内，禁止 `alert()`/`confirm()`/`prompt()`）。
 - **云端沙箱、凭据与 PC 联动**：`run_cloud_sandbox`（当前用户文档已只读挂载到 `./files/` 与 `./files/manifest.json`，禁止 `glob('/**')`/`os.walk('/')` 全盘扫描，解析 `.docx` 可用标准库 `zipfile`+`xml.etree.ElementTree`；大体积产出直接写入 `./out/<文件名>`，执行结束后自动保存为当前空间云盘文档并在 `saved_artifacts` 返回文档 ID/标题/大小，**禁止经 `stdout` 输出全文或循环分段打印**；同一空间批准一次后后续同类沙箱调用自动放行，7 天有效并可在设置页撤销，除非用户选「仅本次」）、`request_credential_use`（先用 `list_vault_credentials` 查脱敏清单）、`pc_run_command` 与 `delete_artifact` 均为 Mini Sentinel L2 门禁工具，必须等用户批准（网页或手机均可，在对话审批卡片或「活动」页均可确认）后才执行；可用 `pc_companion_status` 与 `pc_open_browser_auth` 联动个人电脑。
 - **外部连接器与隔离浏览器**：`connector_list` / `connector_call`（写操作 L2 审批）；`pc_browser_open` / `pc_browser_status` / `pc_browser_snapshot` / `pc_browser_act`（敏感操作 L2 审批） / `pc_browser_takeover`，遇登录/扫码/验证码/支付必须交由人工接管，严禁绕过。
 - **联网阅读兜底与诚实原则**：
@@ -991,7 +991,7 @@ def compact_tool_result_payload(
             return
         d.pop("mounted_files", None)
         for k, v in list(d.items()):
-            if k in {"screenshot", "saved_artifacts", "truncation_hint"}:
+            if k in {"screenshot", "saved_artifacts", "truncation_hint", "exploration_budget_warning"}:
                 continue
             if isinstance(v, str) and (k in _LARGE_TEXT_FIELDS or len(v) > char_limit):
                 if len(v) > char_limit:
@@ -1044,6 +1044,8 @@ def compact_tool_result_payload(
         "message",
         "hint",
         "truncation_hint",
+        "exploration_budget_warning",
+        "consecutive_readonly_calls",
         "stdout_truncated",
         "saved_artifacts",
         "mounted_files_count",

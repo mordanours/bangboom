@@ -25,6 +25,7 @@ class InviteCreateRequest(BaseModel):
     label: str = Field(default="", max_length=80)
     max_uses: int = Field(default=1, ge=1, le=100)
     expires_days: int | None = Field(default=7, ge=1, le=365)
+    access_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class UserUpdateRequest(BaseModel):

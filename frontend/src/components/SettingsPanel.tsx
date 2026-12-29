@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Cpu,
@@ -79,10 +79,18 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
   );
 
   const [activeGroup, setActiveGroup] = useState<SettingsGroup>(() => readSavedGroup(isAdmin));
+  const mobileStripRef = useRef<HTMLElement>(null);
 
   const currentGroup: SettingsGroup = groups.some((g) => g.id === activeGroup)
     ? activeGroup
     : "models";
+
+  useEffect(() => {
+    const nav = mobileStripRef.current;
+    if (!nav || nav.offsetParent === null) return;
+    const activeBtn = nav.querySelector<HTMLElement>('button[aria-current="true"]');
+    activeBtn?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [currentGroup]);
 
   const selectGroup = (id: SettingsGroup) => {
     setActiveGroup(id);
@@ -134,6 +142,7 @@ export function SettingsPanel({ settings, currentUser, onRefresh, onLogout }: Pr
 
       {/* Mobile horizontal category strip */}
       <nav
+        ref={mobileStripRef}
         aria-label="设置分组"
         className="flex shrink-0 items-center overflow-x-auto border-b border-line px-4 py-2 md:hidden"
       >

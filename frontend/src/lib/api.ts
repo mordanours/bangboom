@@ -103,6 +103,8 @@ const VALIDATION_FIELD_LABELS: Record<string, string> = {
   strong_model: "强力模型",
   html: "页面内容",
   access_expires_at: "到期日期",
+  expires_days: "注册截止天数",
+  access_days: "注册后可用天数",
 };
 
 const VALIDATION_LOC_PREFIXES = new Set(["body", "query", "path", "header", "cookie"]);
@@ -263,7 +265,12 @@ export const api = {
       body: JSON.stringify({ current_password, new_password }),
     }),
   listInvites: () => request<{ invites: InviteCodeItem[] }>("/api/auth/invites"),
-  createInvite: (payload: { label?: string; max_uses?: number; expires_days?: number }) =>
+  createInvite: (payload: {
+    label?: string;
+    max_uses?: number;
+    expires_days?: number | null;
+    access_days?: number | null;
+  }) =>
     request<InviteCodeItem>("/api/auth/invites", {
       method: "POST",
       body: JSON.stringify(payload),

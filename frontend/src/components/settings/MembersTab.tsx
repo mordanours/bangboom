@@ -42,7 +42,8 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
   const [showCreate, setShowCreate] = useState(false);
   const [label, setLabel] = useState("");
   const [maxUses, setMaxUses] = useState(1);
-  const [expiresDays, setExpiresDays] = useState(7);
+  const [expiresDays, setExpiresDays] = useState("7");
+  const [accessDays, setAccessDays] = useState("");
   const [creating, setCreating] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busyInviteId, setBusyInviteId] = useState<string | null>(null);
@@ -79,19 +80,38 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
 
   const handleCreateInvite = async (e: FormEvent) => {
     e.preventDefault();
-    const uses = Math.max(1, Math.min(1000, Math.round(maxUses || 1)));
-    const days = Math.max(1, Math.min(365, Math.round(expiresDays || 7)));
+    const uses = Math.max(1, Math.min(100, Math.round(maxUses || 1)));
+    let parsedExpiresDays: number | null = null;
+    if (expiresDays.trim()) {
+      const n = Number(expiresDays.trim());
+      if (!Number.isInteger(n) || n < 1 || n > 365) {
+        setError("注册截止天数需为 1 ~ 365 的整数，或留空表示长期可注册");
+        return;
+      }
+      parsedExpiresDays = n;
+    }
+    let parsedAccessDays: number | null = null;
+    if (accessDays.trim()) {
+      const n = Number(accessDays.trim());
+      if (!Number.isInteger(n) || n < 1 || n > 3650) {
+        setError("注册后可用天数需为 1 ~ 3650 的整数，或留空");
+        return;
+      }
+      parsedAccessDays = n;
+    }
     setCreating(true);
     setError(null);
     try {
       await api.createInvite({
         ...(label.trim() ? { label: label.trim() } : {}),
         max_uses: uses,
-        expires_days: days,
+        expires_days: parsedExpiresDays,
+        access_days: parsedAccessDays,
       });
       setLabel("");
       setMaxUses(1);
-      setExpiresDays(7);
+      setExpiresDays("7");
+      setAccessDays("");
       setShowCreate(false);
       await loadData();
       flashCreated();
@@ -280,55 +300,78 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
         {showCreate && (
           <form
             onSubmit={handleCreateInvite}
-            className="anim-rise grid grid-cols-1 items-end gap-2.5 rounded-[14px] border border-line bg-oat p-4 sm:grid-cols-12"
+            className="anim-rise space-y-3 rounded-[14px] border border-line bg-oat p-4"
           >
-            <div className="sm:col-span-5">
-              <label htmlFor="invite-label" className="field-label">
-                备注（可选）
-              </label>
-              <input
-                id="invite-label"
-                value={label}
-                onChange={(e) => setLabel(e.target.value)}
-                placeholder="如：给朋友试用"
-                className="field !bg-canvas"
-              />
+            <div className="grid grid-cols-1 items-end gap-2.5 sm:grid-cols-12">
+              <div className="sm:col-span-4">
+                <label htmlFor="invite-label" className="field-label">
+                  备注（可选）
+                </label>
+                <input
+                  id="invite-label"
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value)}
+                  placeholder="如：给朋友试用"
+                  className="field !bg-canvas"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label htmlFor="invite-uses" className="field-label">
+                  可用次数
+                </label>
+                <input
+                  id="invite-uses"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={maxUses}
+                  onChange={(e) => setMaxUses(Number(e.target.value) || 1)}
+                  className="field num !bg-canvas"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label htmlFor="invite-expires-days" className="field-label">
+                  注册截止（天）
+                </label>
+                <input
+                  id="invite-expires-days"
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={expiresDays}
+                  onChange={(e) => setExpiresDays(e.target.value)}
+                  placeholder="留空不限"
+                  className="field num !bg-canvas"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label htmlFor="invite-access-days" className="field-label">
+                  注册后可用（天）
+                </label>
+                <input
+                  id="invite-access-days"
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={accessDays}
+                  onChange={(e) => setAccessDays(e.target.value)}
+                  placeholder="留空长期/同截止"
+                  className="field num !bg-canvas"
+                />
+              </div>
             </div>
-            <div className="sm:col-span-2">
-              <label htmlFor="invite-uses" className="field-label">
-                可用次数
-              </label>
-              <input
-                id="invite-uses"
-                type="number"
-                min={1}
-                max={1000}
-                value={maxUses}
-                onChange={(e) => setMaxUses(Number(e.target.value) || 1)}
-                className="field num !bg-canvas"
-              />
-            </div>
-            <div className="sm:col-span-2">
-              <label htmlFor="invite-days" className="field-label">
-                有效天数
-              </label>
-              <input
-                id="invite-days"
-                type="number"
-                min={1}
-                max={365}
-                value={expiresDays}
-                onChange={(e) => setExpiresDays(Number(e.target.value) || 7)}
-                className="field num !bg-canvas"
-              />
-            </div>
-            <div className="flex justify-end gap-1.5 sm:col-span-3">
-              <button type="button" onClick={() => setShowCreate(false)} className="btn-ghost">
-                取消
-              </button>
-              <button type="submit" disabled={creating} className="btn-primary !px-3.5">
-                {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "生成"}
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="hint">
+                留空「注册后可用」：有注册截止时沿用截止日，两者皆空则账号长期有效。
+              </p>
+              <div className="flex shrink-0 justify-end gap-1.5">
+                <button type="button" onClick={() => setShowCreate(false)} className="btn-ghost">
+                  取消
+                </button>
+                <button type="submit" disabled={creating} className="btn-primary !px-3.5">
+                  {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "生成"}
+                </button>
+              </div>
             </div>
           </form>
         )}
@@ -373,7 +416,24 @@ export function MembersTab({ selfUserId }: { selfUserId: string }) {
                       <span className="num">
                         {inv.used_count}/{inv.max_uses}
                       </span>{" "}
-                      · {inv.expires_at ? `到期 ${inv.expires_at.slice(0, 10)}` : "长期有效"}
+                      ·{" "}
+                      {inv.expires_at ? (
+                        <>
+                          注册截止 <span className="num">{inv.expires_at.slice(0, 10)}</span>
+                        </>
+                      ) : (
+                        "注册截止 长期"
+                      )}{" "}
+                      ·{" "}
+                      {inv.access_days !== null && inv.access_days !== undefined ? (
+                        <>
+                          注册后可用 <span className="num">{inv.access_days}</span> 天
+                        </>
+                      ) : inv.expires_at ? (
+                        "注册后可用 同截止日"
+                      ) : (
+                        "注册后可用 长期"
+                      )}
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">

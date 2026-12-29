@@ -8,6 +8,7 @@ _COMPACT_SPEC_PATH = Path(__file__).resolve().parent / "space_dev_spec_compact.m
 _APP_STRONG_KEYWORDS = (
     "save_space_app",
     "patch_space_app",
+    "inject_artifact_into_space_app",
     "read_space_app",
     "app.html",
     "微应用",

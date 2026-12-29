@@ -41,13 +41,22 @@ import { NavSliderList } from "./components/NavSliderList";
 import { SegmentedControl } from "./components/SegmentedControl";
 
 type ViewMode = "chat" | "spaces" | "activity" | "drive" | "settings";
+type PrimaryNavKey = "chat" | "activity" | "drive" | "spaces";
 
-const NAV_ICON_SRC = {
+const NAV_ICON_SRC: Record<PrimaryNavKey, string> = {
   chat: "/icons/nav/chat.png?v=2",
   spaces: "/icons/nav/spaces.png?v=2",
   activity: "/icons/nav/activity.png?v=2",
-  files: "/icons/nav/files.png?v=2",
-} as const;
+  drive: "/icons/nav/files.png?v=2",
+};
+
+function resolvePrimaryNavKey(view: ViewMode, activeSpaceId: string | null): PrimaryNavKey | null {
+  if (view === "chat") return activeSpaceId ? "spaces" : "chat";
+  if (view === "activity") return "activity";
+  if (view === "drive") return "drive";
+  if (view === "spaces") return "spaces";
+  return null;
+}
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -1101,7 +1110,7 @@ export default function App() {
     setOpenArtifact(null);
   };
   const goDrive = () => {
-    bumpNavBounce("files");
+    bumpNavBounce("drive");
     setSpacesExpanded(false);
     setView("drive");
     setOpenArtifact(null);
@@ -1131,8 +1140,8 @@ export default function App() {
     }
   };
 
-  const inSpaceNav = view === "chat" && Boolean(activeSpaceId);
-  const spacesNavCurrent = view === "spaces" || (inSpaceNav && !spacesExpanded);
+  const activePrimaryNav = resolvePrimaryNavKey(view, activeSpaceId);
+  const spacesNavActive = activePrimaryNav === "spaces";
   const isAccessExpired =
     currentUser?.role !== "admin" &&
     Boolean(settings?.quota?.access_expired ?? currentUser?.access_expired);
@@ -1157,32 +1166,22 @@ export default function App() {
           </span>
         </div>
 
-        <nav aria-label="主导航" className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+        <nav aria-label="主导航" className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 py-2">
           <NavSliderList
             orientation="vertical"
-            activeKey={
-              view === "chat" && !activeSpaceId
-                ? "chat"
-                : view === "activity"
-                  ? "activity"
-                  : view === "drive"
-                    ? "drive"
-                    : spacesNavCurrent
-                      ? "spaces"
-                      : null
-            }
+            activeKey={activePrimaryNav}
             className="space-y-1"
           >
             <button
               type="button"
               onClick={goMain}
-              aria-current={view === "chat" && !activeSpaceId}
+              aria-current={activePrimaryNav === "chat"}
               className="nav-oil-btn side-item side-nav-item nav-slider-item"
             >
               <NavOilIcon
                 src={NAV_ICON_SRC.chat}
                 size={20}
-                active={view === "chat" && !activeSpaceId}
+                active={activePrimaryNav === "chat"}
                 bounceSeq={navBounceSeq.chat}
               />
               <span className="flex-1 truncate">主对话</span>
@@ -1191,13 +1190,13 @@ export default function App() {
             <button
               type="button"
               onClick={goActivity}
-              aria-current={view === "activity"}
+              aria-current={activePrimaryNav === "activity"}
               className="nav-oil-btn side-item side-nav-item nav-slider-item"
             >
               <NavOilIcon
                 src={NAV_ICON_SRC.activity}
                 size={20}
-                active={view === "activity"}
+                active={activePrimaryNav === "activity"}
                 bounceSeq={navBounceSeq.activity}
               />
               <span className="flex-1 truncate">活动</span>
@@ -1223,14 +1222,14 @@ export default function App() {
             <button
               type="button"
               onClick={goDrive}
-              aria-current={view === "drive"}
+              aria-current={activePrimaryNav === "drive"}
               className="nav-oil-btn side-item side-nav-item nav-slider-item"
             >
               <NavOilIcon
-                src={NAV_ICON_SRC.files}
+                src={NAV_ICON_SRC.drive}
                 size={20}
-                active={view === "drive"}
-                bounceSeq={navBounceSeq.files}
+                active={activePrimaryNav === "drive"}
+                bounceSeq={navBounceSeq.drive}
               />
               <span className="flex-1 truncate">云盘</span>
             </button>
@@ -1239,13 +1238,13 @@ export default function App() {
               <button
                 type="button"
                 onClick={goSpaces}
-                aria-current={spacesNavCurrent}
+                aria-current={spacesNavActive}
                 className="nav-oil-btn side-item side-nav-item nav-slider-item !pr-9"
               >
                 <NavOilIcon
                   src={NAV_ICON_SRC.spaces}
                   size={20}
-                  active={view === "spaces" || inSpaceNav}
+                  active={spacesNavActive}
                   bounceSeq={navBounceSeq.spaces}
                 />
                 <span className="flex-1 truncate">空间</span>
@@ -1260,7 +1259,7 @@ export default function App() {
                 aria-label={spacesExpanded ? "收起空间列表" : "展开空间列表"}
                 title={spacesExpanded ? "收起空间列表" : "展开空间列表"}
                 className={`btn-icon absolute right-1.5 top-1/2 z-[2] -translate-y-1/2 !h-6 !w-6${
-                  spacesNavCurrent ? " !text-[var(--color-brown)]" : ""
+                  spacesNavActive ? " !text-[var(--color-brown)]" : ""
                 }`}
               >
                 {spacesExpanded ? (
@@ -1520,88 +1519,75 @@ export default function App() {
         <div className="mobile-bottom-nav-inner">
           <nav
             aria-label="底部导航"
-            className="pb-safe border-t border-line bg-canvas px-2 pt-1.5"
+            className="pb-safe overflow-x-hidden border-t border-line bg-canvas px-2 pt-1.5"
           >
             <NavSliderList
               orientation="horizontal"
-              activeKey={
-                view === "chat" && !activeSpaceId
-                  ? "chat"
-                  : view === "activity"
-                    ? "activity"
-                    : view === "drive"
-                      ? "files"
-                      : view === "spaces" || inSpaceNav
-                        ? "spaces"
-                        : null
-              }
+              activeKey={activePrimaryNav}
               className="grid grid-cols-4 gap-1"
             >
-              {[
-                {
-                  key: "chat",
-                  label: "主对话",
-                  iconSrc: NAV_ICON_SRC.chat,
-                  active: view === "chat" && !activeSpaceId,
-                  badge: 0,
-                  badgeAlert: false,
-                  onClick: goMain,
-                },
-                {
-                  key: "activity",
-                  label: "活动",
-                  iconSrc: NAV_ICON_SRC.activity,
-                  active: view === "activity",
-                  badge: pendingApprovalCount > 0 ? pendingApprovalCount : runningTaskCount,
-                  badgeAlert: pendingApprovalCount > 0,
-                  onClick: goActivity,
-                },
-                {
-                  key: "files",
-                  label: "云盘",
-                  iconSrc: NAV_ICON_SRC.files,
-                  active: view === "drive",
-                  badge: 0,
-                  badgeAlert: false,
-                  onClick: goDrive,
-                },
-                {
-                  key: "spaces",
-                  label: "空间",
-                  iconSrc: NAV_ICON_SRC.spaces,
-                  active: view === "spaces" || inSpaceNav,
-                  badge: 0,
-                  badgeAlert: false,
-                  onClick: () => {
-                    bumpNavBounce("spaces");
-                    setOpenArtifact(null);
-                    setView("spaces");
+              {(
+                [
+                  {
+                    key: "chat",
+                    label: "主对话",
+                    badge: 0,
+                    badgeAlert: false,
+                    onClick: goMain,
                   },
-                },
-              ].map((tab) => (
-                <button
-                  key={tab.key}
-                  type="button"
-                  onClick={tab.onClick}
-                  aria-current={tab.active}
-                  className="nav-oil-btn mobile-nav-tab nav-slider-item"
-                >
-                  <NavOilIcon
-                    src={tab.iconSrc}
-                    size={26}
-                    active={tab.active}
-                    bounceSeq={navBounceSeq[tab.key]}
-                  />
-                  <span>{tab.label}</span>
-                  {tab.badge > 0 && (
-                    <span
-                      className={`${tab.badgeAlert ? "badge-alert" : "badge-new"} absolute right-2 top-1 z-10`}
-                    >
-                      {tab.badge > 99 ? "99+" : tab.badge}
-                    </span>
-                  )}
-                </button>
-              ))}
+                  {
+                    key: "activity",
+                    label: "活动",
+                    badge: pendingApprovalCount > 0 ? pendingApprovalCount : runningTaskCount,
+                    badgeAlert: pendingApprovalCount > 0,
+                    onClick: goActivity,
+                  },
+                  {
+                    key: "drive",
+                    label: "云盘",
+                    badge: 0,
+                    badgeAlert: false,
+                    onClick: goDrive,
+                  },
+                  {
+                    key: "spaces",
+                    label: "空间",
+                    badge: 0,
+                    badgeAlert: false,
+                    onClick: () => {
+                      bumpNavBounce("spaces");
+                      setOpenArtifact(null);
+                      setView("spaces");
+                    },
+                  },
+                ] as const
+              ).map((tab) => {
+                const isActive = activePrimaryNav === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={tab.onClick}
+                    aria-current={isActive}
+                    className="nav-oil-btn mobile-nav-tab nav-slider-item"
+                  >
+                    <NavOilIcon
+                      src={NAV_ICON_SRC[tab.key]}
+                      size={26}
+                      active={isActive}
+                      bounceSeq={navBounceSeq[tab.key]}
+                    />
+                    <span className="max-w-full truncate">{tab.label}</span>
+                    {tab.badge > 0 && (
+                      <span
+                        className={`${tab.badgeAlert ? "badge-alert" : "badge-new"} absolute right-2 top-1 z-10`}
+                      >
+                        {tab.badge > 99 ? "99+" : tab.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </NavSliderList>
           </nav>
         </div>

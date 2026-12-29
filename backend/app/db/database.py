@@ -321,6 +321,10 @@ def _migrate_multi_tenant(conn: sqlite3.Connection) -> None:
     if "access_expires_at" not in user_cols:
         conn.execute("ALTER TABLE users ADD COLUMN access_expires_at TEXT")
 
+    invite_cols = _table_columns(conn, "invite_codes")
+    if "access_days" not in invite_cols:
+        conn.execute("ALTER TABLE invite_codes ADD COLUMN access_days INTEGER")
+
     task_cols = _table_columns(conn, "tasks")
     if "parent_task_id" not in task_cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT")

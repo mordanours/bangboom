@@ -328,11 +328,33 @@ DUPLICATE_TOOL_CALL_THRESHOLD = 3
 POLLING_DUPLICATE_TOOL_CALL_THRESHOLD = 6
 LARGE_TOOL_RESULT_DEDUP_CHARS = 20_000
 MAX_COMPLETION_GATE_RETRIES = 1
+READ_ONLY_EXPLORATION_SOFT_LIMIT = 10
+READ_ONLY_EXPLORATION_HARD_LIMIT = 16
 COMPLETION_GATE_RETRY_PROMPT = (
-    "你尚未完成落盘，请继续完成，不要以进度汇报收尾；大文件用 read_space_app 的 search/offset 定位"
+    "你尚未完成落盘，请继续完成，不要以进度汇报收尾；"
+    "大文件用 read_space_app 的 search/offset 定位，"
+    "大文档/题库/数据接入微应用优先调用 inject_artifact_into_space_app 服务端直注（勿用 patch 手写大内容）；"
+    f"注意只读探索预算（连续只读达 {READ_ONLY_EXPLORATION_SOFT_LIMIT} 次提醒、达 {READ_ONLY_EXPLORATION_HARD_LIMIT} 次拦截），"
+    "请尽快写入落盘或汇报明确卡点。"
 )
 _POLLING_TOOL_NAMES = frozenset(
     {
+        "pc_companion_status",
+        "pc_browser_status",
+        "pc_browser_snapshot",
+    }
+)
+READ_ONLY_EXPLORATION_TOOL_NAMES = frozenset(
+    {
+        "read_space_app",
+        "read_artifact",
+        "web_search",
+        "web_fetch",
+        "memory_search",
+        "list_vault_credentials",
+        "list_scheduled_jobs",
+        "connector_list",
+        "progress_get_lessons",
         "pc_companion_status",
         "pc_browser_status",
         "pc_browser_snapshot",
@@ -343,6 +365,7 @@ PERSISTENCE_TOOL_NAMES = frozenset(
         "save_artifact",
         "save_space_app",
         "patch_space_app",
+        "inject_artifact_into_space_app",
         "promote_to_space",
         "route_to_space",
         "update_profile_or_memory",
@@ -380,6 +403,7 @@ _PERSISTENCE_STRONG_KEYWORDS = (
     "save_artifact",
     "save_space_app",
     "patch_space_app",
+    "inject_artifact_into_space_app",
     "promote_to_space",
     "route_to_space",
 )
@@ -487,13 +511,34 @@ def _build_duplicate_tool_error(tool_name: str, attempt: int, threshold: int) ->
     )
 
 
+def _build_exploration_soft_warning(consecutive_count: int) -> str:
+    remaining = max(0, READ_ONLY_EXPLORATION_HARD_LIMIT - 1 - consecutive_count)
+    return (
+        f"只读探索预算提醒：当前已连续执行 {consecutive_count} 次只读探索且尚未成功写入"
+        f"（软阈值 {READ_ONLY_EXPLORATION_SOFT_LIMIT}，达 {READ_ONLY_EXPLORATION_HARD_LIMIT} 次将阻止继续只读，剩余 {remaining} 次缓冲）。"
+        "下一步必须立即执行写入落盘（大文档/题库/数据接入微应用优先调用 inject_artifact_into_space_app 服务端直注，"
+        "局部修改用 patch_space_app，新建用 save_space_app，文档用 save_artifact），"
+        "或直接向用户清晰汇报阻塞卡点，不要继续反复探索。"
+    )
+
+
+def _build_exploration_hard_error(tool_name: str, attempt_count: int) -> str:
+    return (
+        f"只读探索预算耗尽：本任务已连续发起 {attempt_count} 次只读探索（硬上限 {READ_ONLY_EXPLORATION_HARD_LIMIT}）"
+        f"且仍未完成写入，已阻止继续调用只读工具 `{tool_name}`。"
+        "请立即执行写入落盘（大文档/题库/数据接入微应用优先调用 inject_artifact_into_space_app 服务端直注，"
+        "局部改动用 patch_space_app，新建用 save_space_app，保存文档用 save_artifact），"
+        "或停止调用工具直接向用户说明卡点原因与缺失信息。"
+    )
+
+
 def _canonical_large_result_fingerprint(result: Any) -> tuple[str, int]:
     """Compute a stable content hash and character length for large-result deduplication."""
     if isinstance(result, dict):
         canonical = {
             k: v
             for k, v in result.items()
-            if k not in {"dev_spec_compact", "mounted_files"}
+            if k not in {"dev_spec_compact", "mounted_files", "exploration_budget_warning", "consecutive_readonly_calls"}
         }
     else:
         canonical = result
@@ -531,7 +576,18 @@ def _build_deduplicated_tool_reference(
         "orig_chars": orig_chars,
     }
     if isinstance(result, dict):
-        for k in ("space_id", "artifact_id", "title", "url", "mode", "total_chars", "total_lines", "saved_artifacts"):
+        for k in (
+            "space_id",
+            "artifact_id",
+            "title",
+            "url",
+            "mode",
+            "total_chars",
+            "total_lines",
+            "saved_artifacts",
+            "consecutive_readonly_calls",
+            "exploration_budget_warning",
+        ):
             if k in result:
                 ref_payload[k] = result[k]
     extra_tip = (
@@ -581,7 +637,7 @@ def _is_persistence_expected_task(
             return True
         if tname == "run_cloud_sandbox":
             sandbox_steps += 1
-    if sandbox_steps >= 2 or len(steps_log) >= 3:
+    if sandbox_steps >= 2:
         return True
 
     return False
@@ -1044,7 +1100,8 @@ def _build_step_continuation_summary(
         summary = str(s.get("summary") or "").strip()[:120]
         lines.append(f"- 第 {s.get('step', '?')} 步 `{tool_name}` [{status}]：{summary or '完成'}")
     lines.append(
-        "请基于已有上下文与上述进度无缝继续执行剩余步骤，直到真正完成最终落盘（如写入空间微应用/保存文档）并交付最终结果，不要重复已完成步骤，也不要仅以进度汇报收尾。"
+        "请基于已有上下文与上述进度无缝继续执行剩余步骤，直到真正完成最终落盘（如用 inject_artifact_into_space_app 服务端直注大文档进微应用、patch_space_app/save_space_app 写入微应用或 save_artifact 保存文档）并交付最终结果；"
+        f"注意只读探索预算（连续只读达 {READ_ONLY_EXPLORATION_SOFT_LIMIT} 次提醒、达 {READ_ONLY_EXPLORATION_HARD_LIMIT} 次拦截），不要重复已完成步骤，也不要仅以进度汇报收尾。"
     )
     return "\n".join(lines)
 
@@ -1123,8 +1180,10 @@ async def _run_agent_task_scoped(
     sandbox_circuit_reason = ""
     tool_call_sig_counts: dict[tuple[str, str], int] = {}
     large_result_registry: dict[str, dict[str, Any]] = {}
+    consecutive_readonly_calls = 0
     completion_gate_retries = 0
     completion_gate_failed = False
+    completion_gate_reason = ""
     completion_gate_error = ""
     if resume_context and str(resume_context.get("action_type") or "") == "run_cloud_sandbox":
         consecutive_sandbox_calls = 1
@@ -1546,6 +1605,7 @@ async def _run_agent_task_scoped(
                                 round_step_limit = round_step_idx + min(8, max(2, turn_max_steps))
                             continue
                         completion_gate_failed = True
+                        completion_gate_reason = "incomplete_narrative"
                         completion_gate_error = (
                             "未完成落盘：模型在自动续跑后仍仅输出进度叙述，未成功调用任何落盘工具"
                         )
@@ -1660,6 +1720,76 @@ async def _run_agent_task_scoped(
                             )
                             break
                     else:
+                        is_readonly_tool = tc.name in READ_ONLY_EXPLORATION_TOOL_NAMES
+                        persistence_expected_now = (
+                            not lean_ollama_app_mode
+                            and _is_persistence_expected_task(
+                                user_prompt_text=user_prompt_text,
+                                space_id=space_id,
+                                attachment_ids=attachment_ids,
+                                steps_log=steps_log,
+                                resume_context=resume_context,
+                            )
+                        )
+                        if is_readonly_tool and persistence_expected_now:
+                            next_readonly = consecutive_readonly_calls + 1
+                            if next_readonly >= READ_ONLY_EXPLORATION_HARD_LIMIT:
+                                consecutive_readonly_calls = next_readonly
+                                hard_msg = _build_exploration_hard_error(tc.name, next_readonly)
+                                record_tool_call(
+                                    tool_name=tc.name,
+                                    success=False,
+                                    is_missing=False,
+                                    user_id=effective_uid,
+                                    error_text=hard_msg,
+                                    task_id=task_id,
+                                    space_id=space_id,
+                                )
+                                ro_step = {
+                                    "step": len(steps_log) + 1,
+                                    "tool": tc.name,
+                                    "args": safe_args,
+                                    "status": "error",
+                                    "summary": hard_msg[:140],
+                                    "ts": config.now_cst_iso(),
+                                }
+                                steps_log.append(ro_step)
+                                bus.publish("tool_start", ro_step)
+                                bus.publish("tool_end", ro_step)
+                                _update_task_steps(
+                                    task_id,
+                                    steps_log,
+                                    total_input_tokens + total_output_tokens,
+                                    user_id=effective_uid,
+                                )
+                                bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc.id,
+                                        "content": json.dumps(
+                                            {
+                                                "ok": False,
+                                                "exploration_budget_exceeded": True,
+                                                "tool": tc.name,
+                                                "consecutive_readonly_calls": next_readonly,
+                                                "soft_limit": READ_ONLY_EXPLORATION_SOFT_LIMIT,
+                                                "hard_limit": READ_ONLY_EXPLORATION_HARD_LIMIT,
+                                                "error": hard_msg,
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                    }
+                                )
+                                logger.warning(
+                                    "Task %s blocked read-only tool %s (consecutive=%d/%d)",
+                                    task_id,
+                                    tc.name,
+                                    next_readonly,
+                                    READ_ONLY_EXPLORATION_HARD_LIMIT,
+                                )
+                                continue
+
                         call_sig = (tc.name, _stable_tool_args_hash(tc.name, tc.arguments))
                         dup_threshold = (
                             POLLING_DUPLICATE_TOOL_CALL_THRESHOLD
@@ -1669,6 +1799,8 @@ async def _run_agent_task_scoped(
                         next_repeat = tool_call_sig_counts.get(call_sig, 0) + 1
                         tool_call_sig_counts[call_sig] = next_repeat
                         if next_repeat >= dup_threshold:
+                            if is_readonly_tool and persistence_expected_now:
+                                consecutive_readonly_calls += 1
                             dup_msg = _build_duplicate_tool_error(tc.name, next_repeat, dup_threshold)
                             record_tool_call(
                                 tool_name=tc.name,
@@ -1697,21 +1829,28 @@ async def _run_agent_task_scoped(
                                 user_id=effective_uid,
                             )
                             bus.publish("progress_updated", build_progress_snapshot(user_id=effective_uid))
+                            dup_payload: dict[str, Any] = {
+                                "ok": False,
+                                "duplicate_call_blocked": True,
+                                "tool": tc.name,
+                                "repeat_count": next_repeat,
+                                "threshold": dup_threshold,
+                                "error": dup_msg,
+                            }
+                            if (
+                                is_readonly_tool
+                                and persistence_expected_now
+                                and consecutive_readonly_calls >= READ_ONLY_EXPLORATION_SOFT_LIMIT
+                            ):
+                                dup_payload["consecutive_readonly_calls"] = consecutive_readonly_calls
+                                dup_payload["exploration_budget_warning"] = _build_exploration_soft_warning(
+                                    consecutive_readonly_calls
+                                )
                             messages.append(
                                 {
                                     "role": "tool",
                                     "tool_call_id": tc.id,
-                                    "content": json.dumps(
-                                        {
-                                            "ok": False,
-                                            "duplicate_call_blocked": True,
-                                            "tool": tc.name,
-                                            "repeat_count": next_repeat,
-                                            "threshold": dup_threshold,
-                                            "error": dup_msg,
-                                        },
-                                        ensure_ascii=False,
-                                    ),
+                                    "content": json.dumps(dup_payload, ensure_ascii=False),
                                 }
                             )
                             logger.warning(
@@ -1740,7 +1879,7 @@ async def _run_agent_task_scoped(
                         step_entry["status"] = "waiting_approval" if result.get("intercepted_by_sentinel") else ("done" if result.get("ok", True) else "error")
                         step_entry["summary"] = str(result.get("message") or result.get("title") or result.get("error") or "完成")[:140]
                         tool_succeeded = bool(result.get("ok", True)) and not result.get("intercepted_by_sentinel")
-                        if tc.name in {"save_space_app", "patch_space_app"} and tool_succeeded:
+                        if tc.name in {"save_space_app", "patch_space_app", "inject_artifact_into_space_app"} and tool_succeeded:
                             saved_space_app_via_tool = True
                             # Reset read_space_app duplicate/dedup caches after app.html is legitimately edited.
                             for k_sig in [k for k in tool_call_sig_counts if k[0] == "read_space_app"]:
@@ -1749,6 +1888,24 @@ async def _run_agent_task_scoped(
                                 large_result_registry.pop(k_hash, None)
                         if tc.name in PERSISTENCE_TOOL_NAMES and tool_succeeded:
                             has_persistence_tool_success = True
+                            consecutive_readonly_calls = 0
+                        elif tc.name in READ_ONLY_EXPLORATION_TOOL_NAMES and not lean_ollama_app_mode:
+                            if _is_persistence_expected_task(
+                                user_prompt_text=user_prompt_text,
+                                space_id=space_id,
+                                attachment_ids=attachment_ids,
+                                steps_log=steps_log,
+                                resume_context=resume_context,
+                            ):
+                                consecutive_readonly_calls += 1
+                                if consecutive_readonly_calls >= READ_ONLY_EXPLORATION_SOFT_LIMIT and isinstance(result, dict):
+                                    result = {
+                                        **result,
+                                        "consecutive_readonly_calls": consecutive_readonly_calls,
+                                        "exploration_budget_warning": _build_exploration_soft_warning(
+                                            consecutive_readonly_calls
+                                        ),
+                                    }
                         if result.get("intercepted_by_sentinel") and not result.get("deduplicated"):
                             waiting_approval = True
                         if tc.name == "run_cloud_sandbox":
@@ -1765,6 +1922,20 @@ async def _run_agent_task_scoped(
                         step_entry["summary"] = str(exc)[:140]
                         if tc.name == "run_cloud_sandbox":
                             consecutive_sandbox_calls += 1
+                        elif tc.name in READ_ONLY_EXPLORATION_TOOL_NAMES and not lean_ollama_app_mode:
+                            if _is_persistence_expected_task(
+                                user_prompt_text=user_prompt_text,
+                                space_id=space_id,
+                                attachment_ids=attachment_ids,
+                                steps_log=steps_log,
+                                resume_context=resume_context,
+                            ):
+                                consecutive_readonly_calls += 1
+                                if consecutive_readonly_calls >= READ_ONLY_EXPLORATION_SOFT_LIMIT:
+                                    result["consecutive_readonly_calls"] = consecutive_readonly_calls
+                                    result["exploration_budget_warning"] = _build_exploration_soft_warning(
+                                        consecutive_readonly_calls
+                                    )
 
                     bus.publish("tool_end", step_entry)
                     while ctx.events:
@@ -1916,6 +2087,31 @@ async def _run_agent_task_scoped(
                 )
                 bus.publish("delta", {"text": fallback_report})
                 final_text_parts.append(fallback_report)
+
+        # Completion gate for step exhaustion: persistence-expected tasks that exhaust steps without
+        # any successful persistence tool MUST be marked failed rather than succeeded.
+        steps_exhausted = ended_with_tool_calls and not waiting_approval and not sandbox_circuit_broken
+        if (
+            steps_exhausted
+            and not lean_ollama_app_mode
+            and not completion_gate_failed
+            and not has_persistence_tool_success
+            and _is_persistence_expected_task(
+                user_prompt_text=user_prompt_text,
+                space_id=space_id,
+                attachment_ids=attachment_ids,
+                steps_log=steps_log,
+                resume_context=resume_context,
+            )
+        ):
+            completion_gate_failed = True
+            completion_gate_reason = "steps_exhausted"
+            completion_gate_error = "未完成落盘：步数耗尽仍未写入"
+            logger.warning(
+                "Task %s failed completion gate due to step exhaustion without persistence (steps=%d)",
+                task_id,
+                len(steps_log),
+            )
 
         final_content = strip_leaked_dsml_markup(
             "\n\n".join(p.strip() for p in final_text_parts if p.strip()).strip()
@@ -2078,9 +2274,14 @@ async def _run_agent_task_scoped(
             final_content = "已处理完成，请查看相关卡片或活动中心。"
 
         if completion_gate_failed:
-            gate_warning = (
-                "\n\n> ⚠️ 未完成落盘：已自动续跑一次，但仍仅输出进度叙述、未执行实际落盘操作，任务已标记为失败。"
-            )
+            if completion_gate_reason == "steps_exhausted":
+                gate_warning = (
+                    "\n\n> ⚠️ 未完成落盘：工具步数与自动续跑已耗尽，仍未成功写入目标文档或空间微应用，任务已标记为失败。"
+                )
+            else:
+                gate_warning = (
+                    "\n\n> ⚠️ 未完成落盘：已自动续跑一次，但仍仅输出进度叙述、未执行实际落盘操作，任务已标记为失败。"
+                )
             bus.publish("delta", {"text": gate_warning})
             final_content = f"{final_content}{gate_warning}"
 

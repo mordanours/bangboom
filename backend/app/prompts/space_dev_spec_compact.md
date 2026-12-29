@@ -33,4 +33,5 @@
 
 ## 5. 内容完整与交付检查清单
 - **内容**：复习/刷题类按「原题 → 解析 → 总结」分块并按题型分组定位；禁 `// 其余省略` 截断，核心关键词 100% 命中；空列表提供中文空状态与一键复位。
+- **大文档/题库注入**：将云盘大文档/题库/数据接入 `app.html` 时，先在源码预留唯一占位符，再优先调用 `inject_artifact_into_space_app` 服务端直注（Markdown/纯文本进 JS 变量用 `format="json_string"`，JSON 数据用 `format="json_raw"`），严禁用 `patch_space_app` 手写大内容。
 - **交付必检**：断网首屏可见 · 内联 style 置顶 · 无阻塞外部 CSS · CDN 3 秒降级 · 懒渲染缓存 · SVG/img 均有 `width`/`height` · 体积 <1MB · 头部 ≤20% · 零横向溢出 · 暖纸 Token 与油画 CSS 近似/暖奶油按钮 · Manifest 合法 · 无 `alert/confirm/prompt` · `localStorage` 全 `try/catch`。

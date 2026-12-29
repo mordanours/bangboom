@@ -728,6 +728,42 @@ TOOL_SPECS: list[ToolSpec] = [
         },
     ),
     ToolSpec(
+        name="inject_artifact_into_space_app",
+        category="空间",
+        permission_level="L1",
+        description=(
+            "【L1】服务端直接读取云盘纯文本文档并注入空间微应用 app.html，大内容不经模型上下文。"
+            "大文档/题库/数据接入微应用优先用本工具，不要用 patch_space_app 手写大内容！"
+            "支持两种定位（二选一，且在 app.html 中必须恰好命中 1 次）："
+            "1) target 精确替换占位字符串；2) anchor + position('before'/'after') 在锚点前后插入。"
+            "format 支持：raw（默认原文直填）、json_string（编码为 JS/JSON 双引号字符串并转义 </，最适合把 Markdown/纯文本题库注入 JS 变量）、"
+            "json_raw（校验并压缩内嵌合法 JSON 对象/数组并转义 </）、html_escaped（HTML 实体转义）。"
+            "落盘前自动校验体积上限（<1MB）并执行沙箱试运行，返回注入前后字符数及占位已消失验证结果。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "space_id": {"type": "string", "description": "可选：目标空间 ID；在专属空间内可留空"},
+                "artifact_id": {"type": "string", "description": "优先：要注入的云盘文档 ID，如 art_xxx"},
+                "artifact_title": {"type": "string", "description": "备选：按文档标题匹配（未传 artifact_id 时生效；歧义时会报错并列出候选）"},
+                "target": {"type": "string", "description": "与 anchor 二选一：app.html 中要替换的精确占位字符串（必须恰好命中 1 次）"},
+                "anchor": {"type": "string", "description": "与 target 二选一：app.html 中的精确锚点字符串（必须恰好命中 1 次），需配合 position 使用"},
+                "position": {
+                    "type": "string",
+                    "enum": ["before", "after"],
+                    "description": "配合 anchor 使用：在锚点之前（before）或之后（after）插入文档内容",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["raw", "json_string", "json_raw", "html_escaped"],
+                    "default": "raw",
+                    "description": "注入格式：raw（默认直填）/ json_string（JS/JSON 字符串转义）/ json_raw（合法 JSON 字面量内嵌）/ html_escaped（HTML 实体转义）",
+                },
+                "summary": {"type": "string", "description": "本次注入说明"},
+            },
+        },
+    ),
+    ToolSpec(
         name="run_cloud_sandbox",
         category="沙箱",
         permission_level="L2",
@@ -1545,6 +1581,37 @@ async def _execute_tool_impl(
         if not res.get("ok"):
             err_preview = "；".join(res.get("errors") or [])[:180]
             return {**res, "error": f"局部 patch 沙箱试运行未通过：{err_preview}"}
+        ctx.events.append(("space_app_updated", {"space_id": target_space, "summary": summary}))
+        return {**res, "summary": summary}
+
+    if name == "inject_artifact_into_space_app":
+        target_space = (str(args.get("space_id") or "").strip() or ctx.current_space_id or "").strip()
+        if not target_space or target_space == "main":
+            return {"ok": False, "error": "请提供有效的 space_id，或在专属空间内调用 inject_artifact_into_space_app"}
+        artifact_id = (str(args.get("artifact_id") or "").strip()) or None
+        artifact_title = (str(args.get("artifact_title") or "").strip()) or None
+        target_val = args.get("target")
+        anchor_val = args.get("anchor")
+        position_val = args.get("position")
+        fmt_val = str(args.get("format") or "raw").strip() or "raw"
+        summary = str(args.get("summary") or "已将文档内容服务端注入空间微应用").strip()
+        try:
+            res = space_app_store.inject_artifact_into_space_app(
+                target_space,
+                artifact_id=artifact_id,
+                artifact_title=artifact_title,
+                target=str(target_val) if target_val is not None else None,
+                anchor=str(anchor_val) if anchor_val is not None else None,
+                position=str(position_val) if position_val is not None else None,
+                fmt=fmt_val,
+                verify=True,
+                user_id=uid,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        if not res.get("ok"):
+            err_preview = "；".join(res.get("errors") or [])[:180]
+            return {**res, "error": f"服务端注入沙箱试运行未通过：{err_preview}"}
         ctx.events.append(("space_app_updated", {"space_id": target_space, "summary": summary}))
         return {**res, "summary": summary}
 

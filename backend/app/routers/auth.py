@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import secrets
 import sqlite3
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
@@ -67,6 +67,7 @@ def _generate_invite_code() -> str:
 
 
 def _serialize_invite(row: sqlite3.Row) -> dict:
+    raw_access_days = row["access_days"]
     return {
         "id": row["id"],
         "code": row["code"],
@@ -74,9 +75,33 @@ def _serialize_invite(row: sqlite3.Row) -> dict:
         "max_uses": int(row["max_uses"]),
         "used_count": int(row["used_count"]),
         "expires_at": row["expires_at"],
+        "access_days": int(raw_access_days) if raw_access_days is not None else None,
         "enabled": bool(row["enabled"]),
         "created_at": row["created_at"],
     }
+
+
+def _compute_initial_access_expires_at(
+    invite_row: sqlite3.Row,
+    now_dt: datetime,
+) -> str | None:
+    """Compute initial users.access_expires_at on registration (Beijing calendar-day semantics).
+
+    1) Invite has access_days -> Beijing registration date + access_days days (valid through that day).
+    2) access_days is NULL but invite has expires_at (e.g. legacy invite) -> inherit expires_at date.
+    3) Both NULL -> None (permanent).
+    """
+    raw_access_days = invite_row["access_days"]
+    if raw_access_days is not None:
+        days = int(raw_access_days)
+        if days > 0:
+            reg_date = now_dt.astimezone(config.CST).date()
+            target_date = reg_date + timedelta(days=days)
+            return config.normalize_access_expires_at(target_date.isoformat())
+    raw_expires_at = invite_row["expires_at"]
+    if raw_expires_at and str(raw_expires_at).strip():
+        return config.normalize_access_expires_at(str(raw_expires_at))
+    return None
 
 
 def _serialize_managed_user(row: sqlite3.Row) -> dict:
@@ -285,7 +310,7 @@ async def register(body: RegisterRequest, request: Request) -> dict:
         conn.execute("BEGIN IMMEDIATE")
         invite_row = conn.execute(
             """
-            SELECT id, max_uses, used_count, expires_at, enabled
+            SELECT id, max_uses, used_count, expires_at, access_days, enabled
             FROM invite_codes
             WHERE UPPER(code) = ?
             """,
@@ -321,6 +346,8 @@ async def register(body: RegisterRequest, request: Request) -> dict:
                 detail="该用户名已被注册",
             )
 
+        initial_access_expires_at = _compute_initial_access_expires_at(invite_row, now_dt)
+
         cur = conn.execute(
             """
             UPDATE invite_codes
@@ -340,10 +367,20 @@ async def register(body: RegisterRequest, request: Request) -> dict:
                 """
                 INSERT INTO users
                 (id, username, display_name, password_hash, role, enabled,
-                 quota_cny, used_cny, created_at, updated_at, last_login_at)
-                VALUES (?, ?, ?, ?, 'user', 1, ?, 0.0, ?, ?, ?)
+                 quota_cny, used_cny, access_expires_at, created_at, updated_at, last_login_at)
+                VALUES (?, ?, ?, ?, 'user', 1, ?, 0.0, ?, ?, ?, ?)
                 """,
-                (uid, username, display_name, pw_hash, DEFAULT_USER_QUOTA_CNY, now_iso, now_iso, now_iso),
+                (
+                    uid,
+                    username,
+                    display_name,
+                    pw_hash,
+                    DEFAULT_USER_QUOTA_CNY,
+                    initial_access_expires_at,
+                    now_iso,
+                    now_iso,
+                    now_iso,
+                ),
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(
@@ -354,6 +391,7 @@ async def register(body: RegisterRequest, request: Request) -> dict:
     provision_user_defaults(uid)
     clear_login_failures(ip)
     token = create_access_token(uid, role="user", username=username)
+    expiry = config.evaluate_access_expiry(initial_access_expires_at, role="user", now=now_dt)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -363,9 +401,9 @@ async def register(body: RegisterRequest, request: Request) -> dict:
             "username": username,
             "display_name": display_name,
             "role": "user",
-            "access_expires_at": None,
-            "access_expired": False,
-            "access_remaining_days": None,
+            "access_expires_at": expiry["access_expires_at"],
+            "access_expired": expiry["access_expired"],
+            "access_remaining_days": expiry["access_remaining_days"],
         },
     }
 
@@ -423,7 +461,7 @@ async def list_invites(_admin: dict = Depends(require_admin)) -> dict:
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT id, code, label, max_uses, used_count, expires_at, enabled, created_at
+            SELECT id, code, label, max_uses, used_count, expires_at, access_days, enabled, created_at
             FROM invite_codes
             ORDER BY created_at DESC
             """
@@ -443,6 +481,7 @@ async def create_invite(
         if body.expires_days is not None
         else None
     )
+    access_days = int(body.access_days) if body.access_days is not None else None
     invite_id = new_id("inv")
     label = body.label.strip()[:80]
     with get_conn() as conn:
@@ -464,14 +503,14 @@ async def create_invite(
         conn.execute(
             """
             INSERT INTO invite_codes
-            (id, code, label, created_by, max_uses, used_count, expires_at, enabled, created_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?, 1, ?)
+            (id, code, label, created_by, max_uses, used_count, expires_at, access_days, enabled, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?, 1, ?)
             """,
-            (invite_id, code, label, admin["user_id"], body.max_uses, expires_at, now_iso),
+            (invite_id, code, label, admin["user_id"], body.max_uses, expires_at, access_days, now_iso),
         )
         row = conn.execute(
             """
-            SELECT id, code, label, max_uses, used_count, expires_at, enabled, created_at
+            SELECT id, code, label, max_uses, used_count, expires_at, access_days, enabled, created_at
             FROM invite_codes
             WHERE id = ?
             """,

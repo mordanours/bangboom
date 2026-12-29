@@ -36,6 +36,7 @@ export interface InviteCodeItem {
   max_uses: number;
   used_count: number;
   expires_at: string | null;
+  access_days: number | null;
   enabled: boolean;
   created_at: string;
 }

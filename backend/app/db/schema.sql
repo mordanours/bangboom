@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS invite_codes (
     max_uses    INTEGER NOT NULL DEFAULT 1,
     used_count  INTEGER NOT NULL DEFAULT 0,
     expires_at  TEXT,
+    access_days INTEGER,
     enabled     INTEGER NOT NULL DEFAULT 1,
     created_at  TEXT NOT NULL
 );

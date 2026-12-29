@@ -293,10 +293,23 @@ class TestAccessExpiryHelpersAndMigration(unittest.TestCase):
                 updated_at TEXT NOT NULL,
                 last_login_at TEXT
             );
+            CREATE TABLE invite_codes (
+                id TEXT PRIMARY KEY,
+                code TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL DEFAULT '',
+                created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                used_count INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
             INSERT INTO users (id, username, display_name, password_hash, role, enabled, quota_cny, used_cny, created_at, updated_at)
             VALUES ('usr_admin', 'admin', '管理员', '', 'admin', 1, NULL, 0.0, '{now}', '{now}');
             INSERT INTO users (id, username, display_name, password_hash, role, enabled, quota_cny, used_cny, created_at, updated_at)
             VALUES ('usr_legacy1', 'bob', 'Bob', 'hash', 'user', 1, 3.0, 0.0, '{now}', '{now}');
+            INSERT INTO invite_codes (id, code, label, created_by, max_uses, used_count, expires_at, enabled, created_at)
+            VALUES ('inv_legacy1', 'BB-LEGA-CY01', '存量码', 'usr_admin', 5, 0, '2027-01-15T12:00:00+08:00', 1, '{now}');
             """
         )
         conn.commit()
@@ -304,13 +317,20 @@ class TestAccessExpiryHelpersAndMigration(unittest.TestCase):
 
         database.init_db()
         with database.get_conn() as conn2:
-            cols = {r["name"] for r in conn2.execute("PRAGMA table_info(users)").fetchall()}
-            self.assertIn("access_expires_at", cols)
+            user_cols = {r["name"] for r in conn2.execute("PRAGMA table_info(users)").fetchall()}
+            self.assertIn("access_expires_at", user_cols)
+            invite_cols = {r["name"] for r in conn2.execute("PRAGMA table_info(invite_codes)").fetchall()}
+            self.assertIn("access_days", invite_cols)
             bob = conn2.execute(
                 "SELECT access_expires_at, enabled FROM users WHERE id = 'usr_legacy1'"
             ).fetchone()
             self.assertIsNone(bob["access_expires_at"])
             self.assertEqual(bob["enabled"], 1)
+            inv = conn2.execute(
+                "SELECT access_days, expires_at FROM invite_codes WHERE id = 'inv_legacy1'"
+            ).fetchone()
+            self.assertIsNone(inv["access_days"])
+            self.assertEqual(inv["expires_at"], "2027-01-15T12:00:00+08:00")
 
 
 class TestMemberAccessExpiryAPIAndGating(unittest.TestCase):
@@ -608,6 +628,152 @@ class TestMemberAccessExpiryAPIAndGating(unittest.TestCase):
             self.assertEqual(resp.content, "ok")
         finally:
             self.llm_router.ADAPTERS["openai"] = orig_adapter
+
+    def test_invite_registration_auto_sets_access_expiry_three_modes_and_admin_override(self) -> None:
+        self.sec.reset_rate_limiter()
+        fake_req = types.SimpleNamespace(
+            client=types.SimpleNamespace(host="127.0.0.1"),
+            headers={},
+        )
+        today_cst = config.now_cst().date()
+
+        # Mode 1: invite with explicit access_days (e.g. 14 days, expires_days=7)
+        inv1 = asyncio.run(
+            self.auth_router.create_invite(
+                self.schemas.InviteCreateRequest(
+                    label="试用14天",
+                    max_uses=2,
+                    expires_days=7,
+                    access_days=14,
+                ),
+                self.admin_ctx,
+            )
+        )
+        self.assertEqual(inv1["access_days"], 14)
+        self.assertIsNotNone(inv1["expires_at"])
+
+        reg1 = asyncio.run(
+            self.auth_router.register(
+                self.schemas.RegisterRequest(
+                    username="user_days14",
+                    password="password123",
+                    display_name="Days14",
+                    invite_code=inv1["code"],
+                ),
+                fake_req,
+            )
+        )
+        expected_ymd1 = (today_cst + timedelta(days=14)).isoformat()
+        expected_iso1 = f"{expected_ymd1}T23:59:59+08:00"
+        self.assertEqual(reg1["user"]["access_expires_at"], expected_iso1)
+        self.assertFalse(reg1["user"]["access_expired"])
+        self.assertEqual(reg1["user"]["access_remaining_days"], 14)
+        db_u1 = self.sec.get_user_by_id(reg1["user"]["id"])
+        assert db_u1 is not None
+        self.assertEqual(db_u1["access_expires_at"], expected_iso1)
+
+        # Mode 2: legacy / unset access_days with expires_at set -> inherits expires_at Beijing date
+        inv2 = asyncio.run(
+            self.auth_router.create_invite(
+                self.schemas.InviteCreateRequest(
+                    label="存量继承截止日",
+                    max_uses=2,
+                    expires_days=5,
+                    access_days=None,
+                ),
+                self.admin_ctx,
+            )
+        )
+        self.assertIsNone(inv2["access_days"])
+        self.assertIsNotNone(inv2["expires_at"])
+        expected_iso2 = config.normalize_access_expires_at(inv2["expires_at"])
+
+        reg2 = asyncio.run(
+            self.auth_router.register(
+                self.schemas.RegisterRequest(
+                    username="user_inherit",
+                    password="password123",
+                    display_name="Inherit",
+                    invite_code=inv2["code"],
+                ),
+                fake_req,
+            )
+        )
+        self.assertEqual(reg2["user"]["access_expires_at"], expected_iso2)
+        self.assertFalse(reg2["user"]["access_expired"])
+        self.assertEqual(reg2["user"]["access_remaining_days"], 5)
+        db_u2 = self.sec.get_user_by_id(reg2["user"]["id"])
+        assert db_u2 is not None
+        self.assertEqual(db_u2["access_expires_at"], expected_iso2)
+
+        # Mode 3: both access_days and expires_at are NULL -> permanent
+        inv3 = asyncio.run(
+            self.auth_router.create_invite(
+                self.schemas.InviteCreateRequest(
+                    label="长期码",
+                    max_uses=2,
+                    expires_days=None,
+                    access_days=None,
+                ),
+                self.admin_ctx,
+            )
+        )
+        self.assertIsNone(inv3["expires_at"])
+        self.assertIsNone(inv3["access_days"])
+
+        reg3 = asyncio.run(
+            self.auth_router.register(
+                self.schemas.RegisterRequest(
+                    username="user_forever",
+                    password="password123",
+                    display_name="Forever",
+                    invite_code=inv3["code"],
+                ),
+                fake_req,
+            )
+        )
+        self.assertIsNone(reg3["user"]["access_expires_at"])
+        self.assertFalse(reg3["user"]["access_expired"])
+        self.assertIsNone(reg3["user"]["access_remaining_days"])
+        db_u3 = self.sec.get_user_by_id(reg3["user"]["id"])
+        assert db_u3 is not None
+        self.assertIsNone(db_u3["access_expires_at"])
+
+        # list_invites exposes access_days for all created invites
+        listed_invites = asyncio.run(self.auth_router.list_invites(self.admin_ctx))["invites"]
+        by_code = {item["code"]: item for item in listed_invites}
+        self.assertEqual(by_code[inv1["code"]]["access_days"], 14)
+        self.assertIsNone(by_code[inv2["code"]]["access_days"])
+        self.assertIsNone(by_code[inv3["code"]]["access_days"])
+
+        # Admin subsequently modifies user_days14 expiry -> admin value stays authoritative
+        override_ymd = (today_cst + timedelta(days=60)).isoformat()
+        updated = asyncio.run(
+            self.auth_router.update_user(
+                reg1["user"]["id"],
+                self.schemas.UserUpdateRequest(access_expires_at=override_ymd),
+                self.admin_ctx,
+            )
+        )
+        self.assertEqual(updated["access_expires_at"], f"{override_ymd}T23:59:59+08:00")
+        self.assertEqual(updated["access_remaining_days"], 60)
+
+        # Registering another user with the same invite code does not overwrite the first user's admin-edited expiry
+        reg1b = asyncio.run(
+            self.auth_router.register(
+                self.schemas.RegisterRequest(
+                    username="user_days14_b",
+                    password="password123",
+                    display_name="Days14B",
+                    invite_code=inv1["code"],
+                ),
+                fake_req,
+            )
+        )
+        self.assertEqual(reg1b["user"]["access_expires_at"], expected_iso1)
+        db_u1_after = self.sec.get_user_by_id(reg1["user"]["id"])
+        assert db_u1_after is not None
+        self.assertEqual(db_u1_after["access_expires_at"], f"{override_ymd}T23:59:59+08:00")
 
 
 if __name__ == "__main__":

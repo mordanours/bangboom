@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import html as html_mod
 import json
 import re
 from pathlib import Path
@@ -8,9 +9,11 @@ from typing import Any
 
 from app import config
 from app.db.database import get_conn
+from app.services.artifacts_store import _is_text_artifact, resolve_safe_path
 from app.services.space_app_verifier import verify_space_app_html
 
 _MAX_APP_HTML_BYTES = 1_000_000
+INJECT_ARTIFACT_FORMATS = frozenset({"raw", "json_string", "json_raw", "html_escaped"})
 LARGE_APP_INDEX_THRESHOLD = 30_000
 DEFAULT_READ_APP_LIMIT = 6_000
 MIN_READ_APP_LIMIT = 200
@@ -451,6 +454,252 @@ def patch_space_app(
         "applied_edits": len(edits),
         "replacements": applied,
         "verification": verification,
+    }
+
+
+def _resolve_injectable_artifact(
+    *,
+    uid: str,
+    space_id: str,
+    artifact_id: str | None = None,
+    artifact_title: str | None = None,
+) -> dict[str, Any]:
+    """Resolve an artifact owned by uid via exact artifact_id (preferred) or unambiguous title match."""
+    clean_id = str(artifact_id or "").strip()
+    clean_title = str(artifact_title or "").strip()
+    if not clean_id and not clean_title:
+        raise ValueError("必须提供 artifact_id（优先）或 artifact_title")
+
+    with get_conn() as conn:
+        if clean_id:
+            row = conn.execute(
+                "SELECT * FROM artifacts WHERE id = ? AND user_id = ?",
+                (clean_id, uid),
+            ).fetchone()
+            if not row:
+                raise FileNotFoundError(f"文档不存在或无权访问：{clean_id}")
+            return dict(row)
+
+        rows = conn.execute(
+            "SELECT * FROM artifacts WHERE user_id = ? ORDER BY updated_at DESC",
+            (uid,),
+        ).fetchall()
+
+    all_recs = [dict(r) for r in rows]
+    target_lower = clean_title.lower()
+
+    def _scope_label(rec: dict[str, Any]) -> str:
+        sid = rec.get("space_id")
+        if sid == space_id:
+            return "当前空间"
+        if not sid:
+            return "主云盘"
+        return f"空间 {sid}"
+
+    def _format_candidates(candidates: list[dict[str, Any]]) -> str:
+        items = [
+            f"`{c['id']}`《{c['title']}》（{_scope_label(c)}，{int(c.get('size_bytes') or 0)} 字节）"
+            for c in candidates[:10]
+        ]
+        suffix = f" 等共 {len(candidates)} 份" if len(candidates) > 10 else ""
+        return "；".join(items) + suffix
+
+    tiers = [
+        [r for r in all_recs if r.get("space_id") == space_id and str(r.get("title") or "").strip().lower() == target_lower],
+        [r for r in all_recs if str(r.get("title") or "").strip().lower() == target_lower],
+        [r for r in all_recs if r.get("space_id") == space_id and target_lower in str(r.get("title") or "").strip().lower()],
+        [r for r in all_recs if target_lower in str(r.get("title") or "").strip().lower()],
+    ]
+    for matches in tiers:
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(
+                f"标题「{clean_title}」匹配到多个候选文档，存在歧义，请改用精确的 artifact_id 指定："
+                + _format_candidates(matches)
+            )
+
+    available_hint = (
+        f" 当前可用文档：{_format_candidates(all_recs[:6])}"
+        if all_recs
+        else " 当前用户云盘暂无文档。"
+    )
+    raise FileNotFoundError(f"未找到标题匹配「{clean_title}」的文档。{available_hint}")
+
+
+def _format_artifact_for_injection(raw_text: str, fmt: str) -> str:
+    if fmt == "raw":
+        return raw_text
+    if fmt == "json_string":
+        return json.dumps(raw_text, ensure_ascii=False).replace("</", "<\\/")
+    if fmt == "json_raw":
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"format='json_raw' 要求文档内容是合法 JSON，解析失败：{exc}。"
+                "若文档为 Markdown/纯文本，请改用 format='json_string' 或 'raw'。"
+            ) from exc
+        return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    if fmt == "html_escaped":
+        return html_mod.escape(raw_text, quote=False)
+    raise ValueError(
+        f"不支持的 format: {fmt!r}，可选值：{', '.join(sorted(INJECT_ARTIFACT_FORMATS))}"
+    )
+
+
+def inject_artifact_into_space_app(
+    space_id: str,
+    *,
+    artifact_id: str | None = None,
+    artifact_title: str | None = None,
+    target: str | None = None,
+    anchor: str | None = None,
+    position: str | None = None,
+    fmt: str = "raw",
+    verify: bool = True,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """Read an artifact server-side and inject its full content directly into a Space's app.html."""
+    uid = _resolve_uid(user_id)
+    space = _load_space_row(space_id, user_id=uid)
+    app_path = get_space_app_path(space["slug"], user_id=uid)
+    if not app_path.exists():
+        raise FileNotFoundError("当前空间尚无 app.html，请先调用 save_space_app 创建基础页面")
+
+    fmt_clean = str(fmt or "raw").strip().lower()
+    if fmt_clean not in INJECT_ARTIFACT_FORMATS:
+        raise ValueError(
+            f"不支持的 format: {fmt!r}，可选值：{', '.join(sorted(INJECT_ARTIFACT_FORMATS))}"
+        )
+
+    target_str = str(target) if target is not None else ""
+    anchor_str = str(anchor) if anchor is not None else ""
+    pos_str = str(position).strip().lower() if position is not None else ""
+
+    if target_str and anchor_str:
+        raise ValueError("target 与 anchor+position 只能二选一，请不要同时传入")
+    if not target_str and not anchor_str:
+        raise ValueError("必须提供 target（要替换的精确占位字符串）或 anchor + position（before/after）")
+    if target_str and pos_str:
+        raise ValueError("使用 target 精确替换时请勿同时传 position；若需在锚点前后插入请改用 anchor + position")
+    if anchor_str and pos_str not in {"before", "after"}:
+        raise ValueError("使用 anchor 注入时，position 必须为 'before' 或 'after'")
+
+    rec = _resolve_injectable_artifact(
+        uid=uid,
+        space_id=space_id,
+        artifact_id=artifact_id,
+        artifact_title=artifact_title,
+    )
+    abs_path = resolve_safe_path(rec["rel_path"], user_id=uid)
+    if not abs_path.exists():
+        raise FileNotFoundError(f"文档底层文件缺失：{rec['rel_path']}")
+    if not _is_text_artifact(abs_path.name, rec["mime_type"]):
+        raise ValueError(
+            f"文档「{rec['title']}」（{rec['id']}）为非纯文本格式（{rec['mime_type']}），无法直接注入 app.html；"
+            "请先用 run_cloud_sandbox 解析并写入 ./out/<文件名>（如 .json/.md/.txt）后再调用本工具注入。"
+        )
+    raw_bytes = abs_path.read_bytes()
+    if len(raw_bytes) > _MAX_APP_HTML_BYTES:
+        raise ValueError(
+            f"文档「{rec['title']}」体积过大（{len(raw_bytes)} 字节），已超过微应用 1MB（{_MAX_APP_HTML_BYTES} 字节）上限。"
+        )
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    formatted = _format_artifact_for_injection(raw_text, fmt_clean)
+
+    original = app_path.read_text(encoding="utf-8")
+    needle = target_str if target_str else anchor_str
+    needle_label = "target 占位符" if target_str else "anchor 锚点"
+    count = original.count(needle)
+    snippet = needle.replace("\n", "\\n")[:100]
+    if count == 0:
+        raise ValueError(
+            f"{needle_label}在 app.html 中命中 0 次（未找到：「{snippet}」）。"
+            "请先调用 read_space_app(search=\"关键词\") 确认 app.html 中的精确原文后重试。"
+        )
+    if count > 1:
+        raise ValueError(
+            f"{needle_label}在 app.html 中命中 {count} 次（要求恰好命中 1 次：「{snippet}」）。"
+            "请先调用 read_space_app(search=\"关键词\") 查看各处上下文，包含更多前后文或改用唯一占位符后重试。"
+        )
+
+    if target_str:
+        updated = original.replace(target_str, formatted, 1)
+        mode = "replace_target"
+    elif pos_str == "before":
+        idx = original.find(anchor_str)
+        updated = original[:idx] + formatted + original[idx:]
+        mode = "insert_before"
+    else:
+        idx = original.find(anchor_str)
+        end_idx = idx + len(anchor_str)
+        updated = original[:end_idx] + formatted + original[end_idx:]
+        mode = "insert_after"
+
+    before_bytes = len(original.encode("utf-8"))
+    after_bytes = len(updated.encode("utf-8"))
+    if after_bytes > _MAX_APP_HTML_BYTES:
+        raise ValueError(
+            f"注入后的 app.html 体积（{after_bytes} 字节）超过 1MB（{_MAX_APP_HTML_BYTES} 字节）上限，原文件未修改。"
+        )
+
+    verification = verify_space_app_html(updated)
+    if verify and not verification["ok"]:
+        return {
+            "ok": False,
+            "space_id": space_id,
+            "has_app": True,
+            "artifact_id": rec["id"],
+            "artifact_title": rec["title"],
+            "format": fmt_clean,
+            "verification_failed": True,
+            "verification": verification,
+            "errors": verification["errors"],
+            "warnings": verification["warnings"],
+            "hint": (
+                "服务端注入后的沙箱试运行未通过，原 app.html 未被修改。"
+                "若将 Markdown/纯文本注入 JS 变量，请改用 format='json_string'；"
+                "若注入 JSON 数组/对象，请改用 format='json_raw'。"
+            ),
+        }
+
+    app_path.write_text(updated, encoding="utf-8")
+    now = config.now_cst_iso()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE spaces SET updated_at = ? WHERE id = ? AND user_id = ?",
+            (now, space_id, uid),
+        )
+
+    placeholder_removed = (target_str not in updated) if target_str else None
+    anchor_preserved = (anchor_str in updated) if anchor_str else None
+    verify_note = (
+        "原占位符已验证消失"
+        if placeholder_removed is True
+        else (f"锚点已保留（{mode}）" if anchor_preserved else "已完成写入")
+    )
+    return {
+        "ok": True,
+        "space_id": space_id,
+        "has_app": bool(updated.strip()),
+        "artifact_id": rec["id"],
+        "artifact_title": rec["title"],
+        "format": fmt_clean,
+        "mode": mode,
+        "before_chars": len(original),
+        "after_chars": len(updated),
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "artifact_chars": len(raw_text),
+        "injected_chars": len(formatted),
+        "placeholder_removed": placeholder_removed,
+        "anchor_preserved": anchor_preserved,
+        "verification": verification,
+        "message": (
+            f"已将文档「{rec['title']}」（{rec['id']}，{len(raw_text)} 字符）按 {fmt_clean} 格式服务端注入 app.html："
+            f"{len(original)} -> {len(updated)} 字符（{verify_note}）。"
+        ),
     }
 
 
