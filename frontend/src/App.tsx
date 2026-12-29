@@ -13,6 +13,7 @@ import {
 import { ApiError, api, getToken, setToken } from "./lib/api";
 import { formatWhen } from "./lib/format";
 import type {
+  ActiveChatTask,
   ActivityBadgeResponse,
   ActivityResponse,
   ApprovalGrantScope,
@@ -79,6 +80,7 @@ export default function App() {
   }, []);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [activeChatTask, setActiveChatTask] = useState<ActiveChatTask | null>(null);
   const [spaces, setSpaces] = useState<SpaceItem[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
@@ -94,6 +96,7 @@ export default function App() {
   const [resumeEpoch, setResumeEpoch] = useState(0);
   const activeSpaceIdRef = useRef<string | null>(null);
   activeSpaceIdRef.current = activeSpaceId;
+  const messagesReqSeqRef = useRef(0);
   const resumeInFlightRef = useRef(false);
   const lastResumeAtRef = useRef(0);
   const lastBadgeRef = useRef<ActivityBadgeResponse>({
@@ -121,7 +124,9 @@ export default function App() {
   } | null>(null);
 
   const clearTenantState = useCallback(() => {
+    messagesReqSeqRef.current += 1;
     setMessages([]);
+    setActiveChatTask(null);
     setSpaces([]);
     setArtifacts([]);
     setActivity(null);
@@ -190,6 +195,20 @@ export default function App() {
     };
     setActivityBadge(nextBadge);
     lastBadgeRef.current = nextBadge;
+    setActiveChatTask((prev) => {
+      if (!prev) return prev;
+      for (const t of actRes.tasks) {
+        if (t.id === prev.id) {
+          const hasRunningChild = (t.resumed_tasks || []).some((r) => r.status === "running");
+          return t.status === "running" || hasRunningChild ? prev : null;
+        }
+        const child = (t.resumed_tasks || []).find((r) => r.id === prev.id);
+        if (child) {
+          return child.status === "running" ? prev : null;
+        }
+      }
+      return prev;
+    });
   }, []);
 
   const refreshGlobal = useCallback(async () => {
@@ -217,9 +236,14 @@ export default function App() {
   }, [clearTenantState, syncActivity]);
 
   const refreshMessages = useCallback(async (spaceId: string | null) => {
+    const reqSeq = ++messagesReqSeqRef.current;
     try {
       const res = await api.getMessages(spaceId);
+      if (reqSeq !== messagesReqSeqRef.current || activeSpaceIdRef.current !== spaceId) {
+        return;
+      }
       setMessages(res.messages);
+      setActiveChatTask(res.active_task ?? null);
     } catch {
       // ignore
     }
@@ -258,10 +282,10 @@ export default function App() {
   }, [authed, refreshGlobal]);
 
   useEffect(() => {
-    if (!authed) return;
-    refreshMessages(activeSpaceId);
-    refreshSpaceDetail(activeSpaceId);
-  }, [authed, activeSpaceId, refreshMessages, refreshSpaceDetail]);
+    if (!authed || view !== "chat") return;
+    void refreshMessages(activeSpaceId);
+    void refreshSpaceDetail(activeSpaceId);
+  }, [authed, view, activeSpaceId, refreshMessages, refreshSpaceDetail]);
 
   const refreshActivityAndApprovals = useCallback(
     async (opts?: { refreshMessages?: boolean; refreshSpace?: boolean }) => {
@@ -405,15 +429,39 @@ export default function App() {
           badge.running_tasks < prev.running_tasks ||
           badge.waiting_approval_tasks < prev.waiting_approval_tasks;
         const newApprovalArrived = badge.pending_approvals > prev.pending_approvals;
+        const runningTaskStarted = badge.running_tasks > prev.running_tasks;
         setActivityBadge(badge);
         lastBadgeRef.current = badge;
         setProgress(progRes);
+        let latestActivity: ActivityResponse | null = null;
         if (changed || hasActiveWork) {
           const actRes = await api.getActivity();
-          if (!cancelled) syncActivity(actRes);
+          if (!cancelled) {
+            latestActivity = actRes;
+            syncActivity(actRes);
+          }
         }
-        if (!cancelled && (approvalOrTaskResolved || newApprovalArrived)) {
-          void refreshMessages(activeSpaceId);
+        const hasUnattachedRunningTaskHere =
+          view === "chat" &&
+          !isStreamingTask &&
+          Boolean(
+            latestActivity?.tasks.some(
+              (t) =>
+                t.status === "running" &&
+                t.kind === "chat_agent" &&
+                (t.space_id || null) === activeSpaceId
+            )
+          );
+        if (
+          !cancelled &&
+          (approvalOrTaskResolved ||
+            newApprovalArrived ||
+            runningTaskStarted ||
+            hasUnattachedRunningTaskHere)
+        ) {
+          if (view === "chat") {
+            void refreshMessages(activeSpaceId);
+          }
           if (approvalOrTaskResolved) {
             void refreshSpaceDetail(activeSpaceId);
           }
@@ -436,6 +484,7 @@ export default function App() {
     view,
     activeSpaceId,
     hasActiveWork,
+    isStreamingTask,
     clearTenantState,
     syncActivity,
     refreshMessages,
@@ -724,10 +773,31 @@ export default function App() {
     </div>
   );
 
+  const resolvedActiveSpace = activeSpaceId
+    ? activeSpaceDetail?.id === activeSpaceId
+      ? activeSpaceDetail
+      : spaces.find((s) => s.id === activeSpaceId) ?? null
+    : null;
+  const scopedActiveChatTask =
+    activeChatTask && (activeChatTask.space_id || null) === activeSpaceId
+      ? activeChatTask
+      : null;
+
   const chatWorkspaceEl = (
     <ChatWorkspace
-      space={activeSpaceId ? activeSpaceDetail : null}
+      space={resolvedActiveSpace}
+      spaceId={activeSpaceId}
       messages={messages}
+      activeTask={scopedActiveChatTask}
+      onActiveTaskChange={(task) => {
+        setActiveChatTask((prev) => {
+          if (task) return task;
+          if (prev && (prev.space_id || null) === activeSpaceIdRef.current) {
+            return null;
+          }
+          return prev;
+        });
+      }}
       onMessagesChange={setMessages}
       onOpenArtifact={handleOpenArtifact}
       onEnterSpace={handleEnterSpace}

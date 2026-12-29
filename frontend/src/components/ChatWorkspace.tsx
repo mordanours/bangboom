@@ -21,6 +21,7 @@ import {
 import { ApiError, api, subscribeTaskStream } from "../lib/api";
 import { formatBytes, formatClock, formatDuration, formatWhen } from "../lib/format";
 import type {
+  ActiveChatTask,
   ApprovalGrantScope,
   ApprovalItem,
   ApprovalResolveResult,
@@ -46,7 +47,10 @@ const SSE_RESUME_STALE_MS = 3_000;
 
 interface Props {
   space: SpaceItem | null;
+  spaceId?: string | null;
   messages: ChatMessage[];
+  activeTask?: ActiveChatTask | null;
+  onActiveTaskChange?: (task: ActiveChatTask | null) => void;
   onMessagesChange: (updater: (prev: ChatMessage[]) => ChatMessage[]) => void;
   onOpenArtifact: (artifactId: string) => void;
   onEnterSpace: (spaceId: string) => void;
@@ -176,7 +180,10 @@ function ToolStepList({ steps }: { steps: ToolStep[] }) {
 
 export function ChatWorkspace({
   space,
+  spaceId,
   messages,
+  activeTask,
+  onActiveTaskChange,
   onMessagesChange,
   onOpenArtifact,
   onEnterSpace,
@@ -222,17 +229,20 @@ export function ChatWorkspace({
   } | null>(null);
   const [stickyUnattachedIds, setStickyUnattachedIds] = useState<string[]>([]);
   const [turnSteps, setTurnSteps] = useState<Record<string, ToolStep[]>>({});
+  const currentSpaceId = spaceId !== undefined ? spaceId : space?.id || null;
   const [elapsedSec, setElapsedSec] = useState(0);
+  const streamStartedAtRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!sending) {
       setElapsedSec(0);
       return;
     }
-    const startedAt = Date.now();
-    setElapsedSec(0);
+    const startedAt = streamStartedAtRef.current ?? Date.now();
+    setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
     const timer = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+      const base = streamStartedAtRef.current ?? startedAt;
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - base) / 1000)));
     }, 1000);
     return () => window.clearInterval(timer);
   }, [sending]);
@@ -274,8 +284,11 @@ export function ChatWorkspace({
   const wasHiddenSinceActivityRef = useRef(false);
   const inBackoffRef = useRef(false);
   const wakeReconnectRef = useRef<((reason: "resume" | "cancel") => void) | null>(null);
+  const completedTaskIdsRef = useRef<Set<string>>(new Set());
   const onStreamingChangeRef = useRef(onStreamingChange);
   onStreamingChangeRef.current = onStreamingChange;
+  const onActiveTaskChangeRef = useRef(onActiveTaskChange);
+  onActiveTaskChangeRef.current = onActiveTaskChange;
 
   sendingRef.current = sending;
 
@@ -379,12 +392,22 @@ export function ChatWorkspace({
     setContinuingStatus(null);
     setStreamReconnecting(null);
     setStreamDisconnected(false);
+    setStreamStalled(false);
     setStreamError(null);
+    setStreamText("");
+    setStreamReasoning("");
+    setReasoningExpanded(false);
+    setToolStreamProgress(null);
+    setStreamSteps([]);
+    streamStepsRef.current = [];
+    setSending(false);
+    sendingRef.current = false;
+    streamStartedAtRef.current = null;
     setBannerExpandedId(null);
     pendingResumeTaskIdRef.current = null;
     lastDisconnectedTaskIdRef.current = null;
     scrollToBottom();
-  }, [space?.id]);
+  }, [currentSpaceId]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -404,7 +427,7 @@ export function ChatWorkspace({
       abortRef.current?.abort();
       recogRef.current?.stop();
     };
-  }, [space?.id]);
+  }, [currentSpaceId]);
 
   useEffect(() => {
     return () => {
@@ -461,7 +484,7 @@ export function ChatWorkspace({
     setUploading(true);
     try {
       for (const file of Array.from(files)) {
-        const art = await api.uploadArtifact(file, space?.id || null);
+        const art = await api.uploadArtifact(file, currentSpaceId);
         setPendingUploadIds((prev) => [...prev, { id: art.id, title: art.title }]);
       }
       onSpaceOrDataMutated();
@@ -502,7 +525,13 @@ export function ChatWorkspace({
       }
     });
 
-  const attachTaskStream = async (taskId: string) => {
+  const attachTaskStream = async (
+    taskId: string,
+    options?: { startedAt?: string | null }
+  ) => {
+    if (activeTaskIdRef.current === taskId && sendingRef.current) {
+      return;
+    }
     const sessionId = ++streamSessionIdRef.current;
     activeTaskIdRef.current = taskId;
     lastDisconnectedTaskIdRef.current = null;
@@ -510,6 +539,10 @@ export function ChatWorkspace({
     wakeReconnectRef.current?.("cancel");
     wakeReconnectRef.current = null;
     abortRef.current?.abort();
+
+    const parsedStart = options?.startedAt ? Date.parse(options.startedAt) : NaN;
+    streamStartedAtRef.current = Number.isFinite(parsedStart) ? parsedStart : Date.now();
+    setElapsedSec(Math.max(0, Math.floor((Date.now() - streamStartedAtRef.current) / 1000)));
 
     stickRef.current = true;
     setAtBottom(true);
@@ -663,6 +696,8 @@ export function ChatWorkspace({
                 }
               } else if (event === "done") {
                 receivedTerminal = true;
+                completedTaskIdsRef.current.add(taskId);
+                onActiveTaskChangeRef.current?.(null);
                 const msg = data.message as unknown as ChatMessage | undefined;
                 if (msg) {
                   const finished = streamStepsRef.current;
@@ -694,6 +729,8 @@ export function ChatWorkspace({
                 onSpaceOrDataMutated();
               } else if (event === "error") {
                 receivedTerminal = true;
+                completedTaskIdsRef.current.add(taskId);
+                onActiveTaskChangeRef.current?.(null);
                 setRetryStatus(null);
                 setContinuingStatus(null);
                 setStreamReconnecting(null);
@@ -751,6 +788,8 @@ export function ChatWorkspace({
         if (sessionId !== streamSessionIdRef.current || receivedTerminal) break;
 
         if (fatalErrorMessage) {
+          completedTaskIdsRef.current.add(taskId);
+          onActiveTaskChangeRef.current?.(null);
           setRetryStatus(null);
           setContinuingStatus(null);
           setStreamReconnecting(null);
@@ -807,10 +846,25 @@ export function ChatWorkspace({
         if (queuedResume) {
           pendingResumeTaskIdRef.current = null;
           void attachTaskStream(queuedResume);
+        } else if (!receivedTerminal && sendingRef.current) {
+          setSending(false);
+          sendingRef.current = false;
         }
       }
     }
   };
+
+  // Auto-reattach to an in-flight backend task for the current conversation
+  // (e.g. after navigating to Activity / Spaces / Drive and returning, switching desktop
+  // Space app/chat tabs, reloading the page, or approving an action from Activity).
+  useEffect(() => {
+    if (!activeTask || activeTask.status !== "running") return;
+    if ((activeTask.space_id || null) !== currentSpaceId) return;
+    if (activeTaskIdRef.current === activeTask.id) return;
+    if (completedTaskIdsRef.current.has(activeTask.id)) return;
+    if (sendingRef.current) return;
+    void attachTaskStream(activeTask.id, { startedAt: activeTask.created_at });
+  }, [activeTask, currentSpaceId]);
 
   // On foreground resume (visibilitychange / focus / pageshow / online):
   // kick any hung/backoff SSE stream immediately, or auto-recover a previously disconnected stream.
@@ -841,11 +895,13 @@ export function ChatWorkspace({
 
   const sendMessageText = async (rawContent: string, clearComposer = false) => {
     const content = rawContent.trim();
-    if (!content || sending) return;
+    if (!content || sending || sendingRef.current) return;
 
     stickRef.current = true;
     setAtBottom(true);
     setSending(true);
+    sendingRef.current = true;
+    streamStartedAtRef.current = Date.now();
     setStreamError(null);
     setStreamDisconnected(false);
     setStreamStalled(false);
@@ -865,11 +921,23 @@ export function ChatWorkspace({
     try {
       const res = await api.sendChat({
         content,
-        space_id: space?.id || null,
+        space_id: currentSpaceId,
         attachment_ids: attachmentIds,
       });
-      onMessagesChange((prev) => [...prev, res.message]);
-      await attachTaskStream(res.task_id);
+      onMessagesChange((prev) =>
+        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]
+      );
+      onActiveTaskChangeRef.current?.({
+        id: res.task_id,
+        space_id: currentSpaceId,
+        title: content.slice(0, 60),
+        kind: "chat_agent",
+        status: "running",
+        steps: [],
+        created_at: res.message.created_at || new Date().toISOString(),
+        live: true,
+      });
+      await attachTaskStream(res.task_id, { startedAt: res.message.created_at });
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
         const rawMsg = err instanceof Error ? err.message : "";
@@ -877,6 +945,7 @@ export function ChatWorkspace({
         onSpaceOrDataMutated();
       }
       setSending(false);
+      sendingRef.current = false;
       setStreamStalled(false);
     }
   };
@@ -891,6 +960,9 @@ export function ChatWorkspace({
       abortRef.current?.abort();
       setSending(false);
       sendingRef.current = false;
+    }
+    if (retryTaskId) {
+      completedTaskIdsRef.current.delete(retryTaskId);
     }
     setSyncingStream(true);
     try {
@@ -911,13 +983,13 @@ export function ChatWorkspace({
 
   useEffect(() => {
     if (!queuedPrompt) return;
-    if (queuedPrompt.spaceId !== (space?.id || null)) return;
+    if (queuedPrompt.spaceId !== currentSpaceId) return;
     if (lastConsumedPromptIdRef.current === queuedPrompt.id) return;
     if (sending) return;
     lastConsumedPromptIdRef.current = queuedPrompt.id;
     onConsumeQueuedPrompt?.(queuedPrompt.id);
     void sendMessageText(queuedPrompt.text, false);
-  }, [queuedPrompt, space?.id, sending]);
+  }, [queuedPrompt, currentSpaceId, sending]);
 
   const handleSend = async (e?: FormEvent) => {
     if (e) e.preventDefault();
@@ -931,6 +1003,16 @@ export function ChatWorkspace({
     resolve: resolveApproval,
   } = useApprovalResolver(onResolveApproval, (_id, decision, outcome) => {
     if (decision === "approve" && outcome.resumedTaskId) {
+      onActiveTaskChangeRef.current?.({
+        id: outcome.resumedTaskId,
+        space_id: currentSpaceId,
+        title: "审批续跑任务",
+        kind: "chat_agent",
+        status: "running",
+        steps: [],
+        created_at: new Date().toISOString(),
+        live: true,
+      });
       if (sendingRef.current) {
         pendingResumeTaskIdRef.current = outcome.resumedTaskId;
       } else {
@@ -1056,7 +1138,6 @@ export function ChatWorkspace({
   for (const att of visibleStreamApprovals) {
     if (att.approval_id) renderedAllApprovalIds.add(att.approval_id);
   }
-  const currentSpaceId = space?.id || null;
   const stickyUnattachedSet = new Set(stickyUnattachedIds);
   const unattachedApprovals = (approvals || []).filter((apr) => {
     if ((apr.space_id || null) !== currentSpaceId) return false;
@@ -1095,7 +1176,7 @@ export function ChatWorkspace({
     !!plan &&
     plan.id !== dismissedPlanId &&
     ((activeProgress?.metrics.in_progress ?? 0) > 0 ||
-      (plan.space_id || null) === (space?.id || null));
+      (plan.space_id || null) === currentSpaceId);
   const planRunning = (activeProgress?.metrics.in_progress ?? 0) > 0;
 
   const runningStep = streamSteps.find((s) => s.status === "running");

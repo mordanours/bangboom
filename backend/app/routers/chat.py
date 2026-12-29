@@ -11,6 +11,7 @@ from app.models.schemas import ChatSendRequest
 from app.services.agent_runner import (
     can_access_task,
     get_or_create_bus,
+    is_task_bus_live,
     spawn_agent_task,
     subscribe_task_sse,
 )
@@ -87,6 +88,55 @@ def _enrich_approval_attachments(conn, uid: str, messages: list[dict]) -> None:
                 att["grant_scope"] = live["grant_scope"]
 
 
+def _serialize_active_task(row: dict, uid: str) -> dict:
+    try:
+        steps = json.loads(row.get("steps_json") or "[]")
+        if not isinstance(steps, list):
+            steps = []
+    except json.JSONDecodeError:
+        steps = []
+    return {
+        "id": row["id"],
+        "space_id": row["space_id"],
+        "parent_task_id": row.get("parent_task_id"),
+        "root_task_id": row.get("root_task_id"),
+        "title": row["title"],
+        "kind": row["kind"],
+        "status": row["status"],
+        "steps": steps,
+        "error_text": row.get("error_text"),
+        "created_at": row["created_at"],
+        "finished_at": row.get("finished_at"),
+        "live": is_task_bus_live(str(row["id"]), user_id=uid),
+    }
+
+
+def _find_active_chat_task(conn, uid: str, space_id: str | None) -> dict | None:
+    if space_id is None:
+        row = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE user_id = ? AND space_id IS NULL AND kind = 'chat_agent' AND status = 'running'
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (uid,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE user_id = ? AND space_id = ? AND kind = 'chat_agent' AND status = 'running'
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (uid, space_id),
+        ).fetchone()
+    if not row:
+        return None
+    return _serialize_active_task(dict(row), uid)
+
+
 @router.get("/messages")
 async def list_messages(
     space_id: str | None = Query(default=None),
@@ -94,8 +144,9 @@ async def list_messages(
     user: dict = Depends(require_auth),
 ) -> dict:
     uid = user["user_id"]
+    normalized_space_id = None if (not space_id or space_id == "main") else space_id
     with get_conn() as conn:
-        if not space_id or space_id == "main":
+        if normalized_space_id is None:
             rows = conn.execute(
                 """
                 SELECT * FROM messages
@@ -108,7 +159,7 @@ async def list_messages(
         else:
             exists = conn.execute(
                 "SELECT id FROM spaces WHERE id = ? AND user_id = ?",
-                (space_id, uid),
+                (normalized_space_id, uid),
             ).fetchone()
             if not exists:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标空间不存在")
@@ -119,11 +170,12 @@ async def list_messages(
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (uid, space_id, limit),
+                (uid, normalized_space_id, limit),
             ).fetchall()
         messages = [_serialize_message(dict(r)) for r in reversed(rows)]
         _enrich_approval_attachments(conn, uid, messages)
-    return {"messages": messages}
+        active_task = _find_active_chat_task(conn, uid, normalized_space_id)
+    return {"messages": messages, "active_task": active_task}
 
 
 @router.post("/chat/send")
@@ -186,7 +238,7 @@ async def send_chat_message(
             (user_msg_id, uid),
         ).fetchone()
 
-    get_or_create_bus(task_id)
+    get_or_create_bus(task_id, user_id=uid)
     spawn_agent_task(
         task_id=task_id,
         space_id=space_id,
@@ -202,6 +254,39 @@ async def send_chat_message(
     }
 
 
+@router.get("/tasks/{task_id}")
+async def get_task_status(
+    task_id: str,
+    user: dict = Depends(require_auth),
+) -> dict:
+    uid = user["user_id"]
+    if not can_access_task(task_id, uid):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+            (task_id, uid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+        msg_row = conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE task_id = ? AND user_id = ? AND role = 'assistant'
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (task_id, uid),
+        ).fetchone()
+        task_out = _serialize_active_task(dict(row), uid)
+        if msg_row:
+            msg_out = _serialize_message(dict(msg_row))
+            _enrich_approval_attachments(conn, uid, [msg_out])
+            task_out["message"] = msg_out
+        else:
+            task_out["message"] = None
+    return task_out
+
+
 @router.get("/tasks/{task_id}/stream")
 async def stream_task_events(
     task_id: str,
@@ -211,7 +296,7 @@ async def stream_task_events(
     if not can_access_task(task_id, uid):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
     return StreamingResponse(
-        subscribe_task_sse(task_id),
+        subscribe_task_sse(task_id, user_id=uid),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

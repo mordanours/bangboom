@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -292,22 +293,25 @@ def _extract_standalone_html_block(text: str) -> str | None:
     return best or None
 
 
+_BUS_FINISHED_TTL_SEC = 1800.0
+_BUS_PRUNE_THRESHOLD = 100
+
+
 @dataclass
 class TaskStreamBus:
     user_id: str = config.DEFAULT_ADMIN_USER_ID
     history: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-    subscribers: list[asyncio.Queue] = field(default_factory=list)
+    subscribers: list[asyncio.Event] = field(default_factory=list)
     finished: bool = False
+    finished_at: float | None = None
 
     def publish(self, event: str, data: dict[str, Any]) -> None:
         self.history.append((event, data))
         if event in {"done", "error"}:
             self.finished = True
-        for q in list(self.subscribers):
-            try:
-                q.put_nowait((event, data))
-            except asyncio.QueueFull:
-                pass
+            self.finished_at = time.monotonic()
+        for waiter in list(self.subscribers):
+            waiter.set()
 
 
 _BUSES: dict[str, TaskStreamBus] = {}
@@ -538,8 +542,25 @@ def _build_approval_resume_turn(
     return injected, step_entry
 
 
+def _prune_finished_buses() -> None:
+    if len(_BUSES) <= _BUS_PRUNE_THRESHOLD:
+        return
+    now_mono = time.monotonic()
+    stale_ids = [
+        tid
+        for tid, b in list(_BUSES.items())
+        if b.finished
+        and not b.subscribers
+        and b.finished_at is not None
+        and (now_mono - b.finished_at) >= _BUS_FINISHED_TTL_SEC
+    ]
+    for tid in stale_ids:
+        _BUSES.pop(tid, None)
+
+
 def get_or_create_bus(task_id: str, user_id: str | None = None) -> TaskStreamBus:
     uid = _resolve_uid(user_id)
+    _prune_finished_buses()
     bus = _BUSES.get(task_id)
     if bus is None:
         bus = TaskStreamBus(user_id=uid)
@@ -547,6 +568,13 @@ def get_or_create_bus(task_id: str, user_id: str | None = None) -> TaskStreamBus
     elif bus.user_id != uid:
         raise PermissionError(f"任务 {task_id} 不属于当前用户")
     return bus
+
+
+def is_task_bus_live(task_id: str, user_id: str | None = None) -> bool:
+    """Return True if task_id currently has an unfinished in-memory stream bus owned by user_id."""
+    uid = _resolve_uid(user_id)
+    bus = _BUSES.get(task_id)
+    return bool(bus is not None and bus.user_id == uid and not bus.finished)
 
 
 def can_access_task(task_id: str, user_id: str) -> bool:
@@ -583,38 +611,70 @@ async def subscribe_task_sse(task_id: str, user_id: str | None = None) -> AsyncI
                 "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
                 (task_id, uid),
             ).fetchone()
-        if not row:
-            yield format_sse("error", {"message": "任务不存在"})
-            return
-        task = dict(row)
+            if not row:
+                yield format_sse("error", {"message": "任务不存在"})
+                return
+            task = dict(row)
+            msg_row = conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE task_id = ? AND user_id = ? AND role = 'assistant'
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (task_id, uid),
+            ).fetchone()
         steps = json.loads(task.get("steps_json") or "[]")
         for s in steps:
             yield format_sse("tool_end", s)
         if task["status"] in {"succeeded", "waiting_approval"}:
-            yield format_sse("done", {"task_id": task_id, "status": task["status"]})
+            done_payload: dict[str, Any] = {"task_id": task_id, "status": task["status"]}
+            if msg_row:
+                m = dict(msg_row)
+                done_payload["message"] = {
+                    "id": m["id"],
+                    "space_id": m["space_id"],
+                    "task_id": m["task_id"],
+                    "role": m["role"],
+                    "content": m["content"],
+                    "attachments": json.loads(m.get("attachments_json") or "[]"),
+                    "model_used": m.get("model_used"),
+                    "input_tokens": int(m.get("input_tokens") or 0),
+                    "output_tokens": int(m.get("output_tokens") or 0),
+                    "created_at": m["created_at"],
+                }
+            yield format_sse("done", done_payload)
         else:
-            yield format_sse("error", {"task_id": task_id, "message": task.get("error_text") or task["status"]})
+            err_msg = task.get("error_text") or (
+                "任务连接已失效，请刷新查看最新状态" if task["status"] == "running" else task["status"]
+            )
+            yield format_sse("error", {"task_id": task_id, "message": err_msg})
         return
 
-    q: asyncio.Queue = asyncio.Queue(maxsize=500)
-    for ev, payload in list(bus.history):
-        yield format_sse(ev, payload)
-    if bus.finished:
-        return
-
-    bus.subscribers.append(q)
+    # Register waiter BEFORE reading history and advance via cursor so replay-vs-live
+    # never loses events and high-volume streams never drop chunks on a bounded queue.
+    waiter = asyncio.Event()
+    bus.subscribers.append(waiter)
+    cursor = 0
     try:
         while True:
-            try:
-                ev, payload = await asyncio.wait_for(q.get(), timeout=20.0)
+            while cursor < len(bus.history):
+                ev, payload = bus.history[cursor]
+                cursor += 1
                 yield format_sse(ev, payload)
                 if ev in {"done", "error"}:
-                    break
+                    return
+            if bus.finished:
+                return
+            waiter.clear()
+            if cursor < len(bus.history) or bus.finished:
+                continue
+            try:
+                await asyncio.wait_for(waiter.wait(), timeout=20.0)
             except asyncio.TimeoutError:
                 yield ": heartbeat\n\n"
     finally:
-        if q in bus.subscribers:
-            bus.subscribers.remove(q)
+        if waiter in bus.subscribers:
+            bus.subscribers.remove(waiter)
 
 
 def _update_task_steps(

@@ -259,6 +259,22 @@ export interface TaskItem {
   finished_at?: string | null;
 }
 
+export interface ActiveChatTask {
+  id: string;
+  space_id: string | null;
+  parent_task_id?: string | null;
+  root_task_id?: string | null;
+  title: string;
+  kind: "chat_agent" | "space_promote" | "scheduled_job";
+  status: "running" | "waiting_approval" | "succeeded" | "failed" | "cancelled";
+  steps: ToolStep[];
+  error_text?: string | null;
+  created_at: string;
+  finished_at?: string | null;
+  live?: boolean;
+  message?: ChatMessage | null;
+}
+
 export interface ApprovalItem {
   id: string;
   task_id: string;

@@ -1,4 +1,5 @@
 import type {
+  ActiveChatTask,
   ActivityBadgeResponse,
   ActivityResponse,
   ApprovalGrantScope,
@@ -296,9 +297,11 @@ export const api = {
     ),
 
   getMessages: (spaceId: string | null) =>
-    request<{ messages: ChatMessage[] }>(
+    request<{ messages: ChatMessage[]; active_task?: ActiveChatTask | null }>(
       `/api/messages?space_id=${encodeURIComponent(spaceId || "main")}&limit=120`
     ),
+  getTask: (taskId: string) =>
+    request<ActiveChatTask>(`/api/tasks/${encodeURIComponent(taskId)}`),
   sendChat: (payload: {
     content: string;
     space_id: string | null;
